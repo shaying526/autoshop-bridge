@@ -3,10 +3,12 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Accessibility;
+using Microsoft.Win32.SafeHandles;
 
 public static class BridgeAccessibility {
  // These private RCWs belong to one synchronous helper invocation. Never
@@ -40,6 +42,7 @@ public static class BridgeAccessibility {
  }
  static readonly object invocationGate=new object();
  [ThreadStatic] static ComScope currentScope;
+ [ThreadStatic] static HcpOwners currentOwners;
  static object Own(object value){
   if(currentScope==null)throw new InvalidOperationException("Accessibility COM access requires an invocation scope");
   return currentScope.Track(value);
@@ -66,6 +69,8 @@ public static class BridgeAccessibility {
    finally{
     currentScope=null;
     try{scope.Dispose();}catch(Exception cleanup){failure=failure==null?cleanup:new AggregateException("Accessibility operation and COM cleanup failed",failure,cleanup);}
+    HcpOwners owners=currentOwners;currentOwners=null;
+    try{if(owners!=null)owners.Dispose();}catch(Exception cleanup){failure=failure==null?cleanup:new AggregateException("Accessibility operation and ownership cleanup failed",failure,cleanup);}
    }
    if(failure!=null)throw failure;
    return result;
@@ -83,6 +88,100 @@ public static class BridgeAccessibility {
  [StructLayout(LayoutKind.Sequential)] struct Point {public int X,Y;}
  [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr h,uint id,ref Guid iid,[MarshalAs(UnmanagedType.Interface)]out IAccessible obj);
  [DllImport("oleacc.dll")] static extern int AccessibleChildren(IAccessible o,int start,int count,[Out,MarshalAs(UnmanagedType.LPArray,SizeParamIndex=2)]object[] children,out int obtained);
+ [StructLayout(LayoutKind.Sequential)] struct OwnerProcess {public uint Id,StartLow,StartHigh;}
+ [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct OwnerInfo {
+  public OwnerProcess Process;
+  [MarshalAs(UnmanagedType.ByValTStr,SizeConst=256)] public string Application;
+  [MarshalAs(UnmanagedType.ByValTStr,SizeConst=64)] public string Service;
+  public uint Type,Status,Session;
+  public int Restartable;
+ }
+ [DllImport("rstrtmgr.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] static extern uint RmStartSession(out uint handle,uint flags,StringBuilder key);
+ [DllImport("rstrtmgr.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] static extern uint RmRegisterResources(uint handle,uint fileCount,
+  [MarshalAs(UnmanagedType.LPArray,ArraySubType=UnmanagedType.LPWStr,SizeParamIndex=1)] string[] files,uint appCount,IntPtr apps,uint serviceCount,IntPtr services);
+ [DllImport("rstrtmgr.dll")] static extern uint RmGetList(uint handle,out uint required,ref uint count,[In,Out] OwnerInfo[] entries,out uint reason);
+ [DllImport("rstrtmgr.dll")] static extern uint RmEndSession(uint handle);
+ [StructLayout(LayoutKind.Sequential)] struct FileInfoByHandle {
+  public uint Attributes,CreatedLow,CreatedHigh,AccessLow,AccessHigh,WriteLow,WriteHigh,Volume,SizeHigh,SizeLow,Links,IndexHigh,IndexLow;
+ }
+ [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] static extern SafeFileHandle CreateFileW(
+  string path,uint access,uint sharing,IntPtr security,uint disposition,uint flags,IntPtr template);
+ [DllImport("kernel32.dll")] static extern bool GetFileInformationByHandle(SafeFileHandle file,out FileInfoByHandle info);
+ sealed class HcpFile {
+  public readonly string Path;
+  readonly uint volume;
+  readonly ulong index;
+  public HcpFile(string path,FileInfoByHandle info){Path=path;volume=info.Volume;index=((ulong)info.IndexHigh<<32)|info.IndexLow;}
+  public bool Same(HcpFile other){
+   return other!=null && String.Equals(Path,other.Path,StringComparison.OrdinalIgnoreCase)
+    && volume==other.volume && index==other.index;
+  }
+ }
+ sealed class HcpOwners:IDisposable {
+  readonly uint handle;
+  public readonly HcpFile File;
+  public HcpOwners(HcpFile file){
+   File=file;
+   uint error=RmStartSession(out handle,0,new StringBuilder(33));
+   if(error!=0)throw new Exception("Cannot start HCP ownership query: "+error);
+   error=RmRegisterResources(handle,1,new[]{file.Path},0,IntPtr.Zero,0,IntPtr.Zero);
+   if(error!=0){Dispose();throw new Exception("Cannot register exact HCP path: "+error);}
+  }
+  public bool Matches(int pid){
+   uint required,count=1,reason;
+   OwnerInfo[] found=new OwnerInfo[1];
+   if(RmGetList(handle,out required,ref count,found,out reason)!=0 || count!=1 || found[0].Process.Id!=pid)return false;
+   OwnerProcess owner=found[0].Process;
+   long start=((long)owner.StartHigh<<32)|owner.StartLow;
+   using(Process process=Process.GetProcessById(pid))
+    return !process.HasExited && String.Equals(process.ProcessName,"AutoShop",StringComparison.OrdinalIgnoreCase)
+     && process.StartTime.ToFileTimeUtc()==start;
+  }
+  public void Dispose(){
+   uint error=RmEndSession(handle);
+   if(error!=0)throw new Exception("Cannot end HCP ownership query: "+error);
+  }
+ }
+
+ static HcpFile UniqueHcp(string project){
+  DirectoryInfo directory=new DirectoryInfo(project);
+  for(DirectoryInfo part=directory;part!=null;part=part.Parent)
+   if((part.Attributes&FileAttributes.ReparsePoint)!=0)return null;
+  string result=null;
+  foreach(FileInfo file in directory.GetFiles()){
+   if(!String.Equals(file.Extension,".hcp",StringComparison.OrdinalIgnoreCase))continue;
+   if(result!=null || (file.Attributes&FileAttributes.ReparsePoint)!=0)return null;
+   result=file.FullName;
+  }
+  if(result==null)return null;
+  // Metadata-only handle, shared with the IDE's existing HCP handle.
+  using(SafeFileHandle file=CreateFileW(result,0,7,IntPtr.Zero,3,0x00200000,IntPtr.Zero)){
+   FileInfoByHandle info;
+   if(file.IsInvalid || !GetFileInformationByHandle(file,out info) || info.Links!=1
+      || (info.Attributes&0x410)!=0)return null;
+   return new HcpFile(result,info);
+  }
+ }
+
+ static bool CaptionMatches(IntPtr main,int pid,string title,string project,bool requireDocument){
+  if(title.StartsWith("AutoShop ",StringComparison.OrdinalIgnoreCase) && (
+      title.IndexOf("  "+project+" - [",StringComparison.OrdinalIgnoreCase)>=0 ||
+      (!requireDocument && title.EndsWith("  "+project,StringComparison.OrdinalIgnoreCase))))return true;
+  const string prefix="AutoShop V4.12.0.3  ";
+  int suffix=title.LastIndexOf(" - [",StringComparison.Ordinal);
+  if(!title.StartsWith(prefix,StringComparison.Ordinal) || suffix<=prefix.Length || title.Length<=suffix+5 || !title.EndsWith("]",StringComparison.Ordinal))return false;
+  string visible=title.Substring(prefix.Length,suffix-prefix.Length);
+  int ellipsis=visible.IndexOf("...",StringComparison.Ordinal);
+  if(ellipsis<=0 || ellipsis+3>=visible.Length || visible.IndexOf("...",ellipsis+3,StringComparison.Ordinal)>=0)return false;
+  if(project.Length<=visible.Length-3 || !project.StartsWith(visible.Substring(0,ellipsis),StringComparison.OrdinalIgnoreCase)
+     || !project.EndsWith(visible.Substring(ellipsis+3),StringComparison.OrdinalIgnoreCase))return false;
+  HcpFile hcp=UniqueHcp(project);
+  if(hcp==null || currentScope==null)return false;
+  if(currentOwners==null)currentOwners=new HcpOwners(hcp);
+  if(!currentOwners.File.Same(hcp) || !currentOwners.Matches(pid))return false;
+  uint current;GetWindowThreadProcessId(main,out current);
+  return current==pid && Text(main)==title && hcp.Same(UniqueHcp(project));
+ }
  sealed class Node {
   public IAccessible Object; public object Id;
   public Node(IAccessible o,object id){Object=o;Id=id;}
@@ -118,6 +217,22 @@ public static class BridgeAccessibility {
    }
    return list;
   }
+  public List<Node> ChildRange(int offset,int limit){
+   IAccessible obj=Client();int count=obj==null?0:obj.accChildCount;
+   if(offset<0 || limit<1 || offset>count-limit)throw new Exception("Accessibility range is outside bounds");
+   object[] items=new object[limit];int got;
+   int hr=AccessibleChildren(obj,offset,limit,items,out got);
+   foreach(object item in items)Own(item);
+   Marshal.ThrowExceptionForHR(hr);
+   if(got!=limit || obj.accChildCount!=count)throw new Exception("Accessibility range changed during enumeration");
+   var result=new List<Node>(limit);
+   foreach(object item in items){
+    if(item is IAccessible)result.Add(new Node((IAccessible)item,0));
+    else if(item is int)result.Add(new Node(obj,item));
+    else throw new Exception("Unsupported accessibility child in range");
+   }
+   return result;
+  }
  }
  static string Text(IntPtr h){StringBuilder b=new StringBuilder(8192);GetWindowText(h,b,b.Capacity);return b.ToString();}
  static string Class(IntPtr h){StringBuilder b=new StringBuilder(256);GetClassName(h,b,b.Capacity);return b.ToString();}
@@ -127,8 +242,7 @@ public static class BridgeAccessibility {
   uint p;GetWindowThreadProcessId(main,out p);if(p!=pid)throw new Exception("Main process changed");
   GetWindowThreadProcessId(target,out p);if(p!=pid || !IsChild(main,target))throw new Exception("Target process/parent changed");
   string title=Text(main);
-  if(!title.StartsWith("AutoShop ",StringComparison.OrdinalIgnoreCase) ||
-    !(title.EndsWith("  "+project,StringComparison.OrdinalIgnoreCase) || title.IndexOf("  "+project+" - [",StringComparison.OrdinalIgnoreCase)>=0))throw new Exception("Project title changed");
+  if(!CaptionMatches(main,pid,title,project,false))throw new Exception("Project title or exact HCP ownership changed");
   if(!IsWindowEnabled(main))throw new Exception("AutoShop modal dialog is open");
   if(tree){
    if(Class(target)!="SysTreeView32")throw new Exception("Expected project tree");
@@ -145,11 +259,14 @@ public static class BridgeAccessibility {
  sealed class GridSource:IBridgeGridSource {
   readonly Node root;List<Node> children;
   readonly bool physicalSparse;
+  readonly int rowPageSize;
+  readonly Dictionary<int,List<Node>> rowPages;
   readonly Dictionary<int,Node> physicalCells=new Dictionary<int,Node>();
   readonly Dictionary<int,List<Node>> cells=new Dictionary<int,List<Node>>();
   readonly Dictionary<int,Node> fullNames=new Dictionary<int,Node>();
   public GridSource(Node root){this.root=root;}
   public GridSource(Node root,bool physicalSparse){this.root=root;this.physicalSparse=physicalSparse;}
+  public GridSource(Node root,int rowPageSize){this.root=root;this.rowPageSize=rowPageSize;rowPages=new Dictionary<int,List<Node>>();}
   public int ChildCount{get{return root.ChildCount;}}
   static List<Node> Snapshot(Node parent){
    int count=parent.ChildCount;
@@ -158,6 +275,14 @@ public static class BridgeAccessibility {
    return result;
   }
   Node Child(int index){
+   if(rowPageSize>0){
+    int start=index/rowPageSize*rowPageSize;List<Node> page;
+    if(!rowPages.TryGetValue(start,out page)){
+     page=root.ChildRange(start,Math.Min(rowPageSize,root.ChildCount-start));rowPages.Add(start,page);
+    }
+    if(index<start || index-start>=page.Count)throw new Exception("Child index is outside range snapshot bounds");
+    return page[index-start];
+   }
    // Experimental per-invocation enumeration profile: real marshaller-returned
    // Nodes only. Counts and field properties stay live, never native-filled.
    if(children==null)children=Snapshot(root);
@@ -279,7 +404,7 @@ public static class BridgeAccessibility {
   }
   throw new Exception("Could not reveal variable cell by targeted scrolling");
  }
- static bool RevealStep(IntPtr target,Node cell,Node grid){
+ static bool RevealStep(IntPtr target,Node cell,Node grid,bool accelerated=false){
    int x,y,w,h,gx,gy,gw,gh;cell.Object.accLocation(out x,out y,out w,out h,cell.Id);grid.Object.accLocation(out gx,out gy,out gw,out gh,0);
    if(gh<=20)throw new Exception("Variable declaration area is collapsed or too short to show data rows; expand the declaration pane before editing. grid=["+gx+","+gy+","+gw+","+gh+"], cell=["+x+","+y+","+w+","+h+"]");
    int sx=x+w/2,sy=y+h/2;
@@ -297,7 +422,10 @@ public static class BridgeAccessibility {
     if(above && below && sy>=gy+20 && sy<gy+gh)throw new Exception("Invisible variable cell is taller than the data area; expand the declaration pane before editing");
     // ActiveX consumes wheel input itself rather than outer WM_VSCROLL.
     int packed=((gx+gw/2)&0xffff)|(((gy+gh/2)&0xffff)<<16);
-    uint wheel=(above && !below) || sy<gy+20?0x00780000u:0xff880000u;
+    bool up=(above && !below) || sy<gy+20;
+    int distance=up?gy+20-y:y+h-(gy+gh);
+    int notches=accelerated?Math.Max(1,Math.Min(120,distance/Math.Max(h,1)/6)):1;
+    uint wheel=unchecked((uint)((up?120:-120)*notches<<16));
     Message(target,0x20a,new UIntPtr(wheel),new IntPtr(packed));
    }else throw new Exception("Variable cell is marked invisible/offscreen without a clipped edge; inspect the declaration pane before editing");
   return false;
@@ -346,13 +474,18 @@ public static class BridgeAccessibility {
   if(visited>4096)throw new Exception("Initial-value child window inventory exceeds bounds");
   if(active)throw new Exception("An initial-value inline editor is active; finish or cancel it explicitly");
  }
- static void ValidateInitial(IntPtr main,IntPtr target,int pid,string project){
+ static void ValidateInitialScope(IntPtr main,IntPtr target,int pid,string project){
   uint actual;GetWindowThreadProcessId(main,out actual);if(actual!=pid)throw new Exception("Initial-value main process changed");
   GetWindowThreadProcessId(target,out actual);string title=Text(main);
+  bool supportedTitle=title.StartsWith("AutoShop V4.11.0.5  ",StringComparison.Ordinal) ||
+   title.StartsWith("AutoShop V4.12.0.3  ",StringComparison.Ordinal);
   if(actual!=pid || !IsChild(main,target) || Class(target)!="VSFlexGrid8N" || !IsWindowEnabled(main) ||
-   !title.StartsWith("AutoShop V4.11.0.5  ",StringComparison.Ordinal) || title.IndexOf("  "+project+" - [",StringComparison.OrdinalIgnoreCase)<0)throw new Exception("Initial-value project/control differs");
+   !supportedTitle || !CaptionMatches(main,pid,title,project,true))throw new Exception("Initial-value project/control differs");
   bool toolbox=false;for(IntPtr p=GetParent(target);p!=IntPtr.Zero && p!=main;p=GetParent(p))if(Text(p)=="工具箱")toolbox=true;
   if(!toolbox)throw new Exception("Initial-value grid is outside toolbox");
+ }
+ static void ValidateInitial(IntPtr main,IntPtr target,int pid,string project){
+  ValidateInitialScope(main,target,pid,project);
   AssertNoInitialEditor(target);
  }
  public static object ReadInitialPage(long mainValue,long targetValue,int pid,string project,string instance,int offset,int limit){
@@ -386,7 +519,14 @@ public static class BridgeAccessibility {
   EnumChildWindows(main,delegate(IntPtr child,IntPtr parameter){
    if(++count>4096)return false;if(Text(child)=="工具箱" && IsWindowVisible(child))panes.Add(child);return true;
   },IntPtr.Zero);
-  if(count>4096 || panes.Count>1)throw new Exception("Physical FBI toolbox inventory differs");
+  if(count>4096)throw new Exception("Physical FBI toolbox inventory differs");
+  // V4.12.0.3 can expose the same docked toolbox as two nested control bars.
+  if(panes.Count==2 && Text(main).StartsWith("AutoShop V4.12.0.3  ",StringComparison.Ordinal) &&
+   panes.TrueForAll(p=>Class(p).StartsWith("Afx:ControlBar:",StringComparison.Ordinal))){
+   if(IsChild(panes[0],panes[1]))panes.RemoveAt(1);
+   else if(IsChild(panes[1],panes[0]))panes.RemoveAt(0);
+  }
+  if(panes.Count>1)throw new Exception("Physical FBI toolbox inventory differs");
   foreach(IntPtr pane in panes)AssertNoInitialEditor(pane);
  }
  static int[] PhysicalInitialCell(IntPtr main,IntPtr target,int pid,string project,string program,int physicalRows,int physicalRow,string instance,string type,string[] expected,out string[] observed,string[] expectedNames=null){
@@ -603,13 +743,7 @@ public static class BridgeAccessibility {
   });
  }
  static List<Dictionary<string,string>> InitialRows(IntPtr main,IntPtr target,int pid,string project,string instance){
-  uint actual;GetWindowThreadProcessId(main,out actual);if(actual!=pid)throw new Exception("Initial-value main process changed");
-  GetWindowThreadProcessId(target,out actual);
-  string title=Text(main);
-  if(actual!=pid || !IsChild(main,target) || Class(target)!="VSFlexGrid8N" || !IsWindowEnabled(main) ||
-   !title.StartsWith("AutoShop V4.11.0.5  ",StringComparison.Ordinal) || title.IndexOf("  "+project+" - [",StringComparison.OrdinalIgnoreCase)<0)throw new Exception("Initial-value project/control differs");
-  bool toolbox=false;for(IntPtr p=GetParent(target);p!=IntPtr.Zero && p!=main;p=GetParent(p))if(Text(p)=="工具箱")toolbox=true;
-  if(!toolbox)throw new Exception("Initial-value grid is outside toolbox");
+  ValidateInitialScope(main,target,pid,project);
   Node root=Root(target);int count=root.ChildCount,offset=InitialColumns.Length;
   if(count<offset+2 || count>offset+4097)throw new Exception("Unsupported initial-value row count");
   for(int c=0;c<offset;c++)if(root.ChildAt(c).Role!=25 || root.ChildAt(c).Name!=InitialColumns[c])throw new Exception("Initial-value columns differ");
@@ -669,7 +803,7 @@ public static class BridgeAccessibility {
   return InvokeOwned(delegate{
    IntPtr main=new IntPtr(mainValue),target=new IntPtr(targetValue);
    Validate(main,target,pid,project,program,false);
-   object result=BridgeGridReader.ReadDiagnosticPage(new GridSource(Root(target)),offset,limit);
+  object result=BridgeGridReader.ReadDiagnosticPage(new GridSource(Root(target),32),offset,limit);
    Validate(main,target,pid,project,program,false);return result;
   });
  }
@@ -677,6 +811,74 @@ public static class BridgeAccessibility {
   Validate(main,target,pid,project,program,false);
   for(IntPtr h=GetParent(target);h!=IntPtr.Zero && h!=main;h=GetParent(h))
    if(Class(GetParent(h))=="MDIClient" && Text(h)!=program)throw new Exception("Root field preparation requires a clean target document");
+ }
+ static int[] ViewportLocation(Node node){
+  int x,y,w,h;node.Object.accLocation(out x,out y,out w,out h,node.Id);
+  return new int[]{x,y,w,h};
+ }
+ public static object RefreshInsertedGridViewport(long mainValue,long targetValue,int pid,string project,string program,
+   int insertedRow,int physicalRows,string insertedName){
+  return InvokeOwned(delegate{return WarmGridViewport(new IntPtr(mainValue),new IntPtr(targetValue),pid,project,program,
+    insertedRow,physicalRows,insertedName);});
+ }
+ static object WarmGridViewport(IntPtr main,IntPtr target,int pid,string project,string program,
+   int insertedRow=0,int physicalRows=0,string insertedName=null){
+  Action guard=delegate{
+   if(insertedRow==0)CleanRootPreparation(main,target,pid,project,program);
+   else{
+    Validate(main,target,pid,project,program,false);
+    IntPtr document=GetParent(target);
+    while(document!=IntPtr.Zero && document!=main && Class(GetParent(document))!="MDIClient")document=GetParent(document);
+    if(document==IntPtr.Zero || document==main ||
+      (Text(document)!=program+"*" && Text(document)!=program+" *"))
+     throw new Exception("Inserted GVT position refresh requires the exact dirty document");
+   }
+   AssertNoInitialEditor(target);
+  };
+  guard();
+  Node grid=Root(target);var source=new GridSource(grid);var probe=new BridgeGridReader.ViewportProbe(source);
+  string[] fullNames;
+  int[] roots=probe.Observe(out fullNames);
+  if(insertedRow!=0 && (insertedRow<1 || insertedRow>=fullNames.Length-1 || fullNames.Length!=physicalRows ||
+    Array.IndexOf(roots,insertedRow)<0 || fullNames[insertedRow]!=insertedName))
+   throw new Exception("Inserted GVT position or declaration count changed");
+  var names=new List<string>();foreach(int row in roots)names.Add(fullNames[row]);
+  var timer=Stopwatch.StartNew();int scrolls=0,remainingRow=0;
+  foreach(int row in roots){
+   while(true){
+    guard();
+    bool needed;
+    var address=probe.Cell(row,fullNames,names,out needed,insertedRow);
+    if(!needed)break;
+    remainingRow=row;
+    if(scrolls>=12 || timer.ElapsedMilliseconds>=14000)break;
+    Node cell=source.Cell(address.DisplayChild,address.Column);
+    int[] before=ViewportLocation(cell);
+    if(RevealStep(target,cell,grid,insertedRow>0)){
+     throw new Exception("Visible GVT root fields still unavailable after scroll: "+fullNames[row]);
+    }
+    scrolls++;
+    bool progressed=false;
+    for(int check=0;check<6;check++){
+     System.Threading.Thread.Sleep(55);
+     guard();
+     grid=Root(target);source=new GridSource(grid);probe=new BridgeGridReader.ViewportProbe(source);
+     address=probe.Cell(row,fullNames,names,out needed,insertedRow);
+     int[] after=ViewportLocation(source.Cell(address.DisplayChild,address.Column));
+     if(!needed || before[0]!=after[0] || before[1]!=after[1]){progressed=true;break;}
+    }
+    if(!progressed)throw new Exception("Ordinary GVT scroll did not move or materialize the verified root: "+fullNames[row]);
+    remainingRow=0;
+   }
+   if(remainingRow!=0)break;
+  }
+  guard();
+  string[] afterNames;probe.Observe(out afterNames);
+  if(fullNames.Length!=afterNames.Length)throw new Exception("GVT physical row count changed during viewport preparation");
+  for(int i=0;i<fullNames.Length;i++)if(fullNames[i]!=afterNames[i])throw new Exception("GVT full-name order changed during viewport preparation");
+  return new Dictionary<string,object>{{"status","gvt_viewport_observed"},{"physical_full_names",afterNames},
+   {"scroll_dispatches",scrolls},{"remaining_row",remainingRow},{"all_roots_materialized",remainingRow==0},
+   {"native_values_used",false},{"selection_dispatched",false}};
  }
  public static object PrepareGridRootStep(long mainValue,long targetValue,int pid,string project,string program,int physicalRows,int physicalRow,string[] expectedRow,string beforeFull,string afterFull,string step,int[] knownOtherIds){
   return InvokeOwned(delegate{
@@ -723,7 +925,8 @@ public static class BridgeAccessibility {
    IntPtr main=new IntPtr(mainValue),target=new IntPtr(targetValue);
    Validate(main,target,pid,project,program,false);
    if(step!="observe" && step!="reveal_one" && step!="select_once")throw new Exception("Expected one explicit cell checkpoint step");
-   Node root=Root(target);GridSource source=new GridSource(root);string[] sourceObserved,displayObserved;
+   Node root=Root(target);bool large=root.ChildCount>BridgeGridReader.LargeGridChildren;
+   GridSource source=large?new GridSource(root,32):new GridSource(root);string[] sourceObserved,displayObserved;
    BridgeGridReader.CellAddress address=BridgeGridReader.CellCheckpoint(source,physicalRows,sourceRow,displayRow,column,sourceExpected,displayExpected,beforeFull,afterFull,variable,expected,spare,out sourceObserved,out displayObserved);
    Node cell=source.Cell(address.DisplayChild,address.Column);
    int x,y,w,h,gx,gy,gw,gh;cell.Object.accLocation(out x,out y,out w,out h,cell.Id);root.Object.accLocation(out gx,out gy,out gw,out gh,0);
@@ -731,7 +934,7 @@ public static class BridgeAccessibility {
    bool visible=(state&0x18000)==0 && w>2 && h>2 && sx>=gx && sx<gx+gw && sy>=gy+20 && sy<gy+gh;
    bool selected=VisibleSelection(state,x,y,w,h,gx,gy,gw,gh),scroll=false,click=false;string phase="observed";
    if(step=="reveal_one"){
-    if(RevealStep(target,cell,root))phase="visible_observed";
+    if(RevealStep(target,cell,root,large))phase="visible_observed";
     else{scroll=true;phase="scroll_dispatched";}
    }else if(step=="select_once"){
     if(!visible)throw new Exception("Checkpoint cell is not visible; reveal before selecting");
@@ -749,13 +952,91 @@ public static class BridgeAccessibility {
     {"scope","bounded cell from caller verified complete frame; exact source/display fields; no F2, value write, save or implicit retry"}};
   });
  }
+ public static object ReadGvtNamePage(long mainValue,long targetValue,int pid,string project,string program,int offset,int limit){
+  return InvokeOwned(delegate{
+   IntPtr main=new IntPtr(mainValue),target=new IntPtr(targetValue);
+   Validate(main,target,pid,project,program,false);
+   object page=BridgeGridReader.ReadGvtNamePage(new GridSource(Root(target),128),offset,limit);
+   Validate(main,target,pid,project,program,false);return page;
+  });
+ }
+ public static object GvtNameSelection(long mainValue,long targetValue,int pid,string project,string program,
+   int rows,int row,string variable,string beforeFull,string afterFull,string step){
+  return InvokeOwned(delegate{
+   IntPtr main=new IntPtr(mainValue),target=new IntPtr(targetValue);
+   if(step=="materialize" || step=="edit_materialize")
+    return MaterializeGvtRoot(main,target,pid,project,program,rows,row,variable,beforeFull,afterFull,step=="edit_materialize");
+   CleanRootPreparation(main,target,pid,project,program);AssertNoInitialEditor(target);
+   if(step!="observe" && step!="reveal" && step!="select")throw new Exception("Invalid GVT name navigation step");
+   Node root=Root(target);var source=new GridSource(root,128);string[] observed;
+   var expected=new string[18];expected[17]=variable;
+   var address=BridgeGridReader.PhysicalRoot(source,rows,row,expected,beforeFull,afterFull,false,out observed);
+   Node cell=source.Cell(address.DisplayChild,address.Column);
+   int x,y,w,h,gx,gy,gw,gh;cell.Object.accLocation(out x,out y,out w,out h,cell.Id);root.Object.accLocation(out gx,out gy,out gw,out gh,0);
+   int state=cell.State,sx=x+w/2,sy=y+h/2;
+   bool visible=(state&0x18000)==0 && w>2 && h>2 && sx>=gx && sx<gx+gw && sy>=gy+20 && sy<gy+gh;
+   bool selected=observed[1]==variable && VisibleSelection(state,x,y,w,h,gx,gy,gw,gh);
+   bool dispatched=false;
+   if(step=="reveal" && !visible)dispatched=!RevealStep(target,cell,root,true);
+   if(step=="select" && !selected){
+    if(!visible || observed[1]!=variable)throw new Exception("Exact GVT name cell is not visible and materialized");
+    CleanRootPreparation(main,target,pid,project,program);Click(target,cell,false);dispatched=true;
+   }
+   CleanRootPreparation(main,target,pid,project,program);AssertNoInitialEditor(target);
+   return new Dictionary<string,object>{{"status","gvt_name_selection"},{"step",step},{"row",row},{"physical_rows",rows},
+    {"name",variable},{"values",observed},{"visible",visible},{"selected",selected&&!dispatched},{"dispatched",dispatched},
+    {"cell_rect",new int[]{x,y,w,h}},{"grid_rect",new int[]{gx,gy,gw,gh}}};
+  });
+ }
+ static object MaterializeGvtRoot(IntPtr main,IntPtr target,int pid,string project,string program,
+   int rows,int row,string variable,string beforeFull,string afterFull,bool editing){
+  var timer=Stopwatch.StartNew();int scrolls=0;string[] previous=null;
+  var expected=new string[18];expected[17]=variable;
+  Action guard=delegate{
+   if(editing)Validate(main,target,pid,project,program,false);
+   else CleanRootPreparation(main,target,pid,project,program);
+   AssertNoInitialEditor(target);
+  };
+  if(editing){
+   guard();var neighbours=BridgeGridReader.GvtRootNeighbours(new GridSource(Root(target),32),rows,row,variable);
+   beforeFull=neighbours[0];afterFull=neighbours[1];
+  }
+  while(timer.ElapsedMilliseconds<16000 && scrolls<=20){
+   guard();
+   Node root=Root(target);var source=new GridSource(root,32);string[] values;
+   var address=BridgeGridReader.PhysicalRoot(source,rows,row,expected,beforeFull,afterFull,false,out values);
+   if(values[1]==variable && values[10]!="" && values[11]!=""){
+    if(previous!=null){
+     for(int c=0;c<12;c++)if(previous[c]!=values[c])throw new Exception("Materialized GVT declaration changed at column "+c);
+     guard();
+     return new Dictionary<string,object>{{"status","gvt_root_fields_observed"},{"physical_rows",rows},
+      {"row",row},{"name",variable},{"values",values},{"scroll_dispatches",scrolls},{"selection_dispatched",false},
+      {"before_full_name",beforeFull},{"after_full_name",afterFull}};
+    }
+    previous=values;
+   }else{
+    if(previous!=null)throw new Exception("GVT fields disappeared during observation: "+variable);
+    if(scrolls==20 || RevealStep(target,source.Cell(address.DisplayChild,address.Column),root,true)){
+     System.Threading.Thread.Sleep(150);
+     root=Root(target);source=new GridSource(root,32);
+     BridgeGridReader.PhysicalRoot(source,rows,row,expected,beforeFull,afterFull,false,out values);
+     if(values[1]!=variable || values[10]=="" || values[11]=="")
+      throw new Exception("GVT root fields are still unavailable at the materialized row: "+variable);
+     previous=values;
+    }else scrolls++;
+   }
+   System.Threading.Thread.Sleep(50);
+  }
+  throw new Exception("Bounded GVT root materialization did not complete: "+variable);
+ }
  public static object Run(string action,long mainValue,long targetValue,int pid,string project,string program,string variable,string column,string expected){
   return InvokeOwned(delegate{return RunCore(action,mainValue,targetValue,pid,project,program,variable,column,expected);});
  }
  static object RunCore(string action,long mainValue,long targetValue,int pid,string project,string program,string variable,string column,string expected){
   IntPtr main=new IntPtr(mainValue),target=new IntPtr(targetValue);bool keyboardContext=action=="tree_context_keyboard";
+  bool gvtContext=action=="tree_gvt_context";
   if(action=="instance_initial_read" || action=="instance_initial_select")return InitialRun(action,main,target,pid,project,variable,column,expected);
-  bool tree=action=="open" || action=="tree_context" || keyboardContext || action=="tree_nodes" || action=="tree_inventory";
+  bool tree=action=="open" || action=="tree_context" || keyboardContext || gvtContext || action=="tree_nodes" || action=="tree_inventory" || action=="tree_item_bounds";
   Validate(main,target,pid,project,program,tree);Node root=Root(target);
   if(action=="grid_columns"){
    var columns=new List<string>();
@@ -766,14 +1047,41 @@ public static class BridgeAccessibility {
    Validate(main,target,pid,project,program,false);
    return new Dictionary<string,object>{{"columns",columns},{"accessible_children",root.ChildCount}};
   }
-  if(action=="grid" || action=="grid_display" || action=="grid_root_inventory" || action=="grid_hybrid_frame"){
-   object result=action=="grid"?BridgeGridReader.ReadInteractive(new GridSource(root)):
+  if(action=="grid_warm_viewport")return WarmGridViewport(main,target,pid,project,program);
+  if(action=="grid_flat_declarations"){
+   object result=BridgeGridReader.ReadFlatDeclarations(new GridSource(root,32));
+   Validate(main,target,pid,project,program,false);return result;
+  }
+  if(action=="grid_after_gvt_move" || action=="grid_after_gvt_move_save"){
+   IntPtr document=GetParent(target);
+   while(document!=IntPtr.Zero && document!=main && Class(GetParent(document))!="MDIClient")document=GetParent(document);
+   string title=document==IntPtr.Zero?"":Text(document);
+   bool expectedTitleState=action=="grid_after_gvt_move_save"?title==program:title==program+"*" || title==program+" *";
+   if(document==main || !expectedTitleState)throw new Exception("GVT move readback requires the exact table and expected save state");
+   AssertNoInitialEditor(target);
+   object result=BridgeGridReader.ReadHybridFrame(new GridSource(root),false,true);
+   Validate(main,target,pid,project,program,false);return result;
+  }
+  if(action=="grid" || action=="grid_display" || action=="grid_root_inventory" || action=="grid_hybrid_frame" || action=="grid_after_field_edit"){
+   object result=action=="grid"?BridgeGridReader.ReadInteractive(root.ChildCount>BridgeGridReader.LargeGridChildren?new GridSource(root,32):new GridSource(root)):
+    action=="grid_after_field_edit"?BridgeGridReader.ReadHybridFrame(new GridSource(root),true):
     action=="grid_hybrid_frame"?BridgeGridReader.ReadHybridFrame(new GridSource(root)):
     action=="grid_root_inventory"?BridgeGridReader.ReadRootInventory(new GridSource(root)):BridgeGridReader.ReadDisplayed(new GridSource(root));
    Validate(main,target,pid,project,program,false);return result;
   }
   if(action=="tree_nodes"){
    var names=new List<string>();int count=0;CollectTreeNames(root,names,0,ref count);return names;
+  }
+  if(action=="tree_item_bounds"){
+   int id;if(!Int32.TryParse(variable,out id) || id<=0)throw new Exception("Expected an observed project-tree item identity");
+   Node item=new Node(root.Object,id);
+   if(item.Name!=program || item.Role!=36)throw new Exception("Project-tree item identity changed");
+   int x,y,w,h;item.Object.accLocation(out x,out y,out w,out h,item.Id);
+   if(w<=2 || h<=2 || (item.State&0x18000)!=0)throw new Exception("Project-tree item is offscreen");
+   object hit=Own(root.Object.accHitTest(x+Math.Min(w/2,24),y+h/2));
+   if(!(hit is int) || (int)hit!=id)throw new Exception("Project-tree geometry hit another item");
+   Validate(main,target,pid,project,program,true);
+   return new Dictionary<string,int>{{"accessibility_id",id},{"x",x},{"y",y},{"width",w},{"height",h}};
   }
   if(action=="tree_inventory"){
    ulong before=Message(target,0x1105,UIntPtr.Zero,IntPtr.Zero).ToUInt64();
@@ -785,7 +1093,8 @@ public static class BridgeAccessibility {
    if(before!=after || before!=(ulong)nodes.Count)throw new Exception("Project tree enumeration is incomplete or changed");
    return new Dictionary<string,object>{{"profile","native-tree-items-msaa-v1"},{"complete",true},{"node_count",nodes.Count},{"tree_count_before",before},{"tree_count_after",after},{"includes_collapsed_items",true},{"atomic_snapshot",false},{"nodes",nodes}};
   }
-  if(action=="open" || action=="tree_context" || keyboardContext){
+  if(action=="open" || action=="tree_context" || keyboardContext || gvtContext){
+   if(gvtContext && program!="全局变量" && !System.Text.RegularExpressions.Regex.IsMatch(program,@"\A变量表_[1-9][0-9]{0,8}\z"))throw new Exception("Unsupported global table context target");
    if((action=="tree_context" || keyboardContext) && program!="程序块" && program!="功能块" && program!="数据类型" && program!="全局变量表" && program!="功能块(FB)" && program!="函数(FC)" && program!="结构体" && program!="软元件表" && program!="功能块实例")throw new Exception("Unsupported creation category");
    List<Node> found=new List<Node>();int count=0;TreeFind(root,program,found,0,ref count);
    if(found.Count!=1)throw new Exception("Expected one exact program tree node; found "+found.Count);

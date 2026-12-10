@@ -7,7 +7,6 @@ its verified empty editor, with another backup before the first source save.
 
 import ctypes
 import json
-import re
 import subprocess
 import time
 from pathlib import Path
@@ -33,33 +32,16 @@ from autoshop_bridge.storage import (
     write_json_new,
     write_new,
 )
-from autoshop_bridge.formats.tables import identifier
+from autoshop_bridge.workflows.object_creation import st_dialog_name as validate_name
 
 PROFILE = "autoshop-4.11.0.5-open-new-litest-dialog"
+CURRENT_PROFILE = "autoshop-4.12.0.3-open-new-litest-dialog"
 LANGUAGES = ["梯形图(LD)", "结构化文本(LiteST)"]
 NATIVE_SUFFIXES = {".st", ".fb", ".stru", ".gvt"}
 
 
 def digest_dialog(state):
     return sha256(json.dumps(state, sort_keys=True, ensure_ascii=True).encode("ascii"))
-
-
-def validate_name(name):
-    reserved = {"MAIN", "CON", "PRN", "AUX", "NUL"}
-    reserved.update(
-        "{}{}".format(prefix, n) for prefix in ("COM", "LPT") for n in range(1, 10)
-    )
-    # Observed AutoShop adds SBR_; keep the full identifier within 63 bytes.
-    if (
-        not isinstance(name, str)
-        or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,58}", name)
-        or not identifier(name)
-        or name.upper() in reserved
-    ):
-        raise BridgeError(
-            "ST dialog name must be 1..59 ASCII identifier characters; reserved names are blocked."
-        )
-    return "SBR_" + name
 
 
 def mirror_state(project):
@@ -176,6 +158,7 @@ class WindowsNewSTDialog:
     CATEGORY = '程序块'
     DIALOG_PROFILE = PROFILE
     LANGUAGE_VISIBLE = True
+    LANGUAGE_INDEX = 1
     def __init__(self, project, pid=None):
         from autoshop_bridge.windows.session import WindowsSession
         from ctypes import wintypes
@@ -187,11 +170,16 @@ class WindowsNewSTDialog:
         self.session.user.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
 
     def inspect(self):
+        from autoshop_bridge.windows.project_lifecycle import observed_version_title
+
         a = self.session
+        title = a.text(a.main)
+        version = observed_version_title(title)
         if (
             not a.is_autoshop(a.pid)
-            or not a.title_matches(a.text(a.main))
-            or not a.text(a.main).startswith("AutoShop V4.11.0.5  ")
+            or not a.title_matches(title)
+            or version is None
+            or not title.startswith(version + "  ")
         ):
             raise BridgeError(
                 "New-object dialog profile requires the exact verified AutoShop project/version."
@@ -324,7 +312,7 @@ class WindowsNewSTDialog:
             project=str(self.project),
             pid=a.pid,
             dialog_hwnd=dialog,
-            profile=self.DIALOG_PROFILE,
+            profile=self.DIALOG_PROFILE.replace("4.11.0.5", version.removeprefix("AutoShop V")),
             name=a.control_text(controls[2816]),
             languages=choices,
             selected_language=choices[selected],
@@ -335,8 +323,8 @@ class WindowsNewSTDialog:
 
     def configure(self, name):
         a = self.session
-        if a.window_message(self.controls[3022], 0x147) != 1:
-            a.window_message(self.controls[3022], 0x14E, 1)
+        if a.window_message(self.controls[3022], 0x147) != self.LANGUAGE_INDEX:
+            a.window_message(self.controls[3022], 0x14E, self.LANGUAGE_INDEX)
             a.window_message(self.dialog, 0x111, 3022 | (1 << 16), self.controls[3022])
         text = ctypes.create_unicode_buffer(name)
         if not a.window_message(self.controls[2816], 0xC, 0, ctypes.addressof(text)):
@@ -391,7 +379,7 @@ def create_st(
     adapter = backend or WindowsNewSTDialog(project, pid)
     before = adapter.inspect()
     if (
-        before.get("profile") != PROFILE
+        before.get("profile") not in (PROFILE, CURRENT_PROFILE)
         or before.get("category") != "程序块"
         or before.get("languages") != LANGUAGES
     ):

@@ -2,6 +2,7 @@
 
 import re
 import struct
+from math import prod
 from dataclasses import dataclass
 
 from autoshop_bridge.errors import BridgeError, FormatRejection
@@ -17,6 +18,13 @@ SCALAR_CODES = {1, 4, 16, 32, 4096, 8192}
 STANDALONE_SCALAR_CODES = SCALAR_CODES | BYTE_IP_CODES
 ADD_TYPES = {"BOOL": 1, "INT": 4, "DINT": 16, "REAL": 32}  # Legacy fixed-width enumeration; use descriptor for additions.
 UNALLOCATED_ADDRESS = 0xFFFFFFFF  # AutoShop's saved new-scalar address sentinel.
+GVT_RETENTION_FLAGS = {0x101: False, 0x102: True}
+
+
+def new_empty_gvt():
+    """Empty named GVT archive saved by AutoShop V4.12.0.3."""
+    from autoshop_bridge.formats.empty_table import DECLARATION_TAIL
+    return (b'AutoShop' + bytes(12) + b'6.0\0\x006.0\0\0\0clQobtqa' + bytes(96) + DECLARATION_TAIL)
 
 
 def comment_display(text):
@@ -145,6 +153,26 @@ def registered_structure_definition(name, definitions):
     return definition
 
 
+def gvt_array_definition(array):
+    """Encode the observed declaration suffix and return its two DWORD groups."""
+    element = descriptor(array.element_type)
+    element_code = element.code if element is not None else 64
+    total = prod(array.dimensions)
+    if total > 0xFFFFFFFF:
+        raise FormatRejection(
+            "GVT ARRAY count/dimensions exceed the native unsigned DWORD fields.",
+            code="array_type_invalid",
+            context=dict(stage="gvt_array_descriptor", field="dimensions", value=list(array.dimensions),
+                         data_type=array.canonical, reason="native_u32_field_overflow"),
+        )
+    prefix = [128, element_code, total]
+    trailer = [0, 1, 1] if len(array.dimensions) == 1 else [1, *array.dimensions]
+    # Only named and STRING elements carry a CString between the two groups.
+    text = string(array.element_type) if element_code in (64, 2048) else b""
+    encoded = b"\0" + struct.pack("<III", *prefix) + text + struct.pack("<III", *trailer)
+    return prefix, trailer, encoded
+
+
 def addition_type(op, kind, structure_definitions=None):
     """Scalar/ARRAY identity, or a registered STRU member; no named defaults."""
     scalar = descriptor(op.get("data_type"))
@@ -263,6 +291,10 @@ class Row:
     spans: dict
     metadata: dict
 
+    def gvt_retention(self):
+        """Decode only the exact flag words observed in saved GVT declarations."""
+        return GVT_RETENTION_FLAGS.get(self.metadata.get("flags_raw"))
+
     def document(self):
         data_type = self.type_text or TYPES.get(self.type_code)
         array_diagnostic = None
@@ -330,6 +362,15 @@ class Table:
                     raise BridgeError("Expected one exact table row name.")
                 row = matches[0]
                 field = op["field"]
+                if field == "data_type" and current.kind == "stru":
+                    encoded = _structure_member_type(row, op["expected"], op["value"])
+                    if op["expected"] == op["value"]:
+                        continue
+                    end = row.spans["name"][0]
+                    if result[row.start:end] != string(row.type_text) + struct.pack("<I", row.type_code):
+                        raise BridgeError("Unsupported native structure member type framing: {}.".format(row.name))
+                    result = result[:row.start] + encoded + result[end:]
+                    continue
                 if (
                     not isinstance(field, str)
                     or field not in ("name", "comment", "initial_value")
@@ -386,23 +427,8 @@ class Table:
                         # repeated STRING descriptor code. Not an ARRAY tail.
                         encoded += string(descriptor(op["data_type"]).type_text) + struct.pack("<I", 2048)
                     elif code == 128:
-                        array = array_descriptor(op["data_type"])
-                        element = descriptor(array.element_type)
-                        element_code = element.code if element is not None else 64
-                        total = array.dimensions[0] if len(array.dimensions) == 1 else array.dimensions[0] * array.dimensions[1]
-                        trailer = (0, 1, 1) if len(array.dimensions) == 1 else (1, *array.dimensions)
-                        encoded += b"\0" + struct.pack("<III", 128, element_code, total)
-                        if element_code == 2048:
-                            # ARRAY element capacity is one CString between
-                            # prefix and trailer, with no standalone STRING's
-                            # repeated 2048 DWORD.
-                            encoded += string(descriptor(array.element_type).type_text)
-                        elif element_code == 64:
-                            # Named structure ARRAYs use the exact root name;
-                            # their new GVT native initializer remains empty,
-                            # independently from FB's value/comment template.
-                            encoded += string(array.element_type)
-                        encoded += struct.pack("<III", *trailer)
+                        _, _, definition = gvt_array_definition(array_descriptor(op["data_type"]))
+                        encoded += definition
                 pos = current.count_offset
                 result = (
                     result[:pos]
@@ -427,6 +453,36 @@ class Table:
                 if self.kind == "gvt" and from_gvt_row(verified.rows[-1]) != array_descriptor(op["data_type"]):
                     raise BridgeError("GVT ARRAY candidate differs from requested element/dimensions.")
         return result
+
+
+def _structure_member_type(row, expected, value):
+    """Encode only the observed numeric member and one-dimensional ARRAY layouts."""
+    if not isinstance(expected, str) or not isinstance(value, str) or expected != row.document()["data_type"]:
+        raise BridgeError("Structure member type baseline differs: {}.".format(row.name))
+    if not row.type_text and row.type_code in ADD_TYPES.values() and value in ADD_TYPES:
+        return string("") + struct.pack("<I", ADD_TYPES[value])
+    if row.type_code == 128:
+        before, after = array_descriptor(row.type_text), array_descriptor(value)
+        if (before is not None and after is not None and before.canonical == row.type_text
+                and after.canonical == value and len(before.dimensions) == len(after.dimensions) == 1
+                and before.element_type == after.element_type and before.element_type in ADD_TYPES):
+            return string(after.type_text) + struct.pack("<I", after.code)
+    raise BridgeError("Structure member type change requires a BOOL/INT/DINT/REAL scalar or a one-dimensional "
+                      "array resize with the same element type: {}.".format(row.name))
+
+
+def structure_type_changes(before, after, operations):
+    selected = {op["name"] for op in operations if op["op"] == "set" and op["field"] == "data_type"}
+    if not selected:
+        return []
+    original = {row.name: row.document()["data_type"] for row in before.rows if row.name in selected}
+    changes = []
+    for row in after.rows:
+        if row.name in original:
+            dtype = row.document()["data_type"]
+            if dtype != original[row.name]:
+                changes.append(dict(name=row.name, before=original[row.name], after=dtype))
+    return changes
 
 
 def struct_rows(raw, reader, count):
@@ -481,9 +537,14 @@ def gvt_rows(raw, reader, count):
         if not name.isidentifier() or name.casefold() in names:
             raise BridgeError("Invalid/duplicate GVT variable name.")
         names.add(name.casefold())
-        flags, address = reader.u32(), reader.u32()
+        flags = reader.u32()
+        address_start = reader.pos
+        address = reader.u32()
+        spans["address_raw"] = (address_start, reader.pos)
         comment = read_string(reader, spans, "comment")
+        device_start = reader.pos
         device = unicode_string(reader)
+        spans["device_address"] = (device_start, reader.pos)
         fields = [reader.u32(), reader.u32()]
         metadata = dict(
             related_type_code=related,
@@ -494,18 +555,20 @@ def gvt_rows(raw, reader, count):
         )
         text = ""
         if code == 64:
-            text = reader.string()
+            text = read_string(reader, spans, "type_text")
             if not text.isidentifier():
                 raise BridgeError("Invalid GVT structure reference.")
         elif code == 2048:
-            text = reader.string()
+            text = read_string(reader, spans, "type_text")
             scalar = descriptor(text)
             repeated_code = reader.u32()
             if scalar is None or scalar.code != 2048 or scalar.canonical != text or repeated_code != 2048:
                 raise BridgeError("Unsupported GVT STRING descriptor.")
             metadata["string_descriptor_code_raw"] = repeated_code
         elif code == 128:
+            descriptor_start = reader.pos
             text, prefix, trailer = _read_array_descriptor(reader)
+            spans["array_definition"] = (descriptor_start, reader.pos)
             metadata["array_descriptor_raw"] = prefix
             metadata["array_trailer_raw"] = trailer
         rows.append(

@@ -17,11 +17,11 @@ MAX_ALLOCATION = 16 * 1024 * 1024
 _UNCONFIGURED_READONLY_PROFILE = "experimental-ld-clipboard-v3-unconfigured-call-readonly-v1"
 
 
-def decode(raw, *, whole_requested=False):
-    return _decode_records(raw, whole_requested=whole_requested)
+def decode(raw, *, whole_requested=False, standalone_62=False):
+    return _decode_records(raw, whole_requested=whole_requested, standalone_62=standalone_62)
 
 
-def _decode_records(raw, *, whole_requested=False, _readonly_unconfigured=False):
+def _decode_records(raw, *, whole_requested=False, _readonly_unconfigured=False, standalone_62=False):
     """Shared framing; only the separate readonly entry enables the exception."""
     require(18 <= len(raw) <= MAX_ALLOCATION, "clipboard allocation size")
     reader = Reader(raw, 0, len(raw))
@@ -32,7 +32,7 @@ def _decode_records(raw, *, whole_requested=False, _readonly_unconfigured=False)
     require(0 < count <= MAX_RECORDS, "clipboard element count")
     nodes, identities = [], set()
     for _ in range(count):
-        node = element_record(reader, clipboard=True,
+        node = element_record(reader, clipboard=True, standalone_62=standalone_62,
                               _readonly_clipboard_unconfigured=_readonly_unconfigured)
         require(node["id"] not in identities, "duplicate clipboard element identity")
         require(top <= node["row_raw"] <= bottom and left <= node["column_raw"] <= right,

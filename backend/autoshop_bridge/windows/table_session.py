@@ -1,6 +1,8 @@
 """Windows adapter for native structure/global variable table documents."""
 
 import copy
+from contextlib import contextmanager
+import ctypes
 import json
 import re
 import stat
@@ -36,14 +38,94 @@ GLOBAL_COLUMNS = dict(
     value4="数据值4",
     full_name="全名称",
 )
+GVT_RETENTION_DISPLAY = {False: "不保持", True: "保持"}
+GVT_EDITOR_FIELDS = frozenset(("comment", "initial_value", "retention"))
 
 _GVT_PHYSICAL_COLUMNS = (
     "序号", "变量名", "数据类型", "隐藏初始值", "初始值", "掉电保持", "网络公开", "注释",
     "软元件地址", "分配地址", "长度", "ID", "当前值", "数据值1", "数据值2", "数据值3", "数据值4", "全名称",
 )
 _GVT_REQUIRED_ROOT_FIELDS = (0, 1, 2, 5, 6, 10, 11)
+_GVT_PLAIN_SCALARS = {"BOOL", "INT", "DINT", "REAL", "BYTE", "IP"}
+_GVT_CACHE_EDIT_FIELDS = {2: "data_type", 3: "initial_value", 4: "initial_value", 5: "retention", 7: "comment"}
 _GVT_MISSING_ROOT_MARKER = "HYBRID_ROOT_FIELDS_MISSING:"
 _GVT_FRAME_REQUIRED_MARKER = "HYBRID_FRAME_REQUIRED:"
+_GVT_COLD_OVERLAY_MARKER = "GVT_COLD_COMPACT_OVERLAY:"
+_GVT_STALE_NUMBER_MARKER = "Invalid/duplicate declaration row"
+_GVT_FLAT_NUMBER_MARKER = "Expected uniquely named flat GVT declarations with increasing display numbers"
+_GVT_MONITOR_ORDER_MARKER = "Monitor root/order differs from declaration:"
+
+
+def verify_prepared_gvt_rows(current, observed, record, dirty):
+    if dirty:
+        raise BridgeError('Metadata preparation changed table dirty state.')
+    record['materialized_fields'].extend(gvt_metadata_growth(current, observed))
+    return copy.deepcopy(observed)
+
+
+def gvt_metadata_growth(current, observed):
+    """Verify declaration equality with only blank display metadata filled."""
+    if len(observed) != len(current):
+        raise BridgeError('Declaration count changed during metadata preparation.')
+    changes = []
+    for before, after in zip(current, observed):
+        if set(before) != set(after):
+            raise BridgeError('Declaration columns changed during metadata preparation.')
+        for field, value in before.items():
+            actual = after[field]
+            if actual == value:
+                continue
+            if field not in ('id', 'bit_length') or value != '':
+                raise BridgeError('Existing declaration changed during metadata preparation: ' + before['name'] + '.' + field)
+            pattern = r'[1-9][0-9]*' if field == 'id' else r'nBitLen:[1-9][0-9]*'
+            if not isinstance(actual, str) or not re.fullmatch(pattern, actual):
+                raise BridgeError('Unsupported actual declaration metadata during preparation: ' + field)
+            changes.append(dict(name=before['name'], field=field, before=value, after=actual))
+    return changes
+
+
+def _materialized_global_fields(original, reply, name, physical, physical_rows):
+    if (not isinstance(reply, dict) or reply.get("status") != "gvt_root_fields_observed"
+            or reply.get("name") != name or reply.get("row") != physical or reply.get("physical_rows") != physical_rows
+            or reply.get("selection_dispatched") is not False
+            or type(reply.get("scroll_dispatches")) is not int or not 0 <= reply["scroll_dispatches"] <= 20):
+        raise BridgeError("GVT root materialization receipt differs from the requested row.")
+    values = reply.get("values")
+    if (not isinstance(values, list) or len(values) != len(_GVT_PHYSICAL_COLUMNS)
+            or any(not isinstance(value, str) for value in values)):
+        raise BridgeError("GVT root materialization returned incomplete fields.")
+    actual = dict(zip(_GVT_PHYSICAL_COLUMNS, values))
+    stable = ["变量名", "数据类型", "掉电保持", "网络公开", "注释", "软元件地址", "分配地址", "全名称"]
+    if original["数据类型"] in _GVT_PLAIN_SCALARS:
+        stable.extend(("隐藏初始值", "初始值"))
+    if (actual["序号"] != str(physical) or actual["变量名"] != name or actual["全名称"] != name
+            or any(actual[key] != original[key] for key in stable)
+            or not re.fullmatch(r"nBitLen:[1-9][0-9]*", actual["长度"])
+            or not re.fullmatch(r"[1-9][0-9]*", actual["ID"])):
+        raise BridgeError("Materialized GVT declaration differs from its original fields: " + name)
+    fields = {key: actual[key] for key in ("长度", "ID") if not original[key]}
+    if any(original[key] and original[key] != actual[key] for key in ("长度", "ID")):
+        raise BridgeError("GVT root changed an already observed ID or length: " + name)
+    return fields
+
+
+def _same_global_declarations(captured, later):
+    if len(captured) != len(later):
+        return False
+    columns = (*_GVT_PHYSICAL_COLUMNS[:12], "全名称")
+    return all(new[key] == old[key] or (key in ("长度", "ID") and new[key] == "")
+               for old, new in zip(captured, later) for key in columns)
+
+
+def _real_initial_display_matches(raw, displayed):
+    if raw == displayed:
+        return True
+    # AutoShop V4.12.0.3 can pad the visible GVT REAL column to six places
+    # while keeping the exact entered text in the hidden/native field.
+    if re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]{1,6})?", raw) is None:
+        return False
+    whole, _, fraction = raw.partition(".")
+    return displayed == whole + "." + fraction.ljust(6, "0")
 
 
 def normalize_rows(raw, kind):
@@ -69,8 +151,9 @@ def normalize_rows(raw, kind):
     return rows
 
 
-def assert_native_table(obj, rows, *, strict_array_names=()):
+def assert_native_table(obj, rows, *, strict_array_names=(), strict_retention_names=(), exact_array_initials=()):
     strict_arrays=set(strict_array_names);verified_arrays=[];unverified_arrays=[]
+    strict_retentions = set(strict_retention_names)
     display_comment = structure_comment_display if obj.kind == 'stru' else comment_display
     if len(obj.rows) != len(rows):
         raise BridgeError("Table editor/native row count differs.")
@@ -122,6 +205,11 @@ def assert_native_table(obj, rows, *, strict_array_names=()):
                 "Table editor/native data type differs: {}.".format(native.name)
             )
         if obj.kind == "gvt":
+            if native.type_code == 128 and native.name in exact_array_initials and native.initial_raw != ui["initial_raw"]:
+                raise BridgeError("Table editor/native ARRAY initial value differs: " + native.name)
+            if (native.name in strict_retentions
+                    and GVT_RETENTION_DISPLAY.get(native.gvt_retention()) != ui["retention"]):
+                raise BridgeError("Table editor/native GVT retention differs: " + native.name)
             if (
                 native.type_code in (1, 4, 16, 32, 2048, 4096, 8192)
                 and native.initial_raw != ui["initial_raw"]
@@ -148,18 +236,33 @@ def assert_native_table(obj, rows, *, strict_array_names=()):
                     verified_names=verified_arrays,unverified_native_fields=unverified_arrays)
 
 
-def add_row(adapter, before, op, kind, complex_type=False, preflight_types=()):
-    """Append via the IDE, verify observed defaults and every committed field."""
-    actual = adapter.set_cell("#row:" + str(len(before) + 1), "name", "", op["name"])
-    if len(actual) != len(before) + 1 or actual[:-1] != before:
+def add_row(adapter, before, op, kind, complex_type=False, preflight_types=(), before_insert=None):
+    """Create a verified default row, then commit the requested fields."""
+    position = len(before)
+    if kind == "gvt" and ("before" in op or "after" in op):
+        side = "before" if "before" in op else "after"
+        matches = [i for i, existing in enumerate(before) if existing["name"] == op[side]]
+        if len(matches) != 1:
+            raise BridgeError("GVT insertion anchor differs from the current live declaration names.")
+        position = matches[0] + (side == "after")
+    siblings = before[:position] + [dict(row, row=str(i + 2)) for i, row in enumerate(before[position:], position)]
+
+    def siblings_match(rows):
+        return len(rows) == len(before) + 1 and rows[:position] + rows[position + 1:] == siblings
+
+    if position == len(before):
+        actual = adapter.set_cell("#row:" + str(position + 1), "name", "", op["name"])
+    else:
+        actual = adapter.insert_before(before[position]["name"], op["name"], before_dispatch=before_insert)
+    if not siblings_match(actual):
         raise BridgeError("New table row altered existing rows.")
-    row = actual[-1]
+    row = actual[position]
     if not row["id"].isdigit() or row["id"] in {r["id"] for r in before}:
         raise BridgeError("New table row has an invalid/duplicate ID.")
     columns = STRUCT_COLUMNS if kind == "stru" else GLOBAL_COLUMNS
     expected = {key: "" for key in columns}
     expected.update(
-        row=str(len(before) + 1), id=row["id"], name=op["name"], data_type="BOOL"
+        row=str(position + 1), id=row["id"], name=op["name"], data_type="BOOL"
     )
     if kind == "gvt":
         expected.update(
@@ -183,6 +286,10 @@ def add_row(adapter, before, op, kind, complex_type=False, preflight_types=()):
 
     def commit(field, old, value):
         updated = adapter.set_cell(op["name"], field, old, value)
+        if (kind == "gvt" and field == "initial_value" and op["data_type"] == "REAL"
+                and len(updated) == len(desired)
+                and _real_initial_display_matches(value, updated[position]["initial_value"])):
+            desired[position]["initial_value"] = updated[position]["initial_value"]
         if updated != desired:
             raise BridgeError(
                 "New table row full readback differs after {}.".format(field)
@@ -198,28 +305,28 @@ def add_row(adapter, before, op, kind, complex_type=False, preflight_types=()):
             if choices.count('ARRAY')!=1 or adapter.grid()!=desired:
                 raise BridgeError('ARRAY selector differs from the verified default row.')
             updated=adapter.set_cell(op['name'],'data_type','BOOL',op['data_type'])
-            if len(updated)!=len(desired) or updated[:-1]!=desired[:-1]:
+            if not siblings_match(updated):
                 raise BridgeError('ARRAY type change altered existing table rows.')
-            if not array_ui_type_matches(array,updated[-1]['data_type']):
+            if not array_ui_type_matches(array,updated[position]['data_type']):
                 raise BridgeError('ARRAY type selection returned a different capacity, element type or dimensions.')
-            expected_row=copy.deepcopy(desired[-1]);expected_row['data_type']=updated[-1]['data_type']
+            expected_row=copy.deepcopy(desired[position]);expected_row['data_type']=updated[position]['data_type']
             if kind=='gvt':
-                for field in ('initial_raw','initial_value','bit_length'):expected_row[field]=updated[-1][field]
-            if updated[-1]!=expected_row:
+                for field in ('initial_raw','initial_value','bit_length'):expected_row[field]=updated[position][field]
+            if updated[position]!=expected_row:
                 raise BridgeError('ARRAY type change altered element/dimensions or unrelated new-row fields.')
             desired=updated
         elif scalar is not None and scalar.code==2048:
             updated=adapter.set_cell(op['name'],'data_type','BOOL',op['data_type'])
-            if len(updated)!=len(desired) or updated[:-1]!=desired[:-1]:
+            if not siblings_match(updated):
                 raise BridgeError('STRING type change altered existing table rows.')
             allowed_types=(scalar.canonical,'STRING') if scalar.string_length==STRING_DEFAULT_LENGTH else (scalar.canonical,)
-            if updated[-1]['data_type'] not in allowed_types:
+            if updated[position]['data_type'] not in allowed_types:
                 raise BridgeError('STRING type change returned an unexpected display capacity.')
-            desired[-1]['data_type']=updated[-1]['data_type']
+            desired[position]['data_type']=updated[position]['data_type']
             if kind=='gvt':
                 # The normal STRING<20> save has empty hidden/display defaults
                 # and 160 bits. No structure preview or scalar integer default.
-                desired[-1].update(initial_raw='',initial_value='',
+                desired[position].update(initial_raw='',initial_value='',
                                    bit_length='nBitLen:'+str(scalar.string_length*8))
             if updated!=desired:
                 raise BridgeError('STRING type change altered unrelated new-row fields or defaults.')
@@ -227,7 +334,7 @@ def add_row(adapter, before, op, kind, complex_type=False, preflight_types=()):
             # Independent V4.11.0.5 GVT saves: BYTE is eight bits and IP is
             # thirty-two bits; both expose their complete literal defaults.
             bits,initial=(8,'0') if scalar.code==8192 else (32,'192.168.1.0')
-            desired[-1].update(data_type=op['data_type'],initial_raw=initial,
+            desired[position].update(data_type=op['data_type'],initial_raw=initial,
                                initial_value=initial,bit_length='nBitLen:'+str(bits))
             updated=adapter.set_cell(op['name'],'data_type','BOOL',op['data_type'])
             if updated!=desired:
@@ -240,48 +347,48 @@ def add_row(adapter, before, op, kind, complex_type=False, preflight_types=()):
             if choices.count(op["data_type"]) != 1 or adapter.grid() != desired:
                 raise BridgeError("Complex table type selector differs from the preflight.")
             updated = adapter.set_cell(op["name"], "data_type", "BOOL", op["data_type"])
-            if len(updated) != len(desired) or updated[:-1] != desired[:-1]:
+            if not siblings_match(updated):
                 raise BridgeError("Complex type change altered existing table rows.")
             # These are IDE-produced opaque display fields, not inferred native
             # initializer syntax or a guessed structure layout/bit length.
             allowed = {"data_type", "initial_value", "initial_raw", "bit_length"}
-            expected_row = copy.deepcopy(desired[-1])
+            expected_row = copy.deepcopy(desired[position])
             for field in allowed:
-                expected_row[field] = updated[-1][field]
-            if updated[-1] != expected_row or updated[-1]["data_type"] != op["data_type"]:
+                expected_row[field] = updated[position][field]
+            if updated[position] != expected_row or updated[position]["data_type"] != op["data_type"]:
                 raise BridgeError("Complex type change altered unrelated new-row fields.")
             desired = updated
         else:
-            desired[-1]["data_type"] = op["data_type"]
+            desired[position]["data_type"] = op["data_type"]
             if kind == "gvt":
                 bits = 32 if op["data_type"] in ("DINT", "REAL") else 16
-                desired[-1].update(
+                desired[position].update(
                     initial_raw="0", initial_value="0", bit_length="nBitLen:" + str(bits)
                 )
             if kind == "gvt" and op["data_type"] == "REAL":
                 updated = adapter.set_cell(op["name"], "data_type", "BOOL", "REAL")
-                if len(updated) != len(desired) or updated[:-1] != desired[:-1]:
+                if not siblings_match(updated):
                     raise BridgeError("REAL type change altered existing table rows.")
                 # Native REAL archives differ between FB and GVT and the IDE
                 # owns its new-row default spelling. Freeze the actual default
                 # while retaining every unrelated field and the known 32 bits.
-                if updated[-1]["initial_value"] != updated[-1]["initial_raw"]:
+                if not _real_initial_display_matches(updated[position]["initial_raw"], updated[position]["initial_value"]):
                     raise BridgeError("REAL hidden/display initializer differs.")
-                desired[-1].update(initial_raw=updated[-1]["initial_raw"],
-                                   initial_value=updated[-1]["initial_value"])
+                desired[position].update(initial_raw=updated[position]["initial_raw"],
+                                   initial_value=updated[position]["initial_value"])
                 if updated != desired:
                     raise BridgeError("REAL type change altered unrelated new-row fields.")
             else:
                 commit("data_type", "BOOL", op["data_type"])
-    if kind == "gvt" and not complex_type and array_descriptor(op['data_type']) is None and op["initial_value"] != desired[-1]["initial_value"]:
-        old = desired[-1]["initial_value"]
-        desired[-1].update(
+    if kind == "gvt" and not complex_type and array_descriptor(op['data_type']) is None and op["initial_value"] != desired[position]["initial_value"]:
+        old = desired[position]["initial_value"]
+        desired[position].update(
             initial_raw=op["initial_value"], initial_value=op["initial_value"]
         )
         commit("initial_value", old, op["initial_value"])
     if op["comment"]:
-        desired[-1]["comment"] = (structure_comment_display if kind == 'stru' else comment_display)(op["comment"])
-        commit("comment", "", desired[-1]["comment"])
+        desired[position]["comment"] = (structure_comment_display if kind == 'stru' else comment_display)(op["comment"])
+        commit("comment", "", desired[position]["comment"])
     return desired
 
 
@@ -333,6 +440,75 @@ class WindowsTableSession(WindowsSession):
         self.validate_handles()
         return self.hwnd
 
+    def validate_insert_before(self):
+        if self.kind != 'gvt' or not self.text(self.main).startswith('AutoShop V4.12.0.3  '):
+            raise BridgeError('Positioned declaration insertion requires the observed AutoShop V4.12.0.3 GVT editor.')
+
+    def insert_before(self, anchor, name, *, before_dispatch=None):
+        from autoshop_bridge.windows.declaration_edit import NormalDeleteDriver, open_declaration_row_menu
+
+        self.validate_insert_before()
+        menu_driver = NormalDeleteDriver(self, 'gvt')
+        menu_driver.validate()
+        self.restore_for_cell_edit()
+        self.activate()
+        grid = self.variable_grid()
+        rows, inventory, context = self._read_gvt_frame_pair()
+        roots = [root for root in inventory['roots'] if root['full_name'] == anchor]
+        if rows is None or len(roots) != 1:
+            raise BridgeError('Cannot resolve the exact positioned GVT anchor in a complete live frame.')
+        root = roots[0]
+        physical = root['physical_row']
+        self.select_cell_for_edit(grid, anchor, 'name', anchor)
+        if before_dispatch:
+            before_dispatch()
+        self._gvt_prepare_guard(context['identity'], context['baseline'], context['handles'], context['dirty'])
+        if self.window_message(self.user.GetParent(self.program_window), 0x0229) != self.program_window:
+            raise BridgeError('The positioned GVT document is no longer active.')
+        popup = open_declaration_row_menu(self, grid, menu_driver._owned_popups)
+        self.post(popup, 0x100, ord('I'))  # Observed Insert Row (I) in this GVT menu.
+        self.post(popup, 0x101, ord('I'))
+
+        def editors():
+            return [window for window in self.children(grid)
+                    if self.class_name(window).startswith('ATL:') and self.user.IsWindowVisible(window)]
+
+        self.wait_until(lambda: not menu_driver._owned_popups() and len(editors()) == 1,
+                        'positioned GVT default name editor')
+        control, = editors()
+        pending = self.control_text(control)
+        page = self.accessible('grid_diagnostic_page', grid, offset=physical, limit=2)
+        visible = page.get('raw_rows', [])
+        if (page.get('profile') != 'autoshop-gvt-raw-matrix-page-v1' or page.get('stable_two_pass') is not True
+                or page.get('physical_rows') != inventory['physical_rows'] + 1 or page.get('offset') != physical
+                or len(visible) != 2 or any(len(row) != len(_GVT_PHYSICAL_COLUMNS) for row in visible)
+                or re.fullmatch(r'var_[1-9][0-9]*', pending) is None
+                or pending.casefold() in {row['full_name'].casefold() for row in inventory['roots']}
+                or visible[0][1:7] != [pending, 'BOOL', 'OFF', 'OFF', '不保持', '私有']
+                or visible[0][17] != pending or visible[1][17] != anchor or visible[1][11] != root['row'][11]):
+            raise BridgeError('AutoShop opened an unverified inserted GVT row; inspect the editor before continuing.')
+        if before_dispatch:
+            before_dispatch()
+        if (self.variable_grid() != grid or editors() != [control] or self.control_text(control) != pending
+                or self.window_message(self.user.GetParent(self.program_window), 0x0229) != self.program_window
+                or self._gvt_prepare_process_identity() != context['identity']
+                or self._gvt_prepare_source_states(context['baseline']) != context['baseline']['states']):
+            raise BridgeError('Target or native baseline changed before committing the inserted GVT name.')
+        payload = ctypes.create_unicode_buffer(name)
+        if not self.window_message(control, 0x000C, 0, ctypes.addressof(payload)) or self.control_text(control) != name:
+            raise BridgeError('Inserted GVT name editor rejected the requested name.')
+        self.post(control, 0x100, 13)
+        self.post(control, 0x101, 13)
+        self.wait_until(lambda: not self.user.IsWindowVisible(control), 'positioned GVT name commit')
+        try:
+            return self.grid()
+        except BridgeError as exc:
+            if not any(marker in str(exc) for marker in (_GVT_STALE_NUMBER_MARKER, _GVT_FLAT_NUMBER_MARKER)):
+                raise
+        refreshed = self._gvt_warm_viewport(inserted=dict(physical_row=physical,
+                                                          physical_rows=inventory['physical_rows'] + 1, variable=name))
+        return normalize_rows(refreshed, self.kind)
+
     def read(self):
         self.validate_handles()
         return EditorState(
@@ -343,21 +519,163 @@ class WindowsTableSession(WindowsSession):
             title=self.text(self.main),
         )
 
-    def raw_grid(self):
+    def raw_grid(self, *, allow_view_preparation=True):
         self.assert_no_cell_edit()
         if self.kind == "gvt":
             self._gvt_verified_frame = None
+            self.last_field_readbacks = {}
+            if any(field == "data_type" for _, field in getattr(self, "_gvt_field_edits", {})):
+                # Changing an ARRAY length can relocate monitor roots and leave a
+                # stale type in the compact cache. Verify both actual frames.
+                rows, _, _ = self._read_gvt_frame_pair()
+                return rows
         try:
             return self.accessible("grid", self.variable_grid())
         except BridgeError as exc:
-            if (self.kind != "gvt" or not any(marker in str(exc) for marker in (
-                    _GVT_MISSING_ROOT_MARKER, _GVT_FRAME_REQUIRED_MARKER))
-                    or getattr(self, "_gvt_root_preparing", False)):
+            if self.kind != "gvt" or getattr(self, "_gvt_root_preparing", False):
                 raise
-            raw, inventory, context = self._read_gvt_frame_pair()
+            move_readback = self._gvt_move_frame_action(self.dirty()) if getattr(self, '_gvt_move_readback', None) else None
+            if _GVT_STALE_NUMBER_MARKER in str(exc):
+                try:
+                    return self._read_flat_gvt_declarations()
+                except BridgeError as flat_error:
+                    if not (move_readback and _GVT_FLAT_NUMBER_MARKER in str(flat_error)):
+                        raise
+                    return self._read_gvt_move_roots()
+            if move_readback and _GVT_MONITOR_ORDER_MARKER in str(exc):
+                return self._read_gvt_move_roots()
+            if _GVT_COLD_OVERLAY_MARKER in str(exc):
+                if not allow_view_preparation:
+                    raise
+                return self._gvt_warm_viewport()
+            if not any(marker in str(exc) for marker in (_GVT_MISSING_ROOT_MARKER, _GVT_FRAME_REQUIRED_MARKER)):
+                raise
+            try:
+                raw, inventory, context = self._read_gvt_frame_pair()
+            except BridgeError as frame_error:
+                if allow_view_preparation and _GVT_COLD_OVERLAY_MARKER in str(frame_error):
+                    return self._gvt_warm_viewport()
+                raise
             if raw is not None:
                 return raw
+            if not allow_view_preparation:
+                raise BridgeError('The live GVT root fields are incomplete without view preparation.')
             return self._prepare_gvt_read_roots(inventory, context)
+
+    @contextmanager
+    def gvt_move_readback(self, *, after_save=False):
+        previous = getattr(self, '_gvt_move_readback', None)
+        self._gvt_move_readback = 'saved' if after_save else 'editing'
+        try:
+            yield
+        finally:
+            self._gvt_move_readback = previous
+
+    def _gvt_move_frame_action(self, dirty):
+        mode = getattr(self, '_gvt_move_readback', None)
+        if dirty and mode == 'editing':
+            return 'grid_after_gvt_move'
+        if not dirty and mode == 'saved':
+            return 'grid_after_gvt_move_save'
+        return None
+
+    def _read_gvt_move_roots(self):
+        rows, _, _ = self._read_gvt_frame_pair()
+        if rows is None:
+            raise BridgeError('GVT move readback has incomplete physical root fields.')
+        return rows
+
+    def _read_flat_gvt_declarations(self):
+        parent = self.user.GetParent(self.program_window)
+        handles = (self.main, self.pid, self.program_window, self.hwnd)
+        identity = self._gvt_prepare_process_identity()
+        baseline = self._gvt_prepare_source_baseline()
+        dirty = self.dirty()
+        self._gvt_prepare_guard(identity, baseline, handles, dirty)
+        if self.window_message(parent, 0x0229) != self.program_window:
+            raise BridgeError('Flat GVT declaration readback requires the exact active tab.')
+        result = self.accessible('grid_flat_declarations', self.variable_grid())
+        self._gvt_prepare_guard(identity, baseline, handles, dirty)
+        if self.window_message(parent, 0x0229) != self.program_window:
+            raise BridgeError('Active GVT tab changed during flat declaration readback.')
+        if (not isinstance(result, dict) or result.get('stable_two_pass') is not True
+                or not isinstance(result.get('rows'), list) or not isinstance(result.get('display_row_numbers'), list)
+                or result.get('physical_rows') != len(result['rows']) + 2
+                or len(result['display_row_numbers']) != len(result['rows'])):
+            raise BridgeError('Incomplete flat GVT declaration readback.')
+        self.last_grid_read = dict(read_scope='declarations', declaration_layout='flat_display_sequence',
+                                   physical_rows=result['physical_rows'], stable_two_pass=True,
+                                   display_row_numbers=result['display_row_numbers'])
+        return result['rows']
+
+    def draft_grid(self, *, int_array_names=()):
+        if not int_array_names:
+            return self.raw_grid(allow_view_preparation=False)
+        rows, inventory, _ = self._read_gvt_frame_pair()
+        if rows is None:
+            raise BridgeError('The live GVT root fields are incomplete without view preparation.')
+        # The compact declaration cache may still contain the old initializer
+        # when an array leaf has changed. Use only the verified physical root.
+        initials = {root['full_name']: root['row'][3] for root in inventory['roots']
+                    if root['full_name'] in int_array_names and root['row'][4] == '...'}
+        column = GLOBAL_COLUMNS['initial_raw']
+        name_column = GLOBAL_COLUMNS['name']
+        return [dict(row, **{column: initials.get(row[name_column], '')})
+                if row[name_column] in int_array_names else row for row in rows]
+
+    def _gvt_warm_viewport(self, *, inserted=None):
+        """Scroll so that AutoShop materializes its own verified physical fields."""
+        dirty = inserted is not None
+        if self.dirty() is not dirty or getattr(self, "_gvt_viewport_preparing", False):
+            raise BridgeError("GVT viewport refresh requires its qualified dirty state and an unprepared view.")
+        self._gvt_viewport_preparing = True
+        record = dict(status="preparing", scroll_dispatches=0, batches=0,
+                      selection_dispatched=False, native_values_used=False)
+        self.last_viewport_preparation = record
+        try:
+            handles = (self.main, self.pid, self.program_window, self.hwnd)
+            identity, baseline = self._gvt_prepare_process_identity(), self._gvt_prepare_source_baseline()
+            self._gvt_prepare_guard(identity, baseline, handles, dirty)
+            self.restore_for_cell_edit()
+            self.activate()
+            full_names = None
+            while True:
+                self._gvt_prepare_guard(identity, baseline, handles, dirty)
+                if dirty and self.window_message(self.user.GetParent(self.program_window), 0x0229) != self.program_window:
+                    raise BridgeError('GVT insert viewport refresh requires the exact active table.')
+                action = "grid_refresh_inserted_viewport" if dirty else "grid_warm_viewport"
+                reply = self.accessible(action, self.variable_grid(), **(inserted or {}))
+                self._gvt_prepare_guard(identity, baseline, handles, dirty)
+                if (not isinstance(reply, dict) or reply.get("status") != "gvt_viewport_observed"
+                        or reply.get("native_values_used") is not False or reply.get("selection_dispatched") is not False
+                        or not isinstance(reply.get("physical_full_names"), list)
+                        or not 2 <= len(reply["physical_full_names"]) <= 10000
+                        or any(not isinstance(value, str) for value in reply["physical_full_names"])
+                        or type(reply.get("scroll_dispatches")) is not int or not 0 <= reply["scroll_dispatches"] <= 12
+                        or type(reply.get("remaining_row")) is not int
+                        or reply.get("all_roots_materialized") is not (reply["remaining_row"] == 0)
+                        or not 0 <= reply["remaining_row"] < len(reply["physical_full_names"]) - 1):
+                    raise BridgeError("Incomplete GVT viewport observation.")
+                names = reply["physical_full_names"]
+                if full_names is not None and names != full_names:
+                    raise BridgeError("GVT full-name order changed between viewport steps.")
+                full_names = names
+                record["scroll_dispatches"] += reply["scroll_dispatches"]
+                record["batches"] += 1
+                if reply["all_roots_materialized"]:
+                    break
+                if not reply["scroll_dispatches"] or record["scroll_dispatches"] > len(names) + 18:
+                    raise BridgeError("Bounded GVT viewport preparation did not complete.")
+            raw = self.raw_grid()
+            self._gvt_prepare_guard(identity, baseline, handles, dirty)
+            record["status"] = "prepared_and_complete_grid_verified"
+            self.last_grid_read["viewport_preparation"] = copy.deepcopy(record)
+            return raw
+        except BaseException as exc:
+            record.update(status="stopped", error=str(exc))
+            raise
+        finally:
+            self._gvt_viewport_preparing = False
 
     @staticmethod
     def _gvt_hybrid_frame(value):
@@ -428,6 +746,80 @@ class WindowsTableSession(WindowsSession):
             raise BridgeError("GVT hybrid frame omits its complete mapped grid.")
         return copy.deepcopy(frame)
 
+    @staticmethod
+    def _verify_field_readbacks(frame, edits):
+        """Check the actual physical values and their compact aliases after writes."""
+        grid = frame.get("grid")
+        if grid is None:
+            raise BridgeError("Incomplete GVT declaration grid after a field edit.")
+        differences = grid["metadata"].get("observed_edit_cache_differences")
+        if not isinstance(differences, list):
+            raise BridgeError("Missing GVT field cache observations.")
+        roots = {record["full_name"]: record for record in frame["inventory"]["roots"]}
+        readbacks = {}
+        verified_values = {}
+        for (name, field), (_, value) in edits.items():
+            if name not in roots:
+                raise BridgeError("GVT physical field readback lost the confirmed declaration: " + name)
+            row = roots[name]["row"]
+            if field == "initial_value" and row[2] not in _GVT_PLAIN_SCALARS:
+                continue  # Keep the existing hidden-cache handling for strings and complex types.
+            for col, configured in _GVT_CACHE_EDIT_FIELDS.items():
+                if configured != field:
+                    continue
+                matches = (_real_initial_display_matches(value, row[col])
+                           if field == "initial_value" and row[2] == "REAL" and col == 4
+                           else row[col] == value)
+                if field == "data_type" and value == "STRING<128>" and row[col] == "STRING":
+                    matches = True
+                if not matches:
+                    raise BridgeError("GVT physical field readback differs from the confirmed edit: " + name + "." + field)
+                verified_values[name, col] = row[col]
+            readbacks.setdefault(field, dict(verified_edits=[], cache_differences=[]))["verified_edits"].append(name)
+        cells = {(cell[0], cell[1]): cell[4] for cell in frame["observed_cells"]}
+        expected_differences = set()
+        physical_rows = {record["physical_row"] for record in roots.values()}
+        for compact in range(1, len(roots) + 1):
+            if compact in physical_rows:
+                continue
+            if (compact, 1) not in cells:
+                raise BridgeError("Incomplete GVT compact field observations.")
+            name = cells[compact, 1]
+            if not name:
+                continue
+            if name not in roots:
+                raise BridgeError("GVT compact field row has no corresponding declaration.")
+            physical = roots[name]["physical_row"]
+            row = roots[name]["row"]
+            for col, field in _GVT_CACHE_EDIT_FIELDS.items():
+                if field == "initial_value" and row[2] not in _GVT_PLAIN_SCALARS:
+                    continue
+                if (compact, col) not in cells:
+                    raise BridgeError("Incomplete GVT compact field observations.")
+                if cells[compact, col] != row[col]:
+                    expected_differences.add((name, col, compact, physical, cells[compact, col], row[col]))
+        checked = set()
+        for difference in differences:
+            if (not isinstance(difference, list) or len(difference) != 6
+                    or not isinstance(difference[0], str) or any(type(n) is not int for n in difference[1:4])
+                    or any(not isinstance(value, str) for value in difference[4:])):
+                raise BridgeError("Invalid GVT field cache observation.")
+            name, col, compact, physical, cached, displayed = difference
+            field = _GVT_CACHE_EDIT_FIELDS.get(col)
+            proposal = edits.get((name, field))
+            observation = tuple(difference)
+            if (proposal is None or cached not in proposal[0] or displayed != verified_values.get((name, col))
+                    or observation not in expected_differences or observation in checked):
+                raise BridgeError("Unexpected GVT field cache mismatch outside the proved edit.")
+            checked.add(observation)
+            observed = [name, compact, physical, cached, displayed]
+            if field == "initial_value":
+                observed.append(_GVT_PHYSICAL_COLUMNS[col])
+            readbacks[field]["cache_differences"].append(observed)
+        if checked != expected_differences:
+            raise BridgeError("GVT field cache mismatch evidence is incomplete.")
+        return readbacks
+
     def _read_gvt_frame_pair(self, context=None):
         """Two bounded complete real frames, stable across the guarded calls."""
         from autoshop_bridge.storage import sha256
@@ -445,17 +837,22 @@ class WindowsTableSession(WindowsSession):
                       atomic_snapshot=False, native_values_used=False, expected_dirty=context["dirty"], completed_frames=0,
                       process_identity=copy.deepcopy(identity), native_source_baseline=copy.deepcopy(baseline["states"]))
         self.last_read_frame_verification = record
+        edits = getattr(self, "_gvt_field_edits", {})
+        action = "grid_after_field_edit" if edits else self._gvt_move_frame_action(context['dirty']) or "grid_hybrid_frame"
         frames, elapsed = [], 0
         try:
             for _ in range(2):
                 self._gvt_prepare_guard(identity, baseline, handles, context["dirty"])
-                value = self.accessible("grid_hybrid_frame", self.variable_grid())
+                value = self.accessible(action, self.variable_grid())
                 self._gvt_prepare_guard(identity, baseline, handles, context["dirty"])
                 frames.append(self._gvt_hybrid_frame(value)); elapsed += value["elapsed_ms"]
                 record["completed_frames"] += 1
             if frames[0] != frames[1]:
                 raise BridgeError("Complete GVT hybrid observations changed between the two bounded frames.")
             frame = frames[1]
+            readbacks = self._verify_field_readbacks(frame, edits) if edits else {}
+            if readbacks:
+                record["field_readbacks"] = readbacks
             inventory = copy.deepcopy(frame["inventory"]); inventory["stable_two_pass"] = True
             inventory = self._gvt_root_inventory(inventory)
             record.update(status="verified", stable_two_pass=True, elapsed_ms=elapsed,
@@ -479,6 +876,10 @@ class WindowsTableSession(WindowsSession):
             # bounded cell selection. Every dispatch still checks live values.
             self._gvt_verified_frame = dict(frame=copy.deepcopy(frame), context=copy.deepcopy(context),
                                             frame_sha256=record["frame_sha256"])
+            for proof in readbacks.values():
+                proof["verified_edits"].sort()
+                proof.update(frame_sha256=record["frame_sha256"], stable_two_pass=True, native_values_used=False)
+            self.last_field_readbacks = readbacks
             return rows, inventory, context
         except BaseException as exc:
             record.update(status="stopped", error=str(exc), stable_two_pass=False)
@@ -537,6 +938,9 @@ class WindowsTableSession(WindowsSession):
         """Select one GVT cell from a one-use complete UI frame checkpoint."""
         if self.kind != "gvt":
             return super().select_cell_for_edit(grid, variable, field, expected)
+        if getattr(self, "_large_gvt_edit", None) is not None:
+            checkpoint, context = self._large_gvt_cell_checkpoint(grid, variable, field, expected)
+            return self._select_gvt_checkpoint(grid, context, "actual_large_grid_root", None, lambda: checkpoint)
         cached = getattr(self, "_gvt_verified_frame", None)
         if cached is None:
             self.raw_grid()  # A simple layout retains its original selector.
@@ -544,17 +948,20 @@ class WindowsTableSession(WindowsSession):
             if cached is None:
                 return super().select_cell_for_edit(grid, variable, field, expected)
         self._gvt_verified_frame = None  # Never replay a failed/pending selection.
-        context = cached["context"]
+        return self._select_gvt_checkpoint(grid, cached["context"], "actual_complete_frame_cell_checkpoint",
+                                           cached["frame_sha256"],
+                                           lambda: self._gvt_cell_checkpoint(cached["frame"], variable, field, expected))
+
+    def _select_gvt_checkpoint(self, grid, context, source, frame_sha256, checkpoint_builder):
         identity, baseline, handles = context["identity"], context["baseline"], context["handles"]
-        record = dict(status="selecting", source="actual_complete_frame_cell_checkpoint",
-                      native_values_used=False, frame_sha256=cached["frame_sha256"],
+        record = dict(status="selecting", source=source, native_values_used=False, frame_sha256=frame_sha256,
                       expected_dirty=context["dirty"], checkpoint_consumed_once=True, steps=[])
         self.last_cell_checkpoint_selection = record
         try:
             self._gvt_prepare_guard(identity, baseline, handles, context["dirty"])
             if grid != self.hwnd:
                 raise BridgeError("GVT selection grid differs from its authenticated handle.")
-            checkpoint = self._gvt_cell_checkpoint(cached["frame"], variable, field, expected)
+            checkpoint = checkpoint_builder()
             record["checkpoint"] = copy.deepcopy(checkpoint)
             step, clicked, reveals = "observe", False, 0
             while True:
@@ -737,7 +1144,7 @@ class WindowsTableSession(WindowsSession):
         keys = {label: key for key, label in GLOBAL_COLUMNS.items()}
         for root, row in zip(roots, actual):
             for index, label in enumerate(_GVT_PHYSICAL_COLUMNS):
-                if index == 3 and root["row"][2] not in ("BOOL", "INT", "DINT", "REAL", "BYTE", "IP"):
+                if index == 3 and root["row"][2] not in _GVT_PLAIN_SCALARS:
                     # The normal reader independently authenticates its mapped
                     # declaration-cache hidden value; physical complex roots
                     # may expose a different actual expanded display preview.
@@ -862,14 +1269,172 @@ class WindowsTableSession(WindowsSession):
             self._gvt_root_preparing = False
 
     def grid(self):
-        return normalize_rows(self.raw_grid(), self.kind)
+        rows = normalize_rows(self.raw_grid(), self.kind)
+        prepared = getattr(self, "_large_gvt_edit", None)
+        if prepared is not None:
+            metadata = self.last_grid_read
+            if (metadata.get("physical_rows") != prepared["physical_rows"]
+                    or metadata.get("physical_root_rows") != prepared["positions"] or len(rows) != len(prepared["before"])):
+                raise BridgeError("Large GVT declaration positions changed during field editing.")
+            for row, before in zip(rows, prepared["before"]):
+                if any(row[key] != before[key] for key in ("name", "full_name", "data_type")):
+                    raise BridgeError("Large GVT declaration identity changed during field editing.")
+                for key in ("id", "bit_length"):
+                    if not row[key]:
+                        row[key] = before[key]  # May be hidden again after moving the viewport.
+            prepared["current"] = copy.deepcopy(rows)
+        return rows
 
-    def prepare_edit_rows(self, rows=None):
+    def prepare_large_field_edit_rows(self, rows):
+        frame = self.last_grid_read or {}
+        if self.kind != "gvt" or frame.get("accessible_children", 0) <= 1024 or not frame.get("physical_root_rows"):
+            return None
+        positions = frame["physical_root_rows"]
+        count = frame.get("physical_rows")
+        if (not isinstance(positions, list) or len(positions) != len(rows) or type(count) is not int
+                or any(type(row) is not int or not 1 <= row < count - 1 for row in positions)
+                or positions != sorted(set(positions))):
+            raise BridgeError("Large GVT edit requires one ordered physical root per declaration.")
+        if frame.get("unmaterialized_roots"):
+            raw = [{label: row[key] for key, label in GLOBAL_COLUMNS.items()} for row in rows]
+            complete = normalize_rows(self._read_unmaterialized_gvt_fields(raw, frame), self.kind)
+        else:
+            complete = rows
+        if (any(not re.fullmatch(r"[1-9][0-9]*", row["id"])
+                or not re.fullmatch(r"nBitLen:[1-9][0-9]*", row["bit_length"]) for row in complete)
+                or len({row["id"] for row in complete}) != len(complete)):
+            raise BridgeError("Large GVT edit requires complete declaration ID and length evidence.")
+        self._large_gvt_edit = dict(before=copy.deepcopy(complete), current=copy.deepcopy(complete),
+                                    physical_rows=count, positions=positions.copy())
+        return complete
+
+    def _large_gvt_cell_checkpoint(self, grid, name, field, expected):
+        if field not in GVT_EDITOR_FIELDS or grid != self.variable_grid():
+            raise BridgeError("Large GVT field selection requires the exact prepared grid and editable field.")
+        prepared = self._large_gvt_edit
+        matches = [(i, row) for i, row in enumerate(prepared["current"]) if row["name"] == name]
+        if len(matches) != 1 or matches[0][1][field] != expected:
+            raise BridgeError("Large GVT field baseline differs from the prepared declaration.")
+        index, original = matches[0]
+        physical, physical_rows = prepared["positions"][index], prepared["physical_rows"]
+        context = dict(identity=self._gvt_prepare_process_identity(), baseline=self._gvt_prepare_source_baseline(),
+                       handles=(self.main, self.pid, self.program_window, self.hwnd), dirty=self.dirty())
+
+        def guard():
+            self._gvt_prepare_guard(context["identity"], context["baseline"], context["handles"], context["dirty"])
+            if self.window_message(self.user.GetParent(self.program_window), 0x0229) != self.program_window:
+                raise BridgeError("Large GVT field selection requires the exact active document.")
+
+        guard()
+        observed = self.accessible("gvt_name_selection", grid, step="edit_materialize", row=physical,
+                                   physical_rows=physical_rows, variable=name, before_full="", after_full="")
+        guard()
+        raw = {label: original[key] for key, label in GLOBAL_COLUMNS.items()}
+        _materialized_global_fields(raw, observed, name, physical, physical_rows)
+        column = _GVT_PHYSICAL_COLUMNS.index(GLOBAL_COLUMNS[field])
+        values = observed["values"]
+        before_full, after_full = observed.get("before_full_name"), observed.get("after_full_name")
+        if values[column] != expected or not isinstance(before_full, str) or not isinstance(after_full, str):
+            raise BridgeError("Live large GVT field or adjacent row baseline differs.")
+        return dict(physical_rows=physical_rows, source_row=physical, display_row=physical, column_index=column,
+                    expected_source_row=values, expected_display_row=values, before_full_name=before_full,
+                    after_full_name=after_full, variable=name, expected=expected, spare=False), context
+
+    def read_complete_grid(self):
+        rows = self.raw_grid()
+        if self.kind == "gvt":
+            frame = self.last_grid_read or {}
+            if frame.get("unmaterialized_roots"):
+                rows = self._read_unmaterialized_gvt_fields(rows, frame)
+        return normalize_rows(rows, self.kind)
+
+    def _read_unmaterialized_gvt_fields(self, rows, frame):
+        if self.dirty():
+            raise BridgeError("Complete large GVT readback requires a clean table before moving its view.")
+        result = copy.deepcopy(rows)
+        self.restore_for_cell_edit()
+        self.activate()
+        identity = self._gvt_prepare_process_identity()
+        baseline = self._gvt_prepare_source_baseline()
+        handles = (self.main, self.pid, self.program_window, self.hwnd)
+        physical_rows = frame["physical_rows"]
+        positions, observations = set(), []
+
+        def guard():
+            self._gvt_prepare_guard(identity, baseline, handles)
+            mdi = self.user.GetParent(self.program_window)
+            if self.window_message(mdi, 0x0229) != self.program_window:
+                raise BridgeError("Large GVT field readback requires the exact active document.")
+
+        for root in frame["unmaterialized_roots"]:
+            if not isinstance(root, dict):
+                raise BridgeError("Invalid GVT root materialization checkpoint.")
+            index, physical = root.get("declaration_index"), root.get("row")
+            if (type(index) is not int or not 0 <= index < len(rows) or index in positions
+                    or type(physical) is not int or not 1 <= physical < physical_rows - 1
+                    or root.get("name") != rows[index]["变量名"] or rows[index]["全名称"] != root["name"]
+                    or any(not isinstance(root.get(key), str) for key in ("before_full", "after_full"))
+                    or all(rows[index][key] for key in ("长度", "ID"))):
+                raise BridgeError("Incomplete or inconsistent GVT root materialization checkpoint.")
+            positions.add(index)
+            guard()
+            name = root["name"]
+            observed = self.accessible("gvt_name_selection", self.variable_grid(), step="materialize",
+                                       row=physical, physical_rows=physical_rows, variable=name,
+                                       before_full=root["before_full"], after_full=root["after_full"])
+            guard()
+            fields = _materialized_global_fields(rows[index], observed, name, physical, physical_rows)
+            result[index].update(fields)
+            observations.append(dict(name=name, physical_row=physical, fields=fields,
+                                     scroll_dispatches=observed["scroll_dispatches"]))
+        ids = [row["ID"] for row in result]
+        if len(set(ids)) != len(ids) or any(not re.fullmatch(r"[1-9][0-9]*", value) for value in ids):
+            raise BridgeError("Large GVT declaration IDs are missing or duplicated after observation.")
+        guard()
+        verified = self.raw_grid()
+        guard()
+        if not _same_global_declarations(result, verified):
+            raise BridgeError("Large GVT declaration fields changed across complete readback.")
+        self.last_grid_read = copy.deepcopy(frame)
+        self.last_grid_read["root_field_readback"] = dict(
+            status="all_root_fields_observed", records=observations, native_values_used=False,
+            selection_dispatched=False, atomic_snapshot=False,
+        )
+        return result
+
+    def large_gvt_navigation_size(self):
+        self.assert_no_cell_edit()
+        info = self.accessible('grid_columns', self.variable_grid())
+        size = info.get('accessible_children') if isinstance(info, dict) else None
+        if type(size) is not int or not 2 <= size <= 10000:
+            raise BridgeError('Invalid variable-grid size for declaration navigation.')
+        if size <= 1024:
+            return None
+        if info.get('columns') != list(_GVT_PHYSICAL_COLUMNS):
+            raise BridgeError('Large GVT navigation requires the observed monitor-grid columns.')
+        return size
+
+    def set_cell(self, variable, field, expected, value):
+        scalar = descriptor(expected) if field == "data_type" else None
+        read_type = field == "data_type" and (scalar is None or scalar.string_length is not None)
+        if self.kind != "gvt" or (field not in GVT_EDITOR_FIELDS and not read_type):
+            return super().set_cell(variable, field, expected, value)
+        self.write_cell(variable, field, expected, value)
+        # write_cell confirms the cell and inline text, then observes the
+        # inline control closing. The complete frames must prove the new value.
+        if not hasattr(self, "_gvt_field_edits"):
+            self._gvt_field_edits = {}
+        key = (variable, field)
+        prior, _ = self._gvt_field_edits.get(key, (set(), expected))
+        self._gvt_field_edits[key] = (prior | {expected}, value)
+        return self.grid()
+
+    def prepare_edit_rows(self, rows=None, *, positioned=False):
         """Materialize sparse old GVT metadata from the actual visible grid.
 
-        Selecting an existing name may paint a previously unvisited declaration
-        root. Only empty id/bit-length fields may become known; nothing is filled
-        from native bytes or inferred from a type. No F2, value edit or save.
+        Positional insertion can prepare the whole table by scrolling before
+        selecting an anchor. Other edits retain their targeted name selection.
+        Only empty ID and bit-length fields may become known.
         """
         current=copy.deepcopy(self.grid() if rows is None else rows)
         record=dict(status='not_required',source='actual_name_cell_and_complete_grid',
@@ -880,36 +1445,27 @@ class WindowsTableSession(WindowsSession):
         if not missing:return current
         if self.dirty():raise BridgeError('Cannot prepare existing table metadata with unsaved changes.')
         record['status']='preparing'
-        self.restore_for_cell_edit()
-        self.activate()
-        for name in missing:
-            previous=next(row for row in current if row['name']==name)
-            if previous['id']!='' and previous['bit_length']!='':continue
-            self.assert_no_cell_edit()
-            selected=self.accessible('select_verified_cell',self.variable_grid(),
-                                     variable=name,column=GLOBAL_COLUMNS['name'],expected=name)
-            if selected!='selection_verified':
-                raise BridgeError('Existing declaration name was not verified during metadata preparation.')
-            record['targeted_names'].append(name)
-            observed=self.grid()
-            if self.dirty():raise BridgeError('Metadata preparation changed table dirty state.')
-            if len(observed)!=len(current):raise BridgeError('Declaration count changed during metadata preparation.')
-            for before,after in zip(current,observed):
-                if set(before)!=set(after):raise BridgeError('Declaration columns changed during metadata preparation.')
-                for field,value in before.items():
-                    actual=after[field]
-                    if field in ('id','bit_length') and value=='' and actual!='':
-                        valid=(isinstance(actual,str) and (
-                            re.fullmatch(r'[1-9][0-9]*',actual) if field=='id'
-                            else re.fullmatch(r'nBitLen:[1-9][0-9]*',actual)))
-                        if not valid:raise BridgeError('Unsupported actual declaration metadata during preparation: '+field)
-                        record['materialized_fields'].append(dict(name=before['name'],field=field,before=value,after=actual))
-                    elif actual!=value:
-                        raise BridgeError('Existing declaration changed during metadata preparation: '+before['name']+'.'+field)
-            current=copy.deepcopy(observed)
-            target=next(row for row in current if row['name']==name)
-            if target['id']=='' or target['bit_length']=='':
-                raise BridgeError('Could not materialize complete existing declaration metadata from the GUI before writing: '+name)
+        if positioned:
+            record['source'] = 'actual_viewport_and_complete_grid'
+            observed = normalize_rows(self._gvt_warm_viewport(), 'gvt')
+            record['viewport'] = copy.deepcopy(self.last_viewport_preparation)
+            current = verify_prepared_gvt_rows(current, observed, record, self.dirty())
+        else:
+            self.restore_for_cell_edit()
+            self.activate()
+            for name in missing:
+                previous=next(row for row in current if row['name']==name)
+                if previous['id']!='' and previous['bit_length']!='':continue
+                self.assert_no_cell_edit()
+                selected=self.accessible('select_verified_cell',self.variable_grid(),
+                                         variable=name,column=GLOBAL_COLUMNS['name'],expected=name)
+                if selected!='selection_verified':
+                    raise BridgeError('Existing declaration name was not verified during metadata preparation.')
+                record['targeted_names'].append(name)
+                current = verify_prepared_gvt_rows(current, self.grid(), record, self.dirty())
+                target=next(row for row in current if row['name']==name)
+                if target['id']=='' or target['bit_length']=='':
+                    raise BridgeError('Could not materialize complete existing declaration metadata from the GUI before writing: '+name)
         if any(row['id']=='' or row['bit_length']=='' for row in current):
             raise BridgeError('Existing declaration metadata is still incomplete before writing.')
         if len({row['id'] for row in current})!=len(current):

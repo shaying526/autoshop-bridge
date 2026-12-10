@@ -46,9 +46,20 @@ def read(native, output=None):
     if kind not in ("fb", "fc", "stru", "gvt", "fbi"):
         raise BridgeError("Declarations read supports only .FB/.FC/.STRU/.GVT/.FBI files.")
     path, raw = _bounded_regular_read(native)
-    baselines = declaration_delete.record_baselines(raw, kind)
+    layout = kind
+    if kind == "fb":
+        try:
+            obj = fb.parse(raw)
+        except BridgeError as st_error:
+            try:
+                obj = fb.parse_ladder_declarations(raw)
+            except BridgeError:
+                raise st_error from None
+            layout = "ld_fb"
+    elif kind == "fc":
+        obj = fc.parse(raw)
+    baselines = declaration_delete.record_baselines(raw, layout)
     if kind in ("fb", "fc"):
-        obj = (fb if kind == "fb" else fc).parse(raw)
         definitions = [row.as_dict(i) for i, row in enumerate(obj.variables)]
     elif kind == "fbi":
         definitions = instances.parse(raw)["instances"]
@@ -62,9 +73,33 @@ def read(native, output=None):
     result = dict(status="read", read_only=True, native=str(path),
                   native_sha256=sha256(raw), kind=kind, declcount=len(rows),
                   declarations=rows, authorizes_write=False)
+    if layout == "ld_fb":
+        result["language"] = "LD"
     if output is not None:
         write_json_new(Path(output), result)
     return result
+
+
+def read_gvt_retention(native, names):
+    if Path(native).suffix.lower() != ".gvt":
+        raise BridgeError("GVT retention read requires a native .GVT file.")
+    if not names or len(names) > 32 or len(names) != len(set(names)):
+        raise BridgeError("Supply 1 to 32 distinct exact GVT variable names.")
+    path, raw = _bounded_regular_read(native)
+    declarations = {row.name: row for row in tables.parse(raw, "gvt").rows}
+    items = []
+    for name in names:
+        row = declarations.get(name)
+        if row is None:
+            raise BridgeError("No exact GVT declaration named {}.".format(name))
+        item = row.document()
+        state = row.gvt_retention()
+        items.append(dict(name=name, data_type=item["data_type"], retention=state,
+                          status="known" if state is not None else "unsupported_flags",
+                          flags_raw=row.metadata["flags_raw"],
+                          record_sha256=sha256(raw[row.start:row.end])))
+    return dict(status="gvt_retention_read", native=str(path), native_sha256=sha256(raw),
+                read_only=True, items=items)
 
 
 def read_changes(path):

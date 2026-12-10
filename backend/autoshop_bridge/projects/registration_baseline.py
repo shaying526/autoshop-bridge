@@ -16,9 +16,9 @@ from pathlib import Path
 import re
 
 from autoshop_bridge.errors import BridgeError
-from autoshop_bridge.projects import inventory
+from autoshop_bridge.projects import inventory, program_folders
 from autoshop_bridge.projects import registration_evidence as evidence
-from autoshop_bridge.storage import read_json, regular_file, sha256, utc_now
+from autoshop_bridge.storage import assert_hash, read_json, regular_file, sha256, utc_now
 
 SCHEMA = "autoshop-project-registration-baseline-experimental-v1"
 SCOPE = "project_registration_baseline"
@@ -28,6 +28,7 @@ RECEIPT_KEYS = {
     "registration_sha256", "registration_rows", "tree_objects", "native_hashes",
     "registered_file_states", "closed_identity", "captured_at", "receipt_sha256",
 }
+PROGRAM_FOLDERS_KEY = 'program_folders_sha256'
 _provider = ContextVar("autoshop_project_registration_provider", default=None)
 _require = evidence._require
 
@@ -77,6 +78,7 @@ def capture(project, closed_observation):
     trees = evidence._tree_objects(rows)
     hashes = evidence._native_hashes(hcp.parent, rows)
     states = evidence._registered_file_states(hcp.parent, rows)
+    folder = _grouped_layout_digest(hcp, raw)
     _require(inventory._read_hcp(hcp) == raw
              and evidence._native_hashes(hcp.parent, rows) == hashes
              and evidence._registered_file_states(hcp.parent, rows) == states,
@@ -86,6 +88,9 @@ def capture(project, closed_observation):
                    registration_sha256=sha256(raw), registration_rows=rows,
                    tree_objects=trees, native_hashes=hashes, registered_file_states=states,
                    closed_identity=identity, captured_at=utc_now())
+    if folder is not None:
+        receipt[PROGRAM_FOLDERS_KEY] = folder
+        read_folder_layouts(receipt, raw)
     receipt["receipt_sha256"] = evidence._digest(receipt)
     return load(receipt)
 
@@ -102,7 +107,7 @@ def load(value):
     except (OSError, BridgeError, TypeError, ValueError) as exc:
         raise evidence.RegistrationEvidenceError(
             "registration_needs_refresh", "Project baseline metadata cannot be read.") from exc
-    _require(isinstance(receipt, dict) and set(receipt) == RECEIPT_KEYS,
+    _require(isinstance(receipt, dict) and set(receipt) in (RECEIPT_KEYS, RECEIPT_KEYS | {PROGRAM_FOLDERS_KEY}),
              "registration_needs_refresh", "An explicit complete project registration baseline is required.")
     body = {key: val for key, val in receipt.items() if key != "receipt_sha256"}
     try:
@@ -132,6 +137,8 @@ def load(value):
     raw = _raw(receipt)
     _require(_hash(receipt["registration_sha256"]) and sha256(raw) == receipt["registration_sha256"],
              "registration_needs_refresh", "Stored direct-HCP bytes do not match their hash.")
+    _require(PROGRAM_FOLDERS_KEY not in receipt or _hash(receipt[PROGRAM_FOLDERS_KEY]),
+             'registration_needs_refresh', 'Invalid program folder baseline hash.')
     rows = evidence._rows(raw, hcp.parent)
     _require(rows == receipt["registration_rows"] and evidence._tree_objects(rows) == receipt["tree_objects"],
              "registration_needs_refresh", "Stored registration rows/tree differ from direct-HCP bytes.")
@@ -161,11 +168,41 @@ def load(value):
     return receipt
 
 
-def verify_files(receipt):
+def _grouped_layout_digest(hcp, raw):
+    root = inventory.registration(raw)
+    if root.findtext('ProjVersion') != 'AutoShop V4.12.0.3':
+        return None
+    path = hcp.with_name('folder.txt')
+    try:
+        data = inventory.bounded_read(regular_file(path))
+        if program_folders.grouped(data, root.findall('file')):
+            return sha256(data)
+    except (BridgeError, OSError):
+        return None  # Existing baselines still handle their original flat tree scope.
+    return None
+
+
+def read_folder_layouts(receipt, raw):
+    digest = receipt.get(PROGRAM_FOLDERS_KEY)
+    if digest is None:
+        return {}
+    path = Path(receipt['project_file']).with_name('folder.txt')
+    try:
+        data = assert_hash(path, digest)
+        layouts = program_folders.grouped(data, inventory.registration(raw).findall('file'))
+        if not layouts:
+            raise BridgeError('Expected at least one captured native folder category.')
+    except (BridgeError, OSError) as exc:
+        raise evidence.RegistrationEvidenceError('registration_stale', 'Program folder layout changed since closed capture.') from exc
+    return layouts
+
+
+def verify_files(receipt, *, continued_draft_saves=None, observed_draft_disks=None):
     """Verify disk baselines; a locked direct HCP still needs independent live proof.
 
     This deliberately does not fall back to an HCPP or grant structural edits.
-    All frozen files and the additional root native set must remain unchanged.
+    Freeze the file set and all hashes except explicitly admitted prior draft
+    saves or explicitly observed disk versions in a read-only comparison.
     """
     receipt = load(receipt)
     hcp = Path(receipt["project_file"])
@@ -178,12 +215,27 @@ def verify_files(receipt):
         _require(raw == _raw(receipt), "registration_stale", "Direct HCP changed since baseline capture.",
                  dict(evidence_source="direct_hcp", before=receipt["registration_sha256"], after=sha256(raw)))
     rows = receipt["registration_rows"]
+    read_folder_layouts(receipt, _raw(receipt))
+    if continued_draft_saves and observed_draft_disks:
+        raise BridgeError('Saved draft continuation cannot use a read-only disk observation.')
+    changes = continued_draft_saves or observed_draft_disks or {}
+    suffixes = ('.st', '.fb', '.fc', '.gvt', '.stru', '.fbi', '.ld')
+    description = ('Disk observation must bind a registered draft file and an exact hash.' if observed_draft_disks
+                   else 'Continued save must bind a registered program or named table and an exact hash.')
+    expected_hashes = dict(receipt['native_hashes'])
+    expected_states = dict(receipt['registered_file_states'])
+    for name, digest in changes.items():
+        _require(name in expected_hashes and name in expected_states and _hash(digest)
+                 and Path(name).suffix.lower() in suffixes,
+                 'registration_stale', description)
+        expected_hashes[name] = digest
+        expected_states[name] = dict(state='present', sha256=digest)
     hashes = evidence._native_hashes(hcp.parent, rows)
-    _require(hashes == receipt["native_hashes"], "registration_stale", "Native files or extra source set changed.",
-             evidence.comparison("native_files", receipt["native_hashes"], hashes))
+    _require(hashes == expected_hashes, "registration_stale", "Native files or extra source set changed.",
+             evidence.comparison("native_files", expected_hashes, hashes))
     states = evidence._registered_file_states(hcp.parent, rows)
-    _require(states == receipt["registered_file_states"], "registration_stale", "Registered file baseline changed.",
-             evidence.comparison("registered_files", receipt["registered_file_states"], states))
+    _require(states == expected_states, "registration_stale", "Registered file baseline changed.",
+             evidence.comparison("registered_files", expected_states, states))
     return dict(project_file=str(hcp), scope=SCOPE, current_hcp_verified=direct,
                 registration_sha256=receipt["registration_sha256"], receipt_sha256=receipt["receipt_sha256"],
                 live_registration_verified=False)

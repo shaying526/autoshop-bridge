@@ -21,8 +21,8 @@ PROFILE = "declaration-delete-candidate-v4"
 def _layout(raw, kind):
     if not isinstance(raw, bytes) or len(raw) > MAX_NATIVE_SIZE:
         raise BridgeError("Expected bounded native declaration bytes.")
-    if not isinstance(kind, str) or kind not in ("fb", "fc", "stru", "gvt", "fbi"):
-        raise BridgeError("Deletion supports only FB/FC/STRU/GVT/FBI candidates.")
+    if not isinstance(kind, str) or kind not in ("fb", "ld_fb", "fc", "stru", "gvt", "fbi"):
+        raise BridgeError("Deletion supports only observed FB/FC/STRU/GVT/FBI candidates.")
     if kind == "fbi":
         document = instances.parse(raw)
         if (document["profile"] not in (instances.PROFILE, instances.EMPTY_PROFILE)
@@ -35,11 +35,12 @@ def _layout(raw, kind):
         end = count_offset + document["record_segment_bytes"]
         if not raw[end:].startswith(instances.MAGIC):
             raise BridgeError("FBI instance records lack the observed following container boundary.")
-    elif kind in ("fb", "fc"):
-        container = (fb if kind == "fb" else fc).parse(raw)
+    elif kind in ("fb", "ld_fb", "fc"):
+        parse = {"fb": fb.parse, "ld_fb": fb.parse_ladder_declarations, "fc": fc.parse}[kind]
+        container = parse(raw)
         reader = fb.Reader(raw, container.variable_header_offset, container.inner_offset - 4)
         reader.string()
-        if reader.u32() != (256 if kind == "fb" else 512):
+        if reader.u32() != (512 if kind == "fc" else 256):
             raise BridgeError("Unexpected declaration header.")
         count_offset = reader.pos
         count = reader.u32()

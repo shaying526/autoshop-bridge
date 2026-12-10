@@ -8,6 +8,70 @@ s22开发限定验收已通过，第三项追加、恢复及原生最终审计�
 
 该基线是独立协议，不扩大旧`registration-capture`/`--registration-receipt`的已有目标正文范围；两种凭据不能混用。基线、输出及备份放在工程和Skill安装目录之外，使用新的绝对路径。
 
+AutoShop V4.12.0.3 将长工程路径缩略为 `...` 时，继续传入准确的 HCP 完整路径与本次 PID。Bridge 核对可见路径片段、目录中唯一的 HCP、Windows 报告的唯一持有进程及该进程的启动时间。无法确认时停止定位。`project-session-read` 可先检查实际绑定，登记基线仍按下文捕获。
+
+## 对照两份已保存工程
+
+`project-diff` 读取两个独立、已关闭的工程。传入各自的 HCP 或含唯一 HCP 的目录。命令在同一次对照期间独占读取两份 HCP，并在输出前再次核对两份工程的完整文件哈希。
+
+```powershell
+python -B $bridge project-diff --left $baselineHcp --right $candidateHcp --output "$artifacts/project-diff.json" --markdown "$artifacts/project-diff.md"
+python -B $bridge project-diff --left $baselineHcp --right $candidateHcp --offset 30 --limit 30
+```
+
+按工程相对路径配对，报告工程登记、可读取的 ST 正文和声明、LD 网络图元与连接、内嵌 ST 以及登记文件缺失。未识别的原生布局仍列出实际哈希及诊断。JSON 包含完整报告，Markdown 提供摘要，两种输出都必须位于工程目录之外，且不能覆盖已有文件。比较通信映射的具体字段时使用 `modbus-tcp-diff`。同一已打开工程的草稿可用下节入口。
+
+## 对照同一工程的多个草稿
+
+捕获关闭时的工程登记，在原进程重开工程并准备草稿。`project-editor-diff` 自动读取本会话中所有已登记的未保存标签。可以同批检查 ST 正文、LiteST FB／FC 正文和声明、GVT、结构体成员、FBI，以及已支持的 LD 图和 LD FB 声明。
+
+```powershell
+python -B $bridge project-editor-diff --project $hcp --pid $pidValue --registration-baseline "$artifacts/registration.json" --output "$artifacts/draft-diff.json"
+python -B $bridge project-editor-diff --project $hcp --pid $pidValue --registration-baseline "$artifacts/registration.json" --offset 20
+```
+
+命令会切换已打开的标签，两次按相同顺序读取并核对报告一致、文件哈希以及原活动标签。终端按标签分页，`--output` 保存完整差异。分次读取时用 `draft_sha256` 和 `native_sha256` 核对是否为同一状态。工程树或标签变化、其他进程、活动单元格和模态对话框都会导致停止。读取普通 LD 图会核实剪贴板恢复，可能改变图形选区。含内嵌 ST 时只读已经展开的正文控件，整图及控件到网络的绑定列为未覆盖。[内嵌正文对照](ladder-reading.md#对照编辑器草稿和磁盘) 剪贴板格式无法安全恢复时保留图形缺失原因。两次一致的顺序读取仍可能受到操作者在读取间隔内的编辑影响。
+
+### 核对已知的外部磁盘改动
+
+默认遇到登记基线之后的磁盘改动就停止。已确认哪个文件被改时，可对照它当前的磁盘版本和仍打开的编辑器标签。计算该文件实际的新 SHA-256，在 `--disk-change` 写准确的工程内登记相对路径和哈希。子目录使用 `/`。读取多个已确认的改动时重复该参数。
+
+```powershell
+python -B $bridge project-editor-diff --project $hcp --pid $pidValue --registration-baseline "$artifacts/registration.json" --disk-change "SBR_BridgeFcDispatch.ST=$newSha256" --output "$artifacts/disk-editor-diff.json"
+```
+
+报告分别给出 `closed_native_sha256`、`native_sha256`、`disk_changed_since_capture` 和 `dirty`。已打开且未修改的目标标签也会参加。具名目标的 SHA-256 及其他受保护文件仍须完全匹配。此入口只读取并恢复活动标签，回执用于审查差异。工程修改、同步和保存仍使用各自的资格与保护流程。
+
+## 授权关开工程
+
+先告诉用户准确 HCP、本次任务、要执行的关开动作和有效期。只有用户明确同意后，才为本次任务在工程与 Skill 之外记录授权。安装工具或普通编辑请求不足以授权关开。拒绝、尚未回复或撤回时停止后续动作。同一授权可用于该工程的多次关开，范围变化后取得新许可。文件只记录调用者已取得的许可，CLI 无法从文件识别用户身份。
+
+用 `project-session-read` 读取真实 `session.identity.pid`、`session.identity.creation_time` 和 `session.snapshot_sha256`。保存类似下列的 UTF-8 JSON 到新的 `$scopeFile`。示例中的路径、进程身份、任务和时间都须替换为本次值。只授权关闭或打开时，`actions` 只填写获准项。`reopen` 需要同时获准 `close` 和 `open`。
+
+```json
+{"schema":1,"project_file":"C:\\Samples\\Demo\\Demo.hcp","pid":1234,"process_creation_time":134000000000000000,"actions":["close","open"],"task":"修改并回读 Demo 工程的 FB 正文","expires_at":"2030-01-15T10:30:00+08:00"}
+```
+
+对已保存的指定工程，先关工程并等待 `project_closed` 与 `hcp_release_verified:true`。`$artifacts` 为工程与 Skill 之外的目录。每次操作的 `--output` 都使用新目录，保留分阶段回执和唯一备份。
+
+```powershell
+$state = python -B $bridge project-session-read --project $project --pid $pidValue | ConvertFrom-Json
+$scopeHash = (Get-FileHash -LiteralPath $scopeFile -Algorithm SHA256).Hash.ToLowerInvariant()
+python -B $bridge project-lifecycle close --project $project --pid $pidValue --expect-snapshot-sha256 $state.session.snapshot_sha256 --authorization-file $scopeFile --expect-authorization-sha256 $scopeHash --output "$artifacts/close-01" --timeout 45
+```
+
+闭态修改继续用相应[文件直改](offline-editing.md)的预检、备份、写入和回读。成功后捕获新登记并重新读取空白会话，使用原授权摘要在同一进程打开。
+
+```powershell
+python -B $bridge project-registration-capture --project $project --pid $pidValue --output "$artifacts/project-edited.json"
+$state = python -B $bridge project-session-read --project $project --pid $pidValue | ConvertFrom-Json
+python -B $bridge project-lifecycle open --project $project --pid $pidValue --expect-snapshot-sha256 $state.session.snapshot_sha256 --authorization-file $scopeFile --expect-authorization-sha256 $scopeHash --output "$artifacts/open-01" --timeout 45
+```
+
+打开后用新登记基线和适合目标的编辑器读取确认加载结果。单纯重载可把动作改为 `reopen`，工程有未保存内容时先由用户决定如何处理。工程关开本身不保存正文或执行编译。打开仅使用已经运行的、指定 PID 的空白窗口。只接受唯一 HCP、已观察的中文打开框和版本布局。
+
+同一命令会在后续派发前重读授权。过期、文件被改变或被撤回时停止。出现 `project_lifecycle_stopped` 或 `project_lifecycle_cleanup_failed`，先读 `phase`、`dispatched`、`final_snapshot` 和输出目录。退出码 `1` 表示未派发，`2` 表示已有动作可能发生，需查看实际工程及弹窗状态。已关闭工程或已打开文件对话框会如实保留。遇未知提示由用户处理。退出码 `0` 对应动作完成，后续正文读取和编译仍需各自的回执。
+
 ## 捕获与调用
 
 先按用户意图保存需要保留的内容并**正常关闭整个目标工程**，保留同一AutoShop空白进程；关闭标签不足够。下面的捕获只读取，不自动保存、关闭、重开或编译：
@@ -31,6 +95,7 @@ python -B $bridge editor-variables --project $project --program $program --pid $
 `--project-registration-baseline`仅接入以下CLI：
 
 - `scan`、`project-summary`、`code-context`、`editor-read`、`editor-sync`、`editor-variables`。
+- `editor-open` 和 `editor-close` 在清洁工程中处理指定程序标签。现成正文草稿使用 `editor-read --draft` 与同凭据的 `editor-save`，允许指定标签处于修改状态。 [草稿实例](source-editing.md)
 - `table-editor-read`、`table-editor-edit`。
 - `instances-editor-read`、`instances-editor-add`、`instances-editor-edit`、`instances-editor-initial-read`。
 - `object-plan`；`object-create`自动绑定已验证plan内的基线，不另加这个参数。

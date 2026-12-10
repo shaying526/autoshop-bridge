@@ -5,6 +5,8 @@ means only that the supplied checks found no conflict; AutoShop remains the
 authority for acceptance. See docs/IDENTIFIER_RULES.md for evidence and limits.
 """
 
+import re
+
 from autoshop_bridge.errors import BridgeError
 
 
@@ -20,6 +22,22 @@ REFERENCE_MANUAL_SHA256 = (
     "ca3725656721b6a36ca06a89e175537517820de68f3b70abbb098b186774d3c3"
 )
 TOOL_MAX_UTF8_BYTES = 63
+_EASY522_DEVICE = re.compile(r'([XYD])(0|[1-9][0-9]{0,3})', re.ASCII)
+
+
+def easy522_soft_element(name):
+    """Exact documented D words and octal X/Y operands for the verified model."""
+    if not isinstance(name, str):
+        return ()
+    canonical = name.upper()
+    match = _EASY522_DEVICE.fullmatch(canonical)
+    if match:
+        area, number = match.groups()
+        if (area == 'D' and int(number) < 8000) or (
+            area in 'XY' and all(digit in '01234567' for digit in number) and int(number, 8) <= 0o1777
+        ):
+            return (canonical,)
+    return ()
 
 
 def _names(values, label):
@@ -123,7 +141,7 @@ def require_new_identifier(
     return result
 
 
-def precheck_addition_names(document):
+def precheck_addition_names(document, *, easy522=False):
     """Apply the narrow backend guard to add operations, before IDE access.
 
     Reference-manual instruction/soft-element examples are advisory. They are
@@ -135,4 +153,5 @@ def precheck_addition_names(document):
         return
     for operation in document["operations"]:
         if isinstance(operation, dict) and operation.get("op") == "add":
-            require_new_identifier(operation.get("name"))
+            name = operation.get("name")
+            require_new_identifier(name, soft_element_names=easy522_soft_element(name) if easy522 else ())

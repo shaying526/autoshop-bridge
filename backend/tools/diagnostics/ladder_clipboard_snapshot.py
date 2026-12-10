@@ -10,8 +10,8 @@ This preserves only the accepted format payloads; it cannot restore the former
 owner, sequence, OLE objects, delayed-rendering behavior or application state.
 
 References: Microsoft clipboard-operations / clipboard-formats; Chromium
-content/public/browser/clipboard_types.cc and
-ui/base/clipboard/clipboard_format_type_win.cc. Registered names are exact.
+content/public/browser/clipboard_types.cc and ui/base/clipboard Windows
+format registration, clipboard_util_win.cc and clipboard_win.cc.
 """
 
 from dataclasses import dataclass
@@ -24,7 +24,11 @@ MAX_ALLOCATION_BYTES = 16 * 1024 * 1024
 MAX_FORMATS = 128
 STANDARD_FORMATS = frozenset((1, 7, 13, 16))  # TEXT/OEMTEXT/UNICODETEXT/LOCALE
 REGISTERED_FORMAT_NAMES = frozenset(("HTML Format", "Chromium internal source RFH token",
-                                   "Chromium internal source URL"))
+                                   "Chromium internal source URL", "Chromium Web Custom MIME Data Format"))
+
+
+class UnsupportedClipboardFormat(BridgeError):
+    """An enumerated format cannot be preserved by the HGLOBAL adapter."""
 
 
 def _require(condition, message):
@@ -50,12 +54,19 @@ def _formats(value):
         if identity in STANDARD_FORMATS:
             _require(name == "", "standard format must have an empty registered name")
         else:
-            _require(49152 <= identity <= 65535 and name in REGISTERED_FORMAT_NAMES,
-                     "unsupported format; unknown, image, OLE, GDI and owner-display formats are refused")
+            if not 49152 <= identity <= 65535 or name not in REGISTERED_FORMAT_NAMES:
+                raise UnsupportedClipboardFormat(
+                    "HGLOBAL clipboard protection: unsupported format; unknown, image, OLE, GDI and owner-display formats are refused")
             _require(name not in registered_names, "duplicate registered format name")
             registered_names.add(name)
         result.append((identity, name))
     return tuple(result)
+
+
+def check_hglobal_formats(clipboard):
+    """Check format IDs and names without accessing any clipboard payload."""
+    with clipboard.opened():
+        _formats(clipboard.formats())
 
 
 def _read_values(clipboard, formats):

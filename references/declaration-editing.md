@@ -1,20 +1,66 @@
 # 明确删除已有声明
 
-适用s14 / CLI 1.03。仅使用当前包的命令和本次读取的哈希，不向旧editor-variables或table-editor-edit清单塞入delete。
+使用本包 CLI 1.03 的 `editor-declarations-delete` 和本次读取的哈希。删除使用独立清单。
+
+AutoShop V4.12.0.3 已验 LiteST FB 与 ST 型 FC 的预检、删行、显式保存及重开。如果 FC 只显示表头，Bridge 会展开已识别的声明区。FB 保存从嵌入归档 6.1 转为 6.2 时，回执返回 `fb_archive_62_normalized`。正文和幸存声明仍逐字节核对。V4.11.0.5 的既有表格删除入口保持可用。
 
 删除不检查引用、调用或类型使用者，不自动级联修改正文或其他定义；模型/用户安排引用处理，AutoShop编译检查语义。目标身份、格式边界、旧记录/文件哈希、外部修改、唯一备份及完整回读仍必须通过。编辑成功不等于编译通过。
+
+
+V4.12.0.3 已验 FB／FC 空表新增一条声明后，保存、重开、删至空表并再次重开。新版 GVT 已验非空结果的删除及持久读回。GVT 对应的同名 CSV 由 AutoShop 保存时更新，Bridge 在写前保护已有文件，返回 `gvt_companion` 的路径、备份和前后哈希。V4.12.0.3 已验将单项 GVT 删为空表，显式保存、重开原生回读及编译通过。
+
+## 定位已有声明
+
+在已打开的 V4.12.0.3 工程中，用 `editor-goto --declaration` 选中 LiteST FB、ST 型 FC、结构体、GVT 或 FBI 的已有声明名。用准确的树标题或登记相对文件名，声明名称区分大小写。登记基线须来自同一 AutoShop 进程关闭该工程时的直接 HCP。可从 `declarations-read` 取得准确名称和原生哈希。
+
+```powershell
+python -B $bridge editor-goto --project $project --pid $pidValue --program "Parameters.gvt" --project-registration-baseline "$artifacts/registration.json" --open --declaration "Setpoint" --expect-native-sha256 $nativeHash
+```
+
+`--open` 允许在已打开的工程中打开目标标签。成功回执包含 `position_kind=declaration`、`declaration_ordinal`（一基声明序号）、`selection_verified` 及内容保护结果。AutoShop 会切换标签、滚动或展开 FC 声明区。该操作只选中名称单元格，无需保存。它要求实际声明名称及顺序与磁盘相符，表格须处于干净状态。
+
+大型 GVT 定位按页读出全部物理全名称，核对声明顺序及展开成员，再定位确切名称单元格并回读。回执中的 `physical_row` 是包含展开成员的界面行，`declaration_ordinal` 是原生声明序号。大型表格需等待选中前后的两次完整分页。若返回 `partial`，按 `phase` 确认停在名称回读、选中或最后回读。此流程只用于定位，完整字段读取继续使用 `table-editor-read`。
+
+## 按符号定位
+
+在干净、已打开的工程中使用同一 PID 的直接登记基线。`--symbol` 接受单一名称或 `对象.成员`。默认关系为 `definitions`。`--program` 可按确切登记对象或对应文件筛选。查询和定位均按已保存的代码及声明核对。示例中的符号和文件名须换成本次工程的实际名称。
+
+```powershell
+python -B $bridge editor-goto --project $project --pid $pidValue --project-registration-baseline $registration --symbol 'Inputs.Ready' --open
+python -B $bridge editor-goto --project $project --pid $pidValue --project-registration-baseline $registration --symbol 'SBR_Inspect' --relation callers --program 'MAIN.LD' --list-matches
+python -B $bridge editor-goto --project $project --pid $pidValue --project-registration-baseline $registration --symbol 'SBR_Inspect' --relation callers --program 'MAIN.LD' --match 1 --open
+```
+
+`--list-matches` 每页最多 20 项，可传 `--offset` 或使用返回的 `next_offset`。它保留原标签和位置。`--match` 使用该列表的一基 `match_ordinal`，沿用相同登记基线、关系和筛选条件。存在多个候选或只有词法依据时，CLI 返回候选并等待明确选择。无匹配、歧义或序号越界均在导航前停止。
+
+ST 引用和调用定位到实际行列，声明定位到名称格，结构定义激活对应标签。已观察的原生 LD 支持定义首网、无参 CALL 和直接触点／线圈操作数。LD 回执验证整网选中，`selected_match.element_id` 指明所查图元。对动态、间接和复杂引脚引用，索引覆盖仍有限，回执会返回证据类型及覆盖状态。
+
+### 查变量的读取和写入位置
+
+使用 `code-query` 查询已保存的工程。`accesses` 返回所有候选，包括 `unresolved`。`reads` 和 `writes` 分别筛出可判定的读取和写入，已识别的 `read_write` 同时进入两者。`access_counts` 给出筛选和分页前的各类计数，`ladder_files_scanned` 列出成功解析的 LD 文件。每条结果提供 `access_evidence`，供调用者核对判定依据。
+
+```powershell
+python -B $bridge code-query --project $project --symbol 'Inputs.Ready' --relation accesses
+python -B $bridge editor-goto --project $project --pid $pidValue --project-registration-baseline $registration --symbol 'Inputs.Ready' --relation writes --list-matches
+python -B $bridge editor-goto --project $project --pid $pidValue --project-registration-baseline $registration --symbol 'Inputs.Ready' --relation writes --match 1 --open
+```
+
+ST 识别显式赋值、值表达式、数组下标、`=>` 输出目标，以及有唯一项目接口依据的具名 `IN`／`INOUT`。注释、字符串和形参标签不作为变量引用。LD 按已解析的触点、普通／SET／RST 线圈和块引脚方向判定。在梯形图中跳转到整网，回执另带图元 ID。有内嵌 ST 的记录还返回正文行列与正文哈希，编辑器跳到所在网络。
+
+返回的 `coverage` 为 `partial`。未知调用方向、间接写入、运行时别名和未解析的格式仍需核对。磁盘查询基于已保存文件，定位按当前登记基线核对实际编辑器位置。要返回起点，在跳转时加 `--remember-origin`，再用 `editor-position-return`。[返回原编辑器位置](source-editing.md#返回原编辑器位置)
 
 ## 支持范围
 
 | 目标 | 文件直改模式 | 编辑器操作模式 | 删除最后一项 |
 | --- | --- | --- | --- |
-| 已识别ST/LiteST FB变量 | offline系列 | editor-declarations-delete --kind fb | 支持 |
-| 已识别ST FC变量 | offline系列；不接受source_file | editor-declarations-delete --kind fc | 支持 |
+| 已识别 ST／LiteST FB 变量 | offline 系列 | `editor-declarations-delete --kind fb`，V4.11.0.5 与 V4.12.0.3 | 支持 |
+| 已识别 6.2 LD FB 声明 | offline 系列 | `editor-declarations-delete --kind fb`，V4.12.0.3 | 支持 |
+| 已识别 ST FC 变量 | offline 系列的独立声明删除批次 | `editor-declarations-delete --kind fc`，V4.11.0.5 与 V4.12.0.3 | 支持 |
 | 结构成员 | offline系列 | editor-declarations-delete --kind stru | V4.11.0.5菜单禁用，至少留一项 |
-| GVT声明 | offline系列 | editor-declarations-delete --kind gvt | 已观察严格空表profile支持 |
-| FBI全局实例 | offline系列；只删除已有记录 | editor-declarations-delete --kind fbi | 完整已观察empty_table profile支持 |
+| GVT 声明 | offline 系列 | editor-declarations-delete --kind gvt，V4.12.0.3 和 V4.11.0.5 | V4.11.0.5 和 V4.12.0.3 已验严格空表 |
+| FBI 全局实例 | offline 系列，按准确实例记录删除 | `editor-declarations-delete --kind fbi`，V4.11.0.5 与 V4.12.0.3 | 两个版本均已验已观察的完整空表格式 |
 
-梯形图FB变量不是本入口的目标格式。其他文件为LD/FBI/SVT不会因引用覆盖不明而阻断已识别目标。FBI只移除计数及完整目标记录，幸存记录、地址及不透明前后容器原字节保持；不构造新实例、重分配地址或忽略未知布局。空FBI首项/第二项由instances-editor-add实现，见[实例操作](data-editing.md#全局fb实例)；不提供通用离线新增。
+LD FB 需要同一工程的直接 HCP 或当次已验证的项目登记基线；其幸存声明和已识别的梯形图原生记录随保存后的完整回读一起核对。其他文件为 LD／FBI／SVT 时，引用覆盖不明仍可删除已识别的目标。FBI 候选只更新计数并移除完整目标记录，保留幸存记录、地址及不透明前后容器。空 FBI 首项和第二项由 `instances-editor-add` 实现。[实例操作](data-editing.md#全局fb实例)
 
 ## 取得当前基线
 
@@ -45,7 +91,31 @@ python -B $bridge editor-declarations-delete --project $project --object Block -
 python -B $bridge editor-declarations-delete --project $project --object Block --kind fb --changes "$artifacts/delete.json" --expect-sha256 $nativeHash --pid $pidValue --open --save --experimental --backup-root "$artifacts/backups"
 ```
 
-$nativeHash取native_sha256，$pidValue是目标本次PID。dry-run只核对已打开标签，不开标签、不删除、不保存；若尚未打开，先按授权editor-open或对应表读取命令打开。真实执行需experimental；省略save只改缓冲。命令使用已观察的正常整行删除菜单，核对全部幸存行、正文及非目标文件；保存要求完整原生匹配。FB仅允许单独已观察的全零未知字段行表刷新。
+$nativeHash取native_sha256，$pidValue是目标本次PID。dry-run只核对已打开标签，不开标签、不删除、不保存；若尚未打开，先按授权editor-open或对应表读取命令打开。真实执行需experimental；省略save只改缓冲。命令使用已观察的正常整行删除菜单，核对全部幸存行、正文及非目标文件；保存要求完整原生匹配。LiteST FB 可接受已观察的原生归档升级或行表刷新。
+
+### 在 LD FB 编辑器中删除声明
+
+在关闭工程时捕获直接登记基线。用同一进程打开工程和准确的 LD FB 标签，使用 `declarations-read` 返回的原生摘要及所选声明记录摘要。以下 `$program` 是准确的 LD FB 名称。
+
+```powershell
+python -B $bridge editor-declarations-delete --kind fb --project $project --object $program --pid $pidValue --project-registration-baseline $registration --changes "$artifacts/delete.json" --expect-sha256 $nativeHash --dry-run
+python -B $bridge editor-declarations-delete --kind fb --project $project --object $program --pid $pidValue --project-registration-baseline $registration --changes "$artifacts/delete.json" --expect-sha256 $nativeHash --experimental --save --backup-root $backups
+```
+
+保存后检查 `declarations_saved_verified`、数量和目标摘要。若 AutoShop 重排记录或重新编号连接，回执会给出对应的 `native_validation`。校验仍要求图元、网络、连接成员和幸存声明匹配。省略 `--save` 时回执只证明声明表缓冲，原生梯形图校验在显式保存后进行。
+
+### 在编辑器中删除全局 FB 实例
+
+先用 `declarations-read` 取得 FBI 文件和所选实例的摘要。使用当前打开的准确实例表标签和同一进程的闭态登记基线。`delete.json` 中每项为准确的全局实例名，FB 类型定义由工程登记保持。命令通过 AutoShop 的“删除行”操作核对剩余整表，保存后再核对原生记录和地址。
+
+```powershell
+python -B $bridge editor-declarations-delete --kind fbi --project $project --object $instanceTable --pid $pidValue --project-registration-baseline $registration --changes "$artifacts/delete.json" --expect-sha256 $nativeHash --dry-run
+python -B $bridge editor-declarations-delete --kind fbi --project $project --object $instanceTable --pid $pidValue --project-registration-baseline $registration --changes "$artifacts/delete.json" --expect-sha256 $nativeHash --experimental --save --backup-root $backups
+```
+
+需要仅修改缓冲时省略 `--save`。可将该表加入 `editor-save-plan` 清单，预检后由 `editor-save-apply` 显式保存。[按清单保存](source-editing.md#按清单保存正文草稿)
+
+V4.12.0.3 的实际保存可能将仍未分配地址且使用默认初值的保留行标记从 `0` 改为 `0x100`。直接保存使用 `native_validation=fbi_unallocated_flags_normalized` 报告这一差异。校验要求地址、其余记录字节和两个容器保持。
 
 - declaration_delete_ready：预检通过，未执行删除。
 - declarations_updated_not_saved：仅缓冲修改，requires_manual_save=true。

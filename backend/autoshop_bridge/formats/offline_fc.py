@@ -1,4 +1,4 @@
-"""Independent FC additions and observed existing numeric/category fields.
+"""Independent FC additions and observed existing name/numeric/category fields.
 
 Unrequested records/fields and the entire embedded ST object are preserved bytes.
 The workflow owns registration, closed-project checks, backups and readback.
@@ -9,9 +9,10 @@ import struct
 from autoshop_bridge.errors import BridgeError, FormatRejection
 from autoshop_bridge.formats import fc, tables
 from autoshop_bridge.formats.array_types import descriptor as array_descriptor, structure_element
+from autoshop_bridge.formats.declaration_types import resize_type
 from autoshop_bridge.formats.scalar_types import descriptor, ARRAY_ELEMENT_CODES
-from autoshop_bridge.formats.st import MAX_NATIVE_SIZE
-from autoshop_bridge.projects.identifiers import precheck_addition_names
+from autoshop_bridge.formats.st import MAX_NATIVE_SIZE, is_archive_62
+from autoshop_bridge.projects.identifiers import precheck_addition_names, require_new_identifier
 
 PROFILE = "fc-scalar-add-unallocated-v1"
 SCALARS = {"BOOL": 1, "INT": 4, "DINT": 16, "REAL": 32, "BYTE": 8192, "IP": 4096}
@@ -20,16 +21,50 @@ NUMERIC_SCALARS = {"BOOL": 1, "INT": 4, "DINT": 16, "REAL": 32}
 
 
 def _set_existing(raw, operation):
-    """Patch only one observed DWORD; preserve every other native byte."""
+    """Patch one verified declaration field and preserve the surrounding bytes."""
     if (set(operation) != {"op", "name", "field", "expected", "value"}
-            or operation["field"] not in ("category", "data_type")
+            or operation["field"] not in ("name", "category", "data_type")
             or any(not isinstance(operation[key], str) for key in ("name", "expected", "value"))):
-        raise BridgeError("FC set supports explicit category or numeric data_type fields only.")
+        raise BridgeError("FC set supports explicit name, category or supported data_type fields only.")
     obj = fc.parse(raw)
     matches = [v for v in obj.variables if v.name == operation["name"]]
     if len(matches) != 1:
         raise BridgeError("FC set requires one exact existing declaration name.")
     variable = matches[0]
+    if operation["field"] == "name":
+        value = operation["value"]
+        if operation["expected"] != variable.name:
+            raise BridgeError("FC name baseline differs.")
+        if value == variable.name:
+            return raw
+        require_new_identifier(value, existing_names=(v.name for v in obj.variables if v != variable))
+        reader = fc.Reader(raw, variable.offset, variable.end)
+        reader.string()
+        reader.u32()
+        offset = reader.pos
+        reader.string()
+        result = raw[:offset] + tables.string(value) + raw[reader.pos:]
+        saved = fc.parse(result)
+        if (saved.source != obj.source or [v.name for v in saved.variables]
+                != [value if v == variable else v.name for v in obj.variables]):
+            raise BridgeError("FC rename candidate failed its body and declaration readback.")
+        return result
+    if operation["field"] == "data_type" and variable.type_text:
+        wanted = resize_type(operation["expected"], operation["value"])
+        if (not is_archive_62(obj.inner.raw) or variable.type_text != operation["expected"]
+                or variable.type_code != wanted.code or variable.fields != (0, 0xFFFFFFFF, 0)):
+            raise BridgeError("FC resize requires an observed 6.2 local declaration with the exact old type.")
+        if wanted.type_text == variable.type_text:
+            return raw
+        reader = fc.Reader(raw, variable.offset, variable.end)
+        reader.string()
+        result = raw[:variable.offset] + tables.string(wanted.type_text) + raw[reader.pos:]
+        if len(result) > MAX_NATIVE_SIZE:
+            raise BridgeError("FC candidate exceeds size limit.")
+        saved = fc.parse(result)
+        if saved.source != obj.source or len(saved.variables) != len(obj.variables):
+            raise BridgeError("FC resize candidate changed body/count.")
+        return result
     numeric = {value: key for key, value in NUMERIC_SCALARS.items()}
     if (variable.type_text != "" or variable.type_code not in numeric
             or variable.fields[0] not in CATEGORIES.values()):
@@ -65,7 +100,7 @@ def _text(value):
 
 
 def rebuild(raw, operations, structure_definitions=None):
-    """Apply 1..32 explicit additions or observed existing numeric-field changes.
+    """Apply 1..32 explicit additions or observed existing field changes.
 
     New records use the observed category/FFFFFFFF/0 tail. These are not
     borrowed addresses or an interpretation of arbitrary existing tail fields.
@@ -83,6 +118,9 @@ def rebuild(raw, operations, structure_definitions=None):
                 if not isinstance(operation.get("name"), str) or operation["name"] not in original_names:
                     raise BridgeError("FC set targets an existing input declaration, not a newly appended row.")
                 result = _set_existing(result, operation)
+                if operation["field"] == "name":
+                    original_names.remove(operation["name"])
+                    original_names.add(operation["value"])
             else:
                 result = rebuild(result, [operation], structure_definitions)
         return result

@@ -3,55 +3,82 @@
 import copy
 from pathlib import Path
 
-from autoshop_bridge.errors import BridgeError
-from autoshop_bridge.formats import fc, tables
+from autoshop_bridge.errors import BridgeError, FormatRejection
+from autoshop_bridge.formats import fc, st, tables
+from autoshop_bridge.formats.declaration_types import resize_type, type_changes
 from autoshop_bridge.formats.fb import Reader
 from autoshop_bridge.formats.tables import identifier
 from autoshop_bridge.formats.scalar_types import STRING_DEFAULT_LENGTH
-from autoshop_bridge.projects.identifiers import precheck_addition_names
+from autoshop_bridge.projects.identifiers import easy522_soft_element, precheck_addition_names, require_new_identifier
 from autoshop_bridge.projects import types as type_context
 from autoshop_bridge.projects.types import descriptor, selector_name, builtin_array, array_ui_type_matches, array_descriptor
-from autoshop_bridge.storage import assert_hash, create_backup, regular_file, target_lock, write_json_new
+from autoshop_bridge.storage import assert_hash, create_backup, regular_file, sha256, target_lock, write_json_new
 from autoshop_bridge.windows.session import assert_clean_native, snapshot, verify_saved
 from autoshop_bridge.formats.offline_fc import rebuild as rebuild_fc, NUMERIC_SCALARS
 
 
-def verify_native_preserved(before, after, operations):
+def verify_native_preserved(before, after, operations, *, expected_source=None):
     """Authenticate the FC envelope and all non-target native record bytes."""
     old,new=fc.parse(before),fc.parse(after)
-    if old.source!=new.source:raise BridgeError('FC variable save changed the body.')
+    if new.source != (old.source if expected_source is None else expected_source):
+        raise BridgeError('FC variable save changed the body.')
     def count_offset(raw,obj):
         reader=Reader(raw,obj.variable_header_offset,obj.inner_offset-4)
         reader.string();reader.u32()
         return reader.pos
     if before[:count_offset(before,old)]!=after[:count_offset(after,new)]:
         raise BridgeError('FC variable save changed the opaque FC envelope/header.')
-    if before[old.inner_offset-4:]!=after[new.inner_offset-4:]:
-        raise BridgeError('FC variable save changed the protected inner metadata or tail.')
-    added=[op['name'] for op in operations if op['op']=='add']
-    if [v.name for v in new.variables]!=[v.name for v in old.variables]+added:
-        raise BridgeError('FC variable save changed native record ordering/count.')
-    numeric_sets=[op for op in operations if op['op']=='set' and op['field'] in ('category','data_type')]
-    expected_raw=rebuild_fc(before,numeric_sets) if numeric_sets else before
+    native_validation = "exact"
+    body_changed = old.source != new.source
+    if before[old.inner_offset - 4:old.inner_offset] != after[new.inner_offset - 4:new.inner_offset]:
+        raise BridgeError("FC variable save changed the protected inner metadata or tail.")
+    old_inner, new_inner = old.inner, new.inner
+    if body_changed:
+        protected_prefix_same = old_inner.raw[:old_inner.length_offset] == new_inner.raw[:new_inner.length_offset]
+        protected_tail_same = (old_inner.raw[old_inner.payload_offset + old_inner.payload_length:]
+                               == new_inner.raw[new_inner.payload_offset + new_inner.payload_length:])
+        metadata_same = protected_prefix_same and protected_tail_same
+    else:
+        metadata_same = old_inner.raw == new_inner.raw
+    if not metadata_same:
+        if (not st.is_archive_62(old.inner.raw)
+                or not st.matches_saved_zero_line_refresh(old_inner, new_inner, verified_body_change=body_changed)):
+            raise BridgeError("FC variable save changed the protected inner metadata or tail.")
+        native_validation = "fc_zero_line_table_normalized"
+    native_sets = [op for op in operations if op['op']=='set' and op['field'] != 'comment']
+    expected_raw = rebuild_fc(before,native_sets) if native_sets else before
     expected=fc.parse(expected_raw)
-    comments={op['name']:op['value'] for op in operations if op['op']=='set' and op['field']=='comment'}
+    names = [v.name for v in old.variables]
+    comments = {}
+    for op in operations:
+        if op['op'] == 'add':
+            names.append(op['name'])
+        elif op['field'] in ('comment', 'name'):
+            index = names.index(op['name'])
+            if op['field'] == 'name':
+                names[index] = op['value']
+            else:
+                comments[index] = op['value']
+    if [v.name for v in new.variables] != names:
+        raise BridgeError('FC variable save changed native record ordering/count.')
     def regions(raw,var):
         reader=Reader(raw,var.offset,var.end)
         reader.string();reader.u32();reader.string();start=reader.pos
         reader.string();end=reader.pos
         return raw[var.offset:start],raw[start:end],raw[end:var.end]
-    for left,right in zip(expected.variables,new.variables):
+    for index, (left,right) in enumerate(zip(expected.variables,new.variables)):
         a,b=regions(expected_raw,left),regions(after,right)
         if (a[0]!=b[0] or a[2]!=b[2]
-                or (left.name not in comments and a[1]!=b[1])
-                or right.comment!=comments.get(left.name,left.comment)):
+                or (index not in comments and a[1]!=b[1])
+                or right.comment!=comments.get(index,left.comment)):
             raise BridgeError('FC variable save changed unrequested native record bytes: '+left.name)
+    return native_validation
 
 
-def validate(document, rows, types=None):
+def validate(document, rows, types=None, *, project_names=(), easy522=False):
     from autoshop_bridge.windows.variables import validate_value
 
-    precheck_addition_names(document)
+    precheck_addition_names(document, easy522=easy522)
     types=types or {}
     if not isinstance(document, dict) or set(document) != {"schema", "operations"} or document["schema"] != 1:
         raise BridgeError("FC changes require schema=1 and operations.")
@@ -59,22 +86,39 @@ def validate(document, rows, types=None):
     if not isinstance(operations, list) or not 1 <= len(operations) <= 32:
         raise BridgeError("Expected 1..32 explicit FC operations.")
     planned = copy.deepcopy(rows)
+    original_names = {row['name'] for row in rows}
     for op in operations:
         if not isinstance(op, dict):
             raise BridgeError("FC operation must be an object.")
         if op.get("op") == "set":
-            if set(op) != {"op", "name", "field", "expected", "value"} or op["field"] not in ("comment", "category", "data_type"):
-                raise BridgeError("FC set supports comment/category/numeric data_type; no initializer/retention columns exist.")
+            if set(op) != {"op", "name", "field", "expected", "value"} or op["field"] not in ("name", "comment", "category", "data_type"):
+                raise BridgeError("FC set supports name/comment/category and supported data_type changes.")
             matches = [r for r in planned if r["name"] == op["name"]]
-            if len(matches) != 1 or not isinstance(op["expected"], str) or matches[0][op['field']] != op["expected"]:
+            if (len(matches) != 1 or not isinstance(op["expected"], str)
+                    or (matches[0][op['field']] != op["expected"]
+                        and not (op['field'] == 'data_type' and matches[0]['data_type'] == 'STRING'
+                                 and op['expected'] == 'STRING<128>'))):
                 raise BridgeError("FC variable field baseline differs.")
             field=op['field']
             if field=='comment':
                 validate_value("comment", op["value"], matches[0])
+            elif field == 'name':
+                if op['name'] not in original_names:
+                    raise BridgeError('FC rename requires an existing input declaration.')
+                if op['value'] != op['expected']:
+                    require_new_identifier(op['value'], project_names=project_names,
+                        existing_names=(r['name'] for r in planned if r is not matches[0]),
+                        soft_element_names=easy522_soft_element(op['value']) if easy522 else ())
+                original_names.remove(op['name'])
+                original_names.add(op['value'])
+            elif field == 'data_type' and matches[0]['data_type'] not in NUMERIC_SCALARS:
+                if op['name'] not in original_names or matches[0]['category'] != 'VAR':
+                    raise BridgeError('FC resize requires an existing local declaration.')
+                resize_type(op['expected'], op['value'])
             elif (matches[0]['data_type'] not in NUMERIC_SCALARS
                   or not isinstance(op['value'],str)
                   or op['value'] not in (NUMERIC_SCALARS if field=='data_type' else ('VAR','IN','OUT','INOUT'))
-                  or not any(row['name']==op['name'] for row in rows)):
+                  or op['name'] not in original_names):
                 raise BridgeError('FC category/type set requires an existing numeric scalar row and an observed value.')
             matches[0][field] = op["value"]
         elif op.get("op") == "add":
@@ -102,6 +146,11 @@ def validate(document, rows, types=None):
 
 def edit_connected(adapter, target, opened, document, expected, save, close_after,
                    dry_run, backup_root):
+    from autoshop_bridge.windows.variables import (
+        _backup_rename_project, _body_rename, _check_rename_project_state, _easy522_address_additions,
+        _rename_project_state,
+    )
+
     with target_lock(target):
         raw = assert_hash(target, expected.lower())
         original = assert_clean_native(adapter, target, raw)
@@ -118,23 +167,43 @@ def edit_connected(adapter, target, opened, document, expected, save, close_afte
                 tables.registered_structure_definition(dtype,
                     {dtype:regular_file(Path(definition['path'])).read_bytes()})
         type_context.check(context)
-        operations = validate(document, before["variables"],context['types'])
-        native_sets=[op for op in operations if op['op']=='set' and op['field'] in ('category','data_type')]
+        renaming = isinstance(raw_operations, list) and any(
+            isinstance(op, dict) and op.get('op') == 'set' and op.get('field') == 'name' for op in raw_operations
+        )
+        project = Path(adapter.project)
+        protected = None
+        project_names = ()
+        if renaming:
+            observed, registration, protected = _rename_project_state(project)
+            if protected.get(target) != raw:
+                raise BridgeError('FC rename baseline differs from the protected project files.')
+            metadata = observed['project_metadata']
+            easy522 = (metadata['ProjVersion'], metadata['GCMModal']) == ('AutoShop V4.12.0.3','H6UA16')
+            project_names = tuple(row['name'] for row in registration if row['name'])
+        else:
+            easy522 = _easy522_address_additions(project, raw_operations)
+        operations = validate(document, before["variables"], context['types'], project_names=project_names, easy522=easy522)
+        native_sets=[op for op in operations if op['op']=='set' and op['field']!='comment']
+        type_preview=[]
         if native_sets:
             # Qualify the real input CString/code/three-tail profile before any
             # backup or UI mutation; a displayed type alone is insufficient.
-            rebuild_fc(raw,native_sets)
+            candidate = fc.parse(rebuild_fc(raw,native_sets))
+            type_preview = type_changes(original, candidate, native_sets)
         additions = [op for op in operations if op["op"] == "add"]
+        rename_scope = dict(local_body='AutoShop', external_references='unchanged')
         if dry_run:
             return dict(status="variables_ready", operations=operations, variable_count=len(before["variables"]),
                         selector_preflight="pending_first_default_row" if additions and not before["variables"]
-                        else "not_performed")
+                        else "not_performed", **({'rename_scope':rename_scope} if renaming else {}),
+                        **({'declaration_type_changes':type_preview,'compile_pending':True} if type_preview else {}))
         if all(op["op"] == "set" and op["expected"] == op["value"] for op in operations):
             if close_after:
                 adapter.close()
             return dict(status="unchanged_closed" if close_after else "unchanged",
                         target=str(target), variable_count=len(before["variables"]))
         saved = create_backup(target, raw, backup_root, "fc_editor_variables")
+        protected_backups = _backup_rename_project(target, saved, protected) if renaming else None
         write_json_new(saved / "editor_before.json", before)
         write_json_new(saved / "variable_changes.json", document)
         write_json_new(saved / 'type_context.json',context)
@@ -142,20 +211,29 @@ def edit_connected(adapter, target, opened, document, expected, save, close_afte
         if any(again[k] != before[k] for k in ("source", "variables", "native_sha256", "modified")):
             raise BridgeError("FC changed during variable backup.")
         assert_hash(target, expected.lower())
+        if renaming:
+            _check_rename_project_state(project, registration, protected, target, raw)
         current = copy.deepcopy(before["variables"])
+        expected_body = before['source']
+        rename_readback = []
+        phase = 'buffer_edit'
 
         def check_body_and_disk():
             type_context.check(context)
-            if adapter.read().source.decode("utf-8") != before["source"]:
+            if adapter.read().source.decode("utf-8") != expected_body:
                 raise BridgeError("FC variable edit changed body.")
             assert_hash(target, expected.lower())
 
         def set_field(name, field, old, value):
-            nonlocal current
+            nonlocal current, expected_body
+            if field == 'data_type' and old == value:
+                return
             desired = copy.deepcopy(current)
             next(r for r in desired if r["name"] == name)[field] = value
             if desired == current:
                 return
+            if field == 'data_type':
+                old = next(r['data_type'] for r in current if r['name'] == name)
             actual = adapter.set_cell(name, field, old, value)
             scalar=descriptor(value) if field=='data_type' else None
             array=array_descriptor(value) if field=='data_type' else None
@@ -173,6 +251,11 @@ def edit_connected(adapter, target, opened, document, expected, save, close_afte
             if actual != desired:
                 raise BridgeError("FC full-table readback differs after edit.")
             current = actual
+            if field == 'name':
+                observed_body = adapter.read().source.decode('utf-8')
+                count = _body_rename(expected_body, observed_body, old, value)
+                rename_readback.append(dict(before=old, after=value, body_identifier_replacements=count))
+                expected_body = observed_body
             check_body_and_disk()
 
         def inspect_selectors(probe):
@@ -209,7 +292,7 @@ def edit_connected(adapter, target, opened, document, expected, save, close_afte
                         # row; never save, repeat the add, or silently discard it.
                         inspect_selectors(row)
                         observed = snapshot(adapter, target)
-                        if (observed["variables"] != current or observed["source"] != before["source"]
+                        if (observed["variables"] != current or observed["source"] != expected_body
                                 or observed["native_sha256"] != before["native_sha256"]
                                 or not observed["modified"]):
                             raise BridgeError("FC first-row selector changed the verified buffer or disk.")
@@ -221,17 +304,25 @@ def edit_connected(adapter, target, opened, document, expected, save, close_afte
                     set_field(op["name"], op['field'], op["expected"], op["value"])
             after = snapshot(adapter, target)
             if (after["variables"] != current or not after["modified"]
-                    or after["source"] != before["source"] or after["native_sha256"] != before["native_sha256"]):
+                    or after["source"] != expected_body or after["native_sha256"] != before["native_sha256"]):
                 raise BridgeError("FC dirty-state/full-table verification failed.")
             write_json_new(saved / "editor_expected.json", after)
             result = dict(status="variables_updated_not_saved", target=str(target), backup=str(saved),
                           variable_count=len(current), opened=opened, requires_manual_save=True,
                           autoshop_compile_verified=False, initialization_scope="FC has no initializer/retention columns")
+            if type_preview:
+                result.update(declaration_type_changes=type_preview, compile_pending=True)
+            if renaming:
+                result.update(rename_scope=rename_scope, renames=rename_readback, protected_backups=protected_backups)
+                _check_rename_project_state(project, registration, protected, target, raw)
             if save:
+                phase = 'save_dispatch'
                 adapter.save()
+                phase = 'saved_readback'
                 digest = verify_saved(adapter, target, after)
                 saved_raw=assert_hash(target,digest)
-                verify_native_preserved(raw,saved_raw,operations)
+                native_validation = verify_native_preserved(raw, saved_raw, operations,
+                    expected_source=expected_body.encode('utf-8') if renaming else None)
                 obj = fc.parse(saved_raw)
                 final_rows={row['name']:row for row in after['variables']}
                 for op,new in zip(additions,obj.variables[len(original.variables):]):
@@ -246,11 +337,23 @@ def edit_connected(adapter, target, opened, document, expected, save, close_afte
                             or new.comment!=final_rows[op['name']]['comment']):
                         raise BridgeError('FC saved descriptor/category/length differs from the requested declaration.')
                 type_context.check(context)
-                result.update(status="variables_saved", sha256=digest, requires_manual_save=False)
+                if renaming:
+                    _check_rename_project_state(project, registration, protected, target, saved_raw)
+                result.update(status="variables_saved", sha256=digest, requires_manual_save=False,
+                              native_validation=native_validation)
                 if close_after:
+                    phase = 'close'
                     adapter.close()
                     result["status"] = "variables_saved_closed"
             write_json_new(saved / "variable_result.json", result)
             return result
         except (BridgeError, OSError) as exc:
+            if renaming:
+                try:
+                    native_hash = sha256(target.read_bytes())
+                except OSError:
+                    native_hash = None
+                raise FormatRejection(str(exc), code='editor_fc_rename_partial',
+                    context=dict(phase=phase, target=str(target), backup=str(saved), native_sha256=native_hash,
+                                 baseline_sha256=expected.lower(), verified_buffer_renames=rename_readback)) from exc
             raise BridgeError("{} FC buffer or saved file may have changed; inspect AutoShop. Backup: {}".format(exc, saved)) from exc

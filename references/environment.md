@@ -1,8 +1,8 @@
 # 环境、执行和故障处理
 
 整理方式：AI 根据现有运行实现整理  
-当前状态：固定后台1.03的部署与调用约束  
-最后更新：2026-10-23
+当前状态：后台 1.03 的部署、会话诊断及调用约束  
+最后更新：2026-12-04
 
 ## 环境和路径
 
@@ -13,6 +13,18 @@ Python3.9+，仅标准库，无pip安装步骤。用`python -B`加绝对CLI路�
 完整包携带固定C#/PowerShell源码，不带AutoShop、厂商XML或编译缓存。未部署预编译grid Host时，工具按原逻辑运行系统PowerShell并编译固定C#辅助代码；调用者不编写或重新设计C#。后台维护者可另行部署经过验证的Host，新电脑仍须验证。现有超时是分步骤的，不是完整调用总时限；整表可能数秒至十几秒，写入可能数十秒。无公开进度/取消回调，不启动第二次写操作来“补救”等待。
 
 Skill安装目录只读使用。工作目录、普通源码、操作JSON、结果和日志放用户指定的独立外部工件目录。备份默认在原生目标旁`.autoshop_bridge_backups`，可用命令真实支持的`--backup-root`指定外部位置；备份是不可覆盖新目录，不能当缓存清理。锁文件由工具维护，不自行删除。
+
+## 会话诊断
+
+在 AutoShop 所在的 Windows 交互桌面执行。`$projectFile` 指向已存在的完整 `.hcp` 路径。
+
+```powershell
+python -B $bridge project-session-read --project $projectFile
+```
+
+若已确定目标进程，可加 `--pid`。`selection` 区分已匹配窗口、空白窗口、异工程、未找到指定 PID 和多个候选。窗口标题只包含工程目录，同目录有多个 HCP 时无法识别当前工程。`session.documents` 列出观察到的标签及活动、已修改或正在编辑单元格的状态。`session.dialogs` 返回可观察的标题、所属窗口及有限的可见标签。
+
+退出 0 表示观察完成，仍须检查 `blockers`。`unsaved_documents`、`active_cell_edit` 或 `visible_dialog` 说明需要处理的状态。退出 1 或 `observation_complete:false` 时，保留失败原因，当前结果无法用于判断会话是否清洁。查询全程只读。各写入和保存命令仍重新核对工程身份及原生基线。
 
 ## 安装完整性失败
 

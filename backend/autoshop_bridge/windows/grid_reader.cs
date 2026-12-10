@@ -102,6 +102,7 @@ public static class BridgeInitialGridReader {
 }
 
 public static class BridgeGridReader {
+ internal const int LargeGridChildren=1024;
  static bool PlainScalar(string type){
   return type=="BOOL" || type=="INT" || type=="DINT" || type=="REAL" || type=="BYTE" || type=="IP";
  }
@@ -110,7 +111,7 @@ public static class BridgeGridReader {
   public IBridgeGridSource Source;public int Count,Offset,Rows,Key,Left;
   public bool Watch;public List<string> Columns=new List<string>();
   public bool Hybrid;
-  public bool RequireHybridFrame;
+  public bool RequireHybridFrame, AllowMoveCacheSequence;
   public bool SystemReadOnly;
   public List<int> DeclarationRows=new List<int>();
   int compactCount;
@@ -243,6 +244,10 @@ public static class BridgeGridReader {
   static bool HybridMember(string full,string name){return full.StartsWith(name+"[",StringComparison.Ordinal) || full.StartsWith(name+".",StringComparison.Ordinal);}
   static bool RootName(string name){return name!="" && name.IndexOfAny(new char[]{'.','[',']','\r','\n','\0'})<0;}
   static bool BlankLeft(string[] row){for(int c=1;c<8;c++)if(row[c]!="")return false;return true;}
+  static bool ColdCompactOverlay(string[] row,int position,IList<string> names){
+   return position<=names.Count && row[1]==names[position-1] && row[0]==position.ToString()
+    && row[2]!="" && row[5]!="" && row[6]!="" && row[10]=="" && row[11]=="";
+  }
   HybridInfo InspectHybrid(){
    if(!Watch)throw new Exception("Hybrid inventory requires the observed GVT columns");
    for(int c=0;c<Columns.Count;c++)Observed(0,c);
@@ -260,7 +265,10 @@ public static class BridgeGridReader {
    var ids=new HashSet<int>();
    foreach(int row in info.Roots){
     var values=ObservedRow(row);info.Records.Add(row,values);string name=values[17];int id;
-    if(values[1]!="" && values[1]!=name)throw new Exception("Hybrid physical root name differs from its full name: "+name);
+    if(values[1]!="" && values[1]!=name){
+     if(ColdCompactOverlay(values,row,info.Names))throw new Exception("GVT_COLD_COMPACT_OVERLAY: row "+row+"; root="+name+"; compact="+values[1]);
+     throw new Exception("Hybrid physical root name differs from its full name: "+name);
+    }
     if(values[0]!="" && values[0]!=row.ToString())throw new Exception("Hybrid physical root sequence differs: "+name);
     if(values[11]!="" && (!Int32.TryParse(values[11],out id) || id<=0 || !ids.Add(id)))throw new Exception("Hybrid physical root ID is invalid or duplicated: "+name);
     if(values[10]!="" && !Regex.IsMatch(values[10],@"\AnBitLen:[1-9][0-9]*\z"))throw new Exception("Hybrid physical root bit length differs: "+name);
@@ -271,7 +279,10 @@ public static class BridgeGridReader {
     var values=ObservedRow(row);info.Records.Add(row,values);
     if(BlankLeft(values))continue;
     string name=values[1];int rank=info.Names.IndexOf(name);
-    if(rank<0 || values[2]=="" || values[5]=="" || values[6]=="" || values[0]!=row.ToString())
+    // Cut and temporary insertion can each shift a compact cache row by one before its ordinal repaints.
+    bool previousMoveOrdinal=AllowMoveCacheSequence && rank==row-1 &&
+     (values[0]==(row+1).ToString() || values[0]==(row-1).ToString());
+    if(rank<0 || values[2]=="" || values[5]=="" || values[6]=="" || (values[0]!=row.ToString() && !previousMoveOrdinal))
      throw new Exception("Hybrid unmapped or partial compact declaration at physical row "+row);
     if(rank<=previousRank)throw new Exception("Hybrid compact declaration ordering differs");previousRank=rank;
     List<int> sources;if(!info.Cache.TryGetValue(name,out sources)){sources=new List<int>();info.Cache.Add(name,sources);}sources.Add(row);
@@ -284,10 +295,50 @@ public static class BridgeGridReader {
   List<string> MissingRootFields(string[] row){
    var missing=new List<string>();foreach(int c in new int[]{0,1,2,5,6,10,11})if(row[c]=="")missing.Add(Columns[c]);return missing;
   }
+  public int[] ViewportOrder(out string[] fullNames){
+   if(!Watch)throw new Exception("Viewport preparation requires the observed GVT columns");
+   fullNames=new string[Rows];var roots=new List<int>();var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);string current=null;
+   for(int row=1;row<Rows-1;row++){
+    string full=fullNames[row]=Cell(row,17);
+    if(current!=null && HybridMember(full,current))continue;
+    if(!RootName(full) || !seen.Add(full))throw new Exception("Viewport monitor root/order/branch differs at row "+row);
+    roots.Add(row);current=full;
+   }
+   fullNames[0]=Cell(0,17);fullNames[Rows-1]=Cell(Rows-1,17);
+   if(roots.Count>4096)throw new Exception("Viewport declaration count exceeds observed bounds");
+   Blank(Rows-1);
+   for(int c=Left;c<Columns.Count;c++)if(Cell(Rows-1,c)!="")throw new Exception("Viewport final boundary is not blank");
+   return roots.ToArray();
+  }
+  public object GvtNamePage(int offset,int limit){
+   if(!Watch || offset<0 || offset>Rows-2 || limit<1 || limit>512)
+    throw new Exception("Unsupported GVT name page layout or range");
+   int end=Math.Min(Rows-2,offset+limit);var names=new List<string>();
+   for(int position=offset;position<end;position++)names.Add(Cell(position+1,17));
+   Blank(Rows-1);
+   for(int c=Left;c<Columns.Count;c++)if(Cell(Rows-1,c)!="")throw new Exception("GVT final boundary is not blank");
+   if(Source.ChildCount!=Count)throw new Exception("GVT grid size changed during name page");
+   return new Dictionary<string,object>{{"status","gvt_name_page"},{"physical_rows",Rows},
+    {"accessible_children",Count},{"offset",offset},{"next_offset",end},{"full_names",names}};
+  }
+  public bool NeedsViewport(int row,string[] fullNames,IList<string> names,int insertedRow=0){
+   if(Rows!=fullNames.Length || Cell(row-1,17)!=fullNames[row-1] || Cell(row,17)!=fullNames[row] || Cell(row+1,17)!=fullNames[row+1])
+    throw new Exception("Viewport target or adjacent full name changed");
+   var values=new string[Columns.Count];foreach(int c in new int[]{0,1,2,5,6,10,11,17})values[c]=Cell(row,c);
+   int id;
+   bool staleSequence=insertedRow>0 && row>insertedRow && values[0]==(row-1).ToString()
+    && values[1]==fullNames[row] && MissingRootFields(values).Count==0;
+   if((values[0]!="" && values[0]!=row.ToString() && !staleSequence) || (values[11]!="" && (!Int32.TryParse(values[11],out id) || id<=0))
+    || (values[10]!="" && !Regex.IsMatch(values[10],@"\AnBitLen:[1-9][0-9]*\z")))
+    throw new Exception("Viewport observed row/ID/bit length differs at "+row);
+   if(values[1]!="" && values[1]!=fullNames[row] && !ColdCompactOverlay(values,row,names))
+    throw new Exception("Viewport root has an unrecognized foreign declaration at "+row);
+   return staleSequence || values[1]!=fullNames[row] || MissingRootFields(values).Count!=0;
+  }
   List<int> HybridRoots(List<string> names){
    return ApplyHybrid(InspectHybrid(),names);
   }
-  List<int> ApplyHybrid(HybridInfo info,List<string> names){
+  List<int> ApplyHybrid(HybridInfo info,List<string> names,List<object[]> observedEditDifferences=null){
    for(int i=0;i<info.Roots.Count;i++){
     int physical=info.Roots[i];var missing=MissingRootFields(info.Records[physical]);
     if(missing.Count>0)throw new Exception("HYBRID_ROOT_FIELDS_MISSING: physical_rows="+Rows+"; physical_row="+physical+"; full_name="+info.Names[i]+"; missing="+String.Join(",",missing.ToArray()));
@@ -298,9 +349,22 @@ public static class BridgeGridReader {
     bool numeric=PlainScalar(values[2]);
     if(info.Cache.TryGetValue(name,out sources))foreach(int source in sources){
      var cached=info.Records[source];
-     foreach(int c in new int[]{1,2,5,6,7})if(cached[c]!=values[c])throw new Exception("Hybrid cache/root declaration field differs: "+name+" column "+c);
-     if(!numeric)hidden=source;
-     else if(cached[3]!=values[3] || cached[4]!=values[4])throw new Exception("Hybrid numeric cache/root initializer differs: "+name);
+     int[] columns=numeric?new int[]{1,2,3,4,5,6,7}:new int[]{1,2,5,6,7};
+     foreach(int c in columns){
+      if(cached[c]==values[c])continue;
+      if(observedEditDifferences!=null && (c==2 || c==3 || c==4 || c==5 || c==7)){
+       observedEditDifferences.Add(new object[]{name,c,source,root,cached[c],values[c]});
+      }else if(c==3 || c==4)throw new Exception("Hybrid numeric cache/root initializer differs: "+name);
+      else throw new Exception("Hybrid cache/root declaration field differs: "+name+" column "+c);
+     }
+     if(!numeric){
+      // A newly opened GVT can omit the initializer from its compact cache
+      // while reporting the complete primitive ARRAY value on the actual root.
+      bool arrayInitialOnRoot=cached[3]=="" && values[4]=="..." && values[3].StartsWith("[",StringComparison.Ordinal)
+       && values[3].EndsWith("]",StringComparison.Ordinal) && Regex.IsMatch(values[2],
+        @"\A(?:BOOL|INT|DINT|REAL|BYTE|IP)\[[1-9][0-9]*(?:,[1-9][0-9]*)?\]\z");
+      if(!arrayInitialOnRoot)hidden=source;
+     }
     }
     DeclarationRows.Add(hidden);
    }
@@ -331,12 +395,13 @@ public static class BridgeGridReader {
     {"root_preorder_complete",true},{"stable_two_pass",verified},{"atomic_snapshot",false},{"native_values_used",false}};
   }
   public object RootInventory(){HybridInfo info=InspectHybrid();object inventory=InventoryFrom(info,true);StableHybrid();return inventory;}
-  public object SingleHybridFrame(){
+  public object SingleHybridFrame(bool observeEditDifferences){
    HybridInfo info=InspectHybrid();object inventory=InventoryFrom(info,false);bool missing=false;
    foreach(int row in info.Roots)if(MissingRootFields(info.Records[row]).Count!=0)missing=true;
    object grid=null;
    if(!missing){
-    var names=new List<string>();ApplyHybrid(info,names);var rows=new List<Dictionary<string,string>>();
+    var differences=observeEditDifferences?new List<object[]>():null;
+    var names=new List<string>();ApplyHybrid(info,names,differences);var rows=new List<Dictionary<string,string>>();
     for(int i=0;i<names.Count;i++){
      var row=new Dictionary<string,string>();var physical=info.Records[info.Roots[i]];
      for(int c=0;c<Columns.Count;c++)row[Columns[c]]=c==0?(i+1).ToString():c==3?info.Records[DeclarationRows[i]][3]:physical[c];
@@ -349,6 +414,7 @@ public static class BridgeGridReader {
      {"initializer_origin","per_row_authenticated_compact_or_physical_root_hidden_fields"},
      {"declaration_layout","hybrid_compact_and_physical_roots"},{"physical_root_rows",info.Roots},{"hidden_initializer_rows",DeclarationRows},
      {"stable_two_pass",false},{"atomic_snapshot",false}};
+    if(differences!=null)meta["observed_edit_cache_differences"]=differences;
     grid=new Dictionary<string,object>{{"schema",2},{"rows",rows},{"metadata",meta}};
    }
    var keys=new List<int>(hybridCells.Keys);keys.Sort();var cells=new List<object>();var shapes=new List<object>();var seen=new HashSet<int>();
@@ -473,8 +539,14 @@ public static class BridgeGridReader {
   return ReadCore(source,true,false);
  }
  public static object ReadRootInventory(IBridgeGridSource source){return new Layout(source).RootInventory();}
+ public static object ReadGvtNamePage(IBridgeGridSource source,int offset,int limit){return new Layout(source).GvtNamePage(offset,limit);}
  public static object ReadHybridFrame(IBridgeGridSource source){
-  Stopwatch timer=Stopwatch.StartNew();object frame=new Layout(source).SingleHybridFrame();
+  return ReadHybridFrame(source,false);
+ }
+ public static object ReadHybridFrame(IBridgeGridSource source,bool observeEditDifferences,bool allowMoveCacheSequence=false){
+  Stopwatch timer=Stopwatch.StartNew();var layout=new Layout(source);
+  layout.AllowMoveCacheSequence=allowMoveCacheSequence;
+  object frame=layout.SingleHybridFrame(observeEditDifferences);
   return new Dictionary<string,object>{{"schema",1},{"profile","autoshop-gvt-hybrid-frame-v1"},
    {"stable_two_pass",false},{"atomic_snapshot",false},{"native_values_used",false},{"frame",frame},{"elapsed_ms",timer.ElapsedMilliseconds}};
  }
@@ -498,6 +570,44 @@ public static class BridgeGridReader {
  public static object ReadDiagnosticPage(IBridgeGridSource source,int offset,int limit){
   if(offset<0 || limit<1 || limit>32)throw new Exception("Raw matrix page requires nonnegative offset and limit 1..32");
   return DiagnosticRange(source,offset,limit,true);
+ }
+ public static object ReadFlatDeclarations(IBridgeGridSource source){
+  var proof=(Dictionary<string,object>)ReadDiagnostic(source);
+  var columns=(List<string>)proof["columns"];
+  var physical=(List<string[]>)proof["raw_rows"];
+  if(physical.Count<3 || physical.Count>4098)throw new Exception("Expected a bounded flat GVT declaration frame");
+  var rows=new List<Dictionary<string,string>>();
+  var numbers=new List<int>();
+  var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+  int previous=0;
+  for(int i=1;i<physical.Count-1;i++){
+   string[] cells=physical[i];int number;
+   if(!Int32.TryParse(cells[0],out number) || cells[0]!=number.ToString() || number<=previous || number>4096
+      || cells[1]=="" || cells[1]!=cells[17] || cells[1].IndexOfAny(new char[]{'.','[',']'})>=0
+      || cells[2]=="" || !names.Add(cells[1]))
+    throw new Exception("Expected uniquely named flat GVT declarations with increasing display numbers");
+   var row=new Dictionary<string,string>();
+   for(int c=0;c<columns.Count;c++)row[columns[c]]=c==0?i.ToString():cells[c];
+   rows.Add(row);numbers.Add(number);previous=number;
+  }
+  var spare=physical[physical.Count-1];int boundary;
+  for(int c=1;c<spare.Length;c++)if(spare[c]!="")throw new Exception("Unexpected data in flat GVT spare row");
+  if(spare[0]!="" && (!Int32.TryParse(spare[0],out boundary) || spare[0]!=boundary.ToString()
+                      || boundary<previous || boundary>4097))
+   throw new Exception("Unexpected data or number in flat GVT spare row");
+  return new Dictionary<string,object>{{"rows",rows},{"display_row_numbers",numbers},
+   {"stable_two_pass",true},{"physical_rows",physical.Count}};
+ }
+ public sealed class ViewportProbe {
+  readonly Layout layout;
+  public ViewportProbe(IBridgeGridSource source){layout=new Layout(source);}
+  public int[] Observe(out string[] fullNames){return layout.ViewportOrder(out fullNames);}
+  public CellAddress Cell(int row,string[] fullNames,IList<string> names,out bool needed,int insertedRow=0){
+   if(layout.Source.ChildCount!=layout.Count)throw new Exception("Viewport grid count changed during observation");
+   needed=layout.NeedsViewport(row,fullNames,names,insertedRow);
+   return new CellAddress{Child=layout.Offset+row,Column=layout.Key,DisplayChild=layout.Offset+row,
+    KeyColumn=layout.Key,FullNameColumn=17};
+  }
  }
  static object DiagnosticRange(IBridgeGridSource source,int offset,int limit,bool page){
   Layout layout=new Layout(source);
@@ -581,6 +691,17 @@ public static class BridgeGridReader {
    metadata["initializer_origin"]=displayed?"actual_physical_root_hidden_fields":"per_row_authenticated_compact_or_physical_root_hidden_fields";
    metadata["hybrid_read_diagnostics"]=layout.HybridReadDiagnostics();
   }
+  if(layout.Watch && layout.Count>LargeGridChildren && !displayed){
+   metadata["physical_root_rows"]=roots;
+   var missing=new List<object>();
+   for(int i=0;i<roots.Count;i++){
+    if(rows[i]["长度"]!="" && rows[i]["ID"]!="")continue;
+    int physical=roots[i];
+    missing.Add(new Dictionary<string,object>{{"declaration_index",i},{"row",physical},{"name",names[i]},
+     {"before_full",layout.Cell(physical-1,17)},{"after_full",layout.Cell(physical+1,17)}});
+   }
+   if(missing.Count>0)metadata["unmaterialized_roots"]=missing;
+  }
   return new Dictionary<string,object>{{"schema",2},{"rows",rows},{"metadata",metadata}};
  }
 
@@ -653,6 +774,13 @@ public static class BridgeGridReader {
   }
   if(source.ChildCount!=layout.Count)throw new Exception("Physical root grid count changed during proof");
   return new CellAddress{Child=layout.Offset+physicalRow,DisplayChild=layout.Offset+physicalRow,Column=layout.Key,KeyColumn=layout.Key,FullNameColumn=17};
+ }
+
+ public static string[] GvtRootNeighbours(IBridgeGridSource source,int physicalRows,int row,string variable){
+  var layout=new Layout(source);
+  if(!layout.Watch || layout.Rows!=physicalRows || row<1 || row>=physicalRows-1 || layout.Cell(row,17)!=variable)
+   throw new Exception("Expected the exact GVT root from the declaration readback.");
+  return new string[]{layout.Cell(row-1,17),layout.Cell(row+1,17)};
  }
 
  public static CellAddress CellCheckpoint(IBridgeGridSource source,int physicalRows,int sourceRow,int displayRow,int column,string[] sourceExpected,string[] displayExpected,string beforeFull,string afterFull,string variable,string expected,bool spare,out string[] sourceObserved,out string[] displayObserved){

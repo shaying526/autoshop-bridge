@@ -18,13 +18,17 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from autoshop_bridge.errors import BridgeError
-from autoshop_bridge.formats.fb import Reader, variable_tables
-from autoshop_bridge.formats.st import MAX_NATIVE_SIZE, MAX_PROGRAM_LINES, validate_text
+from autoshop_bridge.formats.fb import LadderDeclarationRegion, Reader, variable_tables
+from autoshop_bridge.formats.st import (
+    ARCHIVE_62_TRAILER, MAX_NATIVE_SIZE, MAX_PROGRAM_LINES, is_archive_62, validate_text,
+)
 
 PROFILE = "experimental-ld-fb-record-inspection-v1"
 MAX_RECORDS = 4096
 MAX_PREFIX = 256 * 1024
 ELEMENT_FIELDS = struct.Struct("<IIHIIHIIIIII")
+PROJECT_CALL_LAYOUTS_62 = {(1, 1): (5, 4), (2, 3): (6, 8)}
+_STANDALONE_PROJECT_CALL_COMPACT_62 = (5, 8)
 # Kinds 2/3 were added only after the user's saved edge-contact probe and
 # screenshot matched the same bounded record framing. Unknown kinds still fail.
 OBSERVED_KINDS = {0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 14, 15, 17}
@@ -128,7 +132,8 @@ def execution_document(reader, text, *, clipboard=False):
             "layout_fields_raw": list(layout)}
 
 
-def element_record(reader, *, clipboard=False, _readonly_clipboard_unconfigured=False):
+def element_record(reader, *, clipboard=False, _readonly_clipboard_unconfigured=False, standalone_62=False,
+                   fb_62=False):
     """Shared observed node framing; clipboard omits the leading duplicate ID."""
     require(type(_readonly_clipboard_unconfigured) is bool
             and (not _readonly_clipboard_unconfigured or clipboard is True),
@@ -143,7 +148,16 @@ def element_record(reader, *, clipboard=False, _readonly_clipboard_unconfigured=
     require(identity == fields[6], "element identity mismatch")
     layout_u16, text = u16(reader), reader.string()
     tail = struct.unpack("<5I", reader.take(20))
-    require(tail[0] == kind and tail[3] == 0, "element tail mismatch")
+    mul_variant = (standalone_62 and kind == 14 and layout_u16 == 4
+                   and tail == (5, 6, 4294967295, 1, 14) and text.startswith("MUL "))
+    call_dimensions = (layout_u16, tail[1])
+    known_call_profile = (standalone_62 and (call_dimensions in PROJECT_CALL_LAYOUTS_62.values()
+                                            or call_dimensions == _STANDALONE_PROJECT_CALL_COMPACT_62)
+                          or fb_62 and call_dimensions == PROJECT_CALL_LAYOUTS_62[(1, 1)])
+    project_call = (known_call_profile and kind == 15
+                    and tail[0] == 15 and tail[3:] == (1, 15) and text.startswith("CALL_FB "))
+    require(mul_variant or project_call or (tail[0] == kind and tail[3] == 0),
+            "element tail mismatch at byte {} (kind {}, tail {})".format(offset, kind, list(tail)))
     # Project FB calls carry an observed reference field where ordinary records
     # have UINT32_MAX. Preserve it verbatim; its meaning is not inferred.
     require(kind == 15 or tail[2] == 4294967295, "element tail mismatch")
@@ -157,20 +171,40 @@ def element_record(reader, *, clipboard=False, _readonly_clipboard_unconfigured=
         node["block"] = block_document(
             reader, instance=kind == 15,
             _readonly_clipboard_unconfigured=_readonly_clipboard_unconfigured)
+        if mul_variant:
+            block = node["block"]
+            require(block["name"] == "MUL" and block["version_raw"] == "0.02" and block["enable_label"] == "En"
+                    and (block["input_count"], block["output_count"]) == (2, 1)
+                    and [p["name"] for p in block["pins"]] == ["被乘数", "乘数", "积"]
+                    and [p["direction_code"] for p in block["pins"]] == [0, 0, 1]
+                    and text.split() == ["MUL", *(p["actual"] for p in block["pins"])],
+                    "standalone 6.2 MUL operands or descriptors differ at byte {}".format(offset))
+        if project_call:
+            block = node["block"]
+            pins = block["pins"]
+            counts = (block["input_count"], block["output_count"])
+            compact = standalone_62 and counts == (2, 3) and call_dimensions == _STANDALONE_PROJECT_CALL_COMPACT_62
+            require(block["version_raw"] == "0.01" and block["enable_label"] == "???"
+                    and (PROJECT_CALL_LAYOUTS_62.get(counts) == call_dimensions or compact)
+                    and [p["direction_code"] for p in pins] == [0] * counts[0] + [1] * counts[1]
+                    and len({p["name"].casefold() for p in pins}) == len(pins)
+                    and text == " ".join(["CALL_FB", block["name"], block["instance_name"],
+                                          *(p["actual"] for p in pins)]),
+                    "6.2 LD project FB pins or display differ at byte {}".format(offset))
     if kind == 17:
         node["embedded_st"] = execution_document(reader, text, clipboard=clipboard)
     node["record_end"] = reader.pos
     return node
 
 
-def body(raw, start, end, *, auxiliary_rows=False):
+def body(raw, start, end, *, auxiliary_rows=False, standalone_62=False, fb_62=False):
     reader = Reader(raw, start, end)
     count = u16(reader)
     require(0 < count <= MAX_RECORDS, "element count outside inspection limit")
     elements = []
     by_id = {}
     for _ in range(count):
-        node = element_record(reader)
+        node = element_record(reader, standalone_62=standalone_62, fb_62=fb_62)
         identity = node["id"]
         require(identity not in by_id, "element identity mismatch")
         elements.append(node)
@@ -249,7 +283,7 @@ def body(raw, start, end, *, auxiliary_rows=False):
     return result
 
 
-def inspect_bytes(raw):
+def inspect_fb_archive(raw, *, allow_archive_62=False):
     require(len(raw) <= MAX_NATIVE_SIZE and raw.startswith(b"AutoShop") and
             raw.endswith(b"\0" * 4), "not an observed FB envelope")
     offsets = [m.start() for m in re.finditer(b"AutoShop", raw) if m.start() > 0]
@@ -258,6 +292,12 @@ def inspect_bytes(raw):
     for inner in offsets:
         if inner > MAX_PREFIX or raw[inner - 4:inner] != b"\0" * 4:
             continue
+        end = len(raw) - 4
+        archive_62 = is_archive_62(raw[inner:inner + 24])
+        if archive_62:
+            if not allow_archive_62 or not raw.endswith(ARCHIVE_62_TRAILER + b"\0" * 4):
+                continue
+            end -= len(ARCHIVE_62_TRAILER)
         variables = list(variable_tables(raw, inner - 4))
         for variable_start, name, records in variables:
             outer = []
@@ -271,21 +311,27 @@ def inspect_bytes(raw):
                 continue
             # Only the bounded metadata prefix is searched. All body/connection
             # boundaries thereafter follow counts, never text/sentinel searches.
-            search_end = min(inner + MAX_PREFIX, len(raw) - 4)
+            search_end = min(inner + MAX_PREFIX, end)
             for c in column_starts(raw, inner + 8, search_end):
                 try:
-                    start = columns(raw, c, len(raw) - 4, shared_class=True)
-                    result = body(raw, start, len(raw) - 4)
+                    start = columns(raw, c, end, shared_class=True)
+                    result = body(raw, start, end, fb_62=archive_62)
                 except BridgeError:
                     continue
-                found.append((name, records, result))
+                found.append((LadderDeclarationRegion(raw, inner, variable_start, name, records), result))
                 require(len(found) == 1, "ambiguous embedded diagram")
     require(len(found) == 1, "no unique complete LD FB record match")
-    name, records, result = found[0]
+    return found[0]
+
+
+def inspect_bytes(raw, *, allow_archive_62=False, require_archive_62=False):
+    region, result = inspect_fb_archive(raw, allow_archive_62=allow_archive_62)
+    if require_archive_62:
+        require(is_archive_62(raw[region.inner_offset:region.inner_offset + 24]), "expected a 6.2 diagram archive")
     result.update({"schema": 1, "status": "ladder_fb_inspected_experimental",
-                   "read_only": True, "profile": PROFILE, "program_name": name,
+                   "read_only": True, "profile": PROFILE, "program_name": region.program_name,
                    "native_sha256": hashlib.sha256(raw).hexdigest(),
-                   "variables": [v.as_dict(i) for i, v in enumerate(records)],
+                   "variables": [v.as_dict(i) for i, v in enumerate(region.variables)],
                    "coverage": "observed_record_structure_only",
                    "logic_semantics_verified": False,
                    "limitations": [
@@ -299,22 +345,33 @@ def inspect_bytes(raw):
     return result
 
 
-def inspect_program_bytes(raw):
-    """Standalone LD container: one column archive then a diagram ending at EOF.
+def inspect_program_bytes(raw, *, read_only_archive_62=False):
+    """Standalone LD container: one column archive and a complete diagram.
 
     No FB variable shell or FB trailing sentinel is assumed. Prefix fields are
     opaque; a unique structurally complete body is required within a bounded scan.
+    Only pure inspection entry points opt into the V4.12.0.3 archive trailer.
     """
     require(8 < len(raw) <= MAX_NATIVE_SIZE and raw.startswith(b"AutoShop"),
             "not an observed LD program envelope")
-    found = []
-    for candidate in column_starts(raw, 8, min(len(raw), MAX_PREFIX)):
+    end = len(raw)
+    archive_62 = is_archive_62(raw)
+    if archive_62:
+        require(read_only_archive_62 and raw.endswith(ARCHIVE_62_TRAILER),
+                "unsupported standalone LD 6.2 archive trailer or operation")
+        end -= len(ARCHIVE_62_TRAILER)
+    found, rejected = [], []
+    for candidate in column_starts(raw, 8, min(end, MAX_PREFIX)):
         try:
-            start = columns(raw, candidate, len(raw), shared_class=False)
-            result = body(raw, start, len(raw), auxiliary_rows=True)
+            start = columns(raw, candidate, end, shared_class=False)
         except BridgeError:
             continue
-        found.append(result)
+        try:
+            found.append(body(raw, start, end, auxiliary_rows=True, standalone_62=archive_62))
+        except BridgeError as exc:
+            rejected.append(str(exc))
+    if not found and len(rejected) == 1:
+        raise BridgeError(rejected[0])
     require(len(found) == 1, "no unique complete LD program record match")
     result = found[0]
     result.update(schema=1, status="ladder_program_inspected_experimental", read_only=True,
@@ -332,6 +389,57 @@ def inspect_program_bytes(raw):
     return result
 
 
+def _calls(document, *, project_fb=False):
+    """Trace the upstream ladder records for the requested native call kind."""
+    nodes = {node["id"]: node for node in document["elements"]}
+    groups = {group["id"]: group for group in document["connections"]}
+    calls = []
+    for node in nodes.values():
+        if project_fb:
+            if node["kind_raw"] != 15:
+                continue
+            block = node["block"]
+            callee = dict(target=block["name"], instance=block["instance_name"], pins=block["pins"])
+        else:
+            if node["kind_raw"] != 5 or not node["text"].startswith("CALL "):
+                continue
+            target = node["text"][5:]
+            if not target.isidentifier():
+                continue
+            callee = dict(target=target)
+        pending = [node["left_connection"]]
+        visited = set()
+        upstream = {}
+        while pending:
+            identity = pending.pop()
+            if identity in visited:
+                continue
+            visited.add(identity)
+            if identity == 0:
+                continue
+            for member in groups[identity]["right_elements"]:
+                preceding = nodes[member]
+                upstream[member] = {key: preceding[key] for key in (
+                    "id", "kind_raw", "row_raw", "column_raw", "text", "network_marker_ordinal",
+                    "left_connection", "right_connection", "tail_fields_raw",
+                )}
+                pending.append(preceding["left_connection"])
+        calls.append(dict(id=node["id"], **callee, network=node["network_marker_ordinal"],
+                          row_raw=node["row_raw"], column_raw=node["column_raw"],
+                          execute_connection=node["left_connection"], direct_left_bus=node["left_connection"] == 0,
+                          upstream_reaches_left_bus=0 in visited, upstream_connection_ids=sorted(visited),
+                          upstream_elements=sorted(upstream.values(), key=lambda item: (item["row_raw"], item["column_raw"], item["id"]))))
+    return sorted(calls, key=lambda item: (item["network"], item["row_raw"], item["column_raw"], item["id"]))
+
+
+def subprogram_calls(document):
+    return _calls(document)
+
+
+def project_fb_calls(document):
+    return _calls(document, project_fb=True)
+
+
 def project_result(document, section="summary", network=1, offset=0, limit=20):
     require(0 <= offset and 1 <= limit <= 100, "invalid pagination")
     summary = {"variable_count": len(document["variables"]) if document["variables"] is not None else None,
@@ -347,6 +455,10 @@ def project_result(document, section="summary", network=1, offset=0, limit=20):
     result.update(section=section, summary=summary, offset=offset, limit=limit)
     if section == "summary":
         items = document["networks"]
+    elif section == "calls":
+        items = subprogram_calls(document)
+    elif section == "project-calls":
+        items = project_fb_calls(document)
     elif section == "variables":
         require(document["variables"] is not None, "variable table not supplied by standalone LD container")
         items = document["variables"]
@@ -374,7 +486,7 @@ def project_result(document, section="summary", network=1, offset=0, limit=20):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=Path)
-    parser.add_argument("--section", choices=("summary", "variables", "network"), default="summary")
+    parser.add_argument("--section", choices=("summary", "variables", "network", "calls", "project-calls"), default="summary")
     parser.add_argument("--network", type=int, default=1)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int, default=20)
@@ -384,7 +496,8 @@ def main(argv=None):
         require(path.suffix.lower() in (".fb", ".ld"), "this probe accepts only FB or LD files")
         with path.open("rb") as source:
             raw = source.read(MAX_NATIVE_SIZE + 1)
-        document = inspect_bytes(raw) if path.suffix.lower() == ".fb" else inspect_program_bytes(raw)
+        document = (inspect_bytes(raw, allow_archive_62=True) if path.suffix.lower() == ".fb"
+                    else inspect_program_bytes(raw, read_only_archive_62=True))
         result = project_result(document, args.section, args.network, args.offset, args.limit)
         result["native"] = str(path)
     except (OSError, BridgeError) as exc:

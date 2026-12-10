@@ -8,6 +8,16 @@ from autoshop_bridge.projects.inventory import scan, bounded_read
 from autoshop_bridge.storage import regular_file, sha256, assert_hash, write_json_new
 
 
+def load_catalog(definitions_dir, model):
+    directory = Path(definitions_dir).resolve(strict=True)
+    if not directory.is_dir():
+        raise BridgeError("System definitions directory is required.")
+    paths = [regular_file(directory / name) for name in ("SysVarDef.xml", "SysDataTypeDef.xml")]
+    data = [bounded_read(path) for path in paths]
+    sources = [dict(path=str(path), sha256=sha256(raw)) for path, raw in zip(paths, data)]
+    return parse(*data, model), sources
+
+
 def read(project, definitions_dir, table=None, type_name=None, search=None,
          limit=20, offset=0, output=None):
     if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or not 0 <= offset <= 100000:
@@ -19,14 +29,9 @@ def read(project, definitions_dir, table=None, type_name=None, search=None,
         raise BridgeError("Choose a system table or a type, not both.")
     if search is not None and (not isinstance(search, str) or not 1 <= len(search) <= 256):
         raise BridgeError("System search must contain 1..256 characters.")
-    directory = Path(definitions_dir).resolve(strict=True)
-    if not directory.is_dir():
-        raise BridgeError("System definitions directory is required.")
-    paths = [regular_file(directory / name) for name in ("SysVarDef.xml", "SysDataTypeDef.xml")]
-    data = [bounded_read(path) for path in paths]
     inventory = scan(Path(project), allow_readonly_tail=True)
     model = inventory["project_metadata"].get("GCMModal")
-    catalog = parse(*data, model)
+    catalog, sources = load_catalog(definitions_dir, model)
     registered = [r for r in inventory["files"] if r.get("kind") == "system_variables"]
     if not registered:
         raise BridgeError("No registered system variable tables in project.")
@@ -61,7 +66,6 @@ def read(project, definitions_dir, table=None, type_name=None, search=None,
         key = search.casefold()
         items = [r for r in items if key in (r.get("name") or r.get("table") or "").casefold()
                  or key in (r.get("comment") or "").casefold()]
-    sources = [dict(path=str(path), sha256=sha256(raw)) for path, raw in zip(paths, data)]
     for source in sources:
         assert_hash(Path(source["path"]), source["sha256"])
     for row in registered:

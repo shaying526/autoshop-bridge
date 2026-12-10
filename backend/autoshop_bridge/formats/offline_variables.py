@@ -11,10 +11,11 @@ from dataclasses import dataclass
 from autoshop_bridge.errors import BridgeError, FormatRejection
 from autoshop_bridge.formats import fb, tables
 from autoshop_bridge.formats.array_types import descriptor as array_descriptor
+from autoshop_bridge.formats.declaration_types import resize_type
 from autoshop_bridge.formats.scalar_types import descriptor, ARRAY_ELEMENT_CODES
 from autoshop_bridge.formats.structure import comment_initializer, flat_scalar_definition
-from autoshop_bridge.formats.st import MAX_NATIVE_SIZE
-from autoshop_bridge.projects.identifiers import precheck_addition_names
+from autoshop_bridge.formats.st import MAX_NATIVE_SIZE, is_archive_62
+from autoshop_bridge.projects.identifiers import precheck_addition_names, require_new_identifier
 
 PROFILE = "fb-flat-scalar-variables-candidate-v1"
 
@@ -28,6 +29,14 @@ class FBInstanceType:
     """
     name: str
     source: str
+
+
+@dataclass(frozen=True)
+class SystemStructureInput:
+    """An installed system structure default from a qualified native input."""
+
+    name: str
+    default: str
 
 
 def instance_definition(name, definition):
@@ -319,7 +328,7 @@ def array_structure_initial(raw, name, dimensions, *, structure_definitions=None
     return ''.join(parts) + suffix
 
 
-def _record(op, definitions):
+def _record(op, definitions, *, ladder=False):
     dtype, category = op["data_type"], op["category"]
     _text(dtype)
     if not isinstance(dtype, str) or not isinstance(category, str) or category not in fb.CATEGORIES.values():
@@ -327,6 +336,15 @@ def _record(op, definitions):
     scalar = descriptor(dtype)
     code, type_text = (scalar.code, scalar.type_text) if scalar else (None, "")
     initial = op["initial_value"]
+    if op.get("type_kind") == "system_structure":
+        definition = definitions.get(dtype)
+        if (not isinstance(definition, SystemStructureInput) or definition.name != dtype
+                or category != "IN" or initial is not None):
+            raise BridgeError("System structure inputs require a qualified saved template and null initializer.")
+        _text(op["comment"])
+        return (tables.string(dtype) + struct.pack("<I", 64) + tables.string(op["name"])
+                + tables.string(op["comment"]) + tables.string(definition.default)
+                + struct.pack("<IIII", 1, 1, 0xFFFFFFFF, 0))
     try:
         array = array_descriptor(dtype) if scalar is None else None
     except FormatRejection as exc:
@@ -408,7 +426,7 @@ def _record(op, definitions):
             # Normal V4.11.0.5 saves of project FBs with scalar and structure
             # interfaces produce this empty default. No transitive initializer
             # or layout/address is synthesized from the referenced definition.
-            code, type_text, initial = 256, dtype.upper(), ""
+            code, type_text, initial = 256, dtype if ladder else dtype.upper(), ""
         else:
             if "type_kind" in op:
                 raise BridgeError("Explicit function_block kind conflicts with a structure definition.")
@@ -434,7 +452,7 @@ def _record(op, definitions):
                 k for k, v in fb.CATEGORIES.items() if v == category), 1, 0xFFFFFFFF, 0))
 
 
-def rebuild_fb(raw, operations, structure_definitions=None):
+def rebuild_fb(raw, operations, structure_definitions=None, *, ladder=False):
     """Return bytes with exact existing-record/prefix/embedded-object preservation.
 
     ``structure_definitions`` retains its historical argument name and maps
@@ -451,9 +469,11 @@ def rebuild_fb(raw, operations, structure_definitions=None):
     definitions = {} if structure_definitions is None else structure_definitions
     if not isinstance(definitions, dict):
         raise BridgeError("Type definitions must map exact names to native bytes or FB descriptors.")
+    parse = fb.parse_ladder_declarations if ladder else fb.parse
     result = raw
+    existing_names = {row.name for row in parse(raw).variables}
     for operation_index, op in enumerate(operations):
-        before = fb.parse(result)
+        before = parse(result)
         header = fb.Reader(result, before.variable_header_offset, before.inner_offset - 4)
         header.string()
         if header.u32() != 256:
@@ -464,14 +484,20 @@ def rebuild_fb(raw, operations, structure_definitions=None):
             raise BridgeError("Variable operation must be an object.")
         if op.get("op") == "add":
             fields = {"op", "name", "data_type", "category", "initial_value", "comment"}
-            if set(op) not in (fields, fields | {"type_kind"}) or ("type_kind" in op and op["type_kind"] != "function_block"):
+            explicit = op.get("type_kind")
+            expected_fields = fields if "type_kind" not in op else fields | {"type_kind"}
+            if explicit == "system_structure":
+                expected_fields = expected_fields | {"system_sample"}
+            if set(op) != expected_fields or ("type_kind" in op and explicit not in ("function_block", "system_structure")):
                 raise BridgeError("Add requires the exact FB declaration fields.")
+            if ladder:
+                validate_ladder_addition(op, definitions)
             _text(op["name"])
             if (not tables.identifier(op["name"]) or len(before.variables) >= 4096
                     or any(v.name.casefold() == op["name"].casefold() for v in before.variables)):
                 raise BridgeError("Invalid/duplicate FB variable or variable limit exceeded.")
             try:
-                encoded = _record(op, definitions)
+                encoded = _record(op, definitions, ladder=ladder)
             except FormatRejection as exc:
                 exc.context["operation_index"] = operation_index
                 raise
@@ -482,34 +508,103 @@ def rebuild_fb(raw, operations, structure_definitions=None):
             if set(op) != {"op", "name", "field", "expected", "value"}:
                 raise BridgeError("Set requires exact name/field/expected/value.")
             rows = [v for v in before.variables if v.name == op["name"]]
-            if len(rows) != 1 or op["field"] not in ("comment", "initial_value"):
+            fields = ("name", "comment", "initial_value", "data_type")
+            if len(rows) != 1 or op["field"] not in fields:
                 raise BridgeError("Expected one existing variable and supported field.")
             row = rows[0]
             reader = fb.Reader(result, row.offset, row.end)
             reader.string()
+            type_end = reader.pos
             reader.u32()
-            reader.string()
             spans = {}
-            for key in ("comment", "initial_value"):
+            for key in ("name", "comment", "initial_value"):
                 start = reader.pos
                 value = reader.string()
                 spans[key] = (start, reader.pos, value)
-            start, end, old_value = spans[op["field"]]
-            if not isinstance(op["expected"], str) or op["expected"] != old_value:
-                raise BridgeError("FB variable field baseline differs.")
-            _text(op["value"])
-            if op["field"] == "initial_value":
-                if row.fields[0] == 3:
-                    raise BridgeError("INOUT has no independent initializer.")
-                _initial(row.type_code, op["value"])
-            if old_value != op["value"]:
-                result = result[:start] + tables.string(op["value"]) + result[end:]
+            if op["field"] == "data_type":
+                wanted = resize_type(op["expected"], op["value"])
+                if (ladder or row.name not in existing_names or not is_archive_62(before.inner.raw) or row.type_text != op["expected"]
+                        or row.type_code != wanted.code or row.fields != (0, 1, 0xFFFFFFFF, 0)
+                        or (row.type_code == 128 and row.initial_raw)):
+                    raise BridgeError("FB resize requires an observed 6.2 local declaration with an exact type and an empty ARRAY default.")
+                if row.type_text != wanted.type_text:
+                    start, end, _ = spans["initial_value"]
+                    result = (result[:row.offset] + tables.string(wanted.type_text) + result[type_end:start]
+                              + tables.string("") + result[end:])
+            else:
+                start, end, old_value = spans[op["field"]]
+                if not isinstance(op["expected"], str) or op["expected"] != old_value:
+                    raise BridgeError("FB variable field baseline differs.")
+                _text(op["value"])
+                if op["field"] == "name":
+                    require_new_identifier(op["value"], existing_names=(v.name for v in before.variables if v is not row))
+                    if old_value in existing_names:
+                        existing_names.remove(old_value)
+                        existing_names.add(op["value"])
+                elif op["field"] == "initial_value":
+                    if row.fields[0] == 3:
+                        raise BridgeError("INOUT has no independent initializer.")
+                    _initial(row.type_code, op["value"])
+                if old_value != op["value"]:
+                    result = result[:start] + tables.string(op["value"]) + result[end:]
         else:
             raise BridgeError("Unsupported FB operation.")
         if len(result) > MAX_NATIVE_SIZE:
             raise BridgeError("FB candidate exceeds size limit.")
-        after = fb.parse(result)
+        after = parse(result)
         if (result[:before.variable_header_offset] != before.raw[:before.variable_header_offset]
                 or result[after.inner_offset - 4:] != before.raw[before.inner_offset - 4:]):
-            raise BridgeError("FB candidate changed opaque envelope or embedded ST bytes.")
+            raise BridgeError("FB candidate changed opaque envelope or embedded program bytes.")
+        if ladder and op.get("op") == "set" and op["field"] == "name" and op["expected"] != op["value"]:
+            from autoshop_bridge.formats.ladder_network import rename_fb_operands
+
+            result, _ = rename_fb_operands(result, op["expected"], op["value"])
     return result
+
+
+def synchronize_instance_port_keys(raw, renames, rewrite):
+    original = fb.parse(raw)
+    changes = []
+    expected = []
+    for row in original.variables:
+        mapping = renames.get(row.type_text.casefold()) if row.type_code == 256 and row.fields[0] == 0 else None
+        value = rewrite(row.initial_raw, mapping) if mapping else row.initial_raw
+        expected.append((row.name, row.type_code, row.type_text, row.fields, row.comment, value))
+        if value != row.initial_raw:
+            reader = fb.Reader(raw, row.offset, row.end)
+            reader.string()
+            reader.u32()
+            reader.string()
+            reader.string()
+            start = reader.pos
+            if reader.string() != row.initial_raw:
+                raise BridgeError('FB internal instance initializer baseline differs.')
+            changes.append((start, reader.pos, tables.string(value)))
+    if not changes:
+        return raw
+    result = raw
+    for start, end, value in reversed(changes):
+        result = result[:start] + value + result[end:]
+    if len(result) > MAX_NATIVE_SIZE:
+        raise BridgeError('Synchronized FB candidate exceeds size limit.')
+    after = fb.parse(result)
+    actual = [(row.name, row.type_code, row.type_text, row.fields, row.comment, row.initial_raw)
+              for row in after.variables]
+    if (actual != expected or after.program_name != original.program_name
+            or result[after.inner_offset-4:] != raw[original.inner_offset-4:]):
+        raise BridgeError('FB internal instance initializer failed complete readback.')
+    return result
+
+
+def validate_ladder_addition(op, definitions=None):
+    if definitions is not None and op.get("type_kind") == "function_block":
+        dtype = op["data_type"]
+        definition = definitions.get(dtype) if isinstance(dtype, str) else None
+        if op.get("category") == "VAR" and op.get("initial_value") is None and isinstance(definition, bytes):
+            callee = fb.parse(definition)
+            if callee.program_name == dtype and is_archive_62(callee.inner.raw):
+                return
+        raise BridgeError("LD FB instance addition requires VAR, a null initializer and an exact registered 6.2 LiteST FB.")
+    if (op.get("data_type") not in ("BOOL", "INT") or op.get("category") not in ("VAR", "IN", "OUT")
+            or "type_kind" in op):
+        raise BridgeError("LD FB addition requires BOOL or INT with category VAR, IN or OUT.")

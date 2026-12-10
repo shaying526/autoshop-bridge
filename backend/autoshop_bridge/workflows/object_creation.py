@@ -10,12 +10,24 @@ from pathlib import Path, PureWindowsPath
 
 from autoshop_bridge.errors import BridgeError, ConflictError
 from autoshop_bridge.formats.st import validate_program_edit
-from autoshop_bridge.formats.tables import addition
+from autoshop_bridge.formats.tables import addition, identifier
 from autoshop_bridge.projects.identifiers import require_new_identifier, precheck_addition_names
 from autoshop_bridge.storage import sha256
 
 PROFILE = 'autoshop-ui-object-creation-v1'
-KINDS = ('litest_fb', 'structure')
+NATIVE_OBJECTS = {
+    'litest_fb': ('function_block', '.fb'),
+    'litest_fc': ('function', '.fc'),
+    'ld_fb': ('function_block', '.fb'),
+    'structure': ('structure', '.stru'),
+    'gvt': ('global_variables', '.gvt'),
+    'litest_st': ('st_program', '.st'),
+    'ld_subprogram': ('ladder_program', '.ld'),
+}
+KINDS = tuple(NATIVE_OBJECTS)
+INITIAL_FIELDS = {'structure': {'members'}, 'litest_st': {'source'},
+                  'litest_fb': {'source'}, 'litest_fc': {'source'}, 'ld_subprogram': set(), 'ld_fb': set(), 'gvt': set()}
+LADDER_KINDS = frozenset(('ld_subprogram', 'ld_fb'))
 
 
 def digest(value):
@@ -30,10 +42,40 @@ def object_name(name, existing_names=()):
         raise BridgeError('Object name is a reserved Windows file name.')
 
 
+def st_dialog_name(name):
+    reserved = {'MAIN', 'CON', 'PRN', 'AUX', 'NUL'}
+    reserved.update('{}{}'.format(prefix, n) for prefix in ('COM', 'LPT') for n in range(1, 10))
+    if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,58}', name)
+            or not identifier(name) or name.upper() in reserved):
+        raise BridgeError('ST dialog name must be 1..59 ASCII identifier characters; reserved names are blocked.')
+    return 'SBR_' + name
+
+
+def actual_name(kind, name):
+    if kind == 'ld_subprogram':
+        from autoshop_bridge.projects.litest_registration import subprogram_name
+        return subprogram_name(name)
+    return st_dialog_name(name) if kind == 'litest_st' else name
+
+
 def initial_content(kind, source, members):
-    if kind == 'litest_fb':
+    if kind == 'gvt':
+        if source is not None or members is not None:
+            raise BridgeError('Global table creation takes only an exact name.')
+        return {}
+    if kind in LADDER_KINDS:
+        if source is not None or members is not None:
+            raise BridgeError('Blank LD creation takes no initial source or members.')
+        return {}
+    if kind in ('litest_fb', 'litest_st'):
         if members is not None or not isinstance(source, str) or not source.strip():
-            raise BridgeError('LiteST FB creation requires nonempty source and no members.')
+            raise BridgeError('LiteST creation requires nonempty source and no members.')
+        validate_program_edit(source.encode('utf-8'))
+        return dict(source=source)
+    if kind == 'litest_fc':
+        if members is not None or (source is not None and not isinstance(source, str)):
+            raise BridgeError('LiteST FC creation accepts only optional source.')
+        source = '' if source is None else source
         validate_program_edit(source.encode('utf-8'))
         return dict(source=source)
     if kind != 'structure' or source is not None or not isinstance(members, list) or not 1 <= len(members) <= 32:
@@ -58,8 +100,9 @@ def validate_plan(plan):
     if type(plan['save_project']) is not bool:
         raise BridgeError('save_project must be an explicit boolean.')
     object_name(plan['name'])
+    actual_name(plan['kind'], plan['name'])
     initial = plan['initial']
-    if not isinstance(initial, dict) or set(initial) != ({'source'} if plan['kind'] == 'litest_fb' else {'members'}):
+    if not isinstance(initial, dict) or set(initial) != INITIAL_FIELDS[plan['kind']]:
         raise BridgeError('Unexpected initial-content fields.')
     initial_content(plan['kind'], initial.get('source'), initial.get('members'))
     unsigned = {k: v for k, v in plan.items() if k != 'plan_sha256'}
@@ -106,14 +149,15 @@ class ObjectCreationWorkflow:
 
     def prepare(self, kind, name, *, source=None, members=None, save_project=False):
         if kind not in KINDS:
-            raise BridgeError('Only LiteST FB and structure creation are supported.')
+            raise BridgeError('Supported creation kinds are LiteST or LD FB, LiteST or LD subprogram, structure and GVT.')
         object_name(name)
+        actual_name(kind, name)
         content = initial_content(kind, source, members)
         if type(save_project) is not bool:
             raise BridgeError('save_project must be an explicit boolean.')
         baseline = self.backend.snapshot()
         _clean(baseline)
-        self._available(baseline, name)
+        self._available(baseline, kind, name)
         plan = dict(schema=1, profile=PROFILE, kind=kind, name=name,
                     initial=content, save_project=save_project, baseline=copy.deepcopy(baseline))
         plan['plan_sha256'] = digest(plan)
@@ -121,9 +165,12 @@ class ObjectCreationWorkflow:
                     compile_outcome='not_run')
 
     @staticmethod
-    def _available(snapshot, name):
+    def _available(snapshot, kind, name):
         names = snapshot['object_names'] + [Path(p).stem for p in snapshot['native_hashes']]
         object_name(name, existing_names=names)
+        saved = actual_name(kind, name)
+        if saved != name:
+            object_name(saved, existing_names=names)
 
     def create(self, plan, *, experimental=False):
         if not experimental:
@@ -133,7 +180,7 @@ class ObjectCreationWorkflow:
         validate_plan(plan)
         baseline = self.backend.snapshot()
         _clean(baseline)
-        self._available(baseline, plan['name'])
+        self._available(baseline, plan['kind'], plan['name'])
         if baseline != plan['baseline']:
             raise ConflictError('Project baseline changed after creation planning.')
         self.attempted = True
@@ -163,13 +210,15 @@ class ObjectCreationWorkflow:
             self.backend.record(backup, dict(stage=stage, observed=observed))
             stage = 'initialize_and_save'
             self.backend.initialize(plan, observed, backup)
+            save_result = None
             if plan['save_project']:
                 stage = 'project_registration_save'
-                self.backend.save_project(plan, backup)
+                save_result = self.backend.save_project(plan, backup)
             stage = 'final_readback'
             observed = self.backend.observe(plan)
             self.backend.verify_existing(plan)
-            required = ('created', 'saved', 'native_readback_verified', 'editor_readback_verified')
+            editor_proof = 'editor_tab_verified' if plan['kind'] in LADDER_KINDS else 'editor_readback_verified'
+            required = ('created', 'saved', 'native_readback_verified', editor_proof)
             if any(observed.get(key) is not True for key in required):
                 raise BridgeError('New object save/native/editor verification incomplete.')
             registered = observed.get('registration_verified') is True
@@ -177,6 +226,8 @@ class ObjectCreationWorkflow:
                           kind=plan['kind'], requested_name=plan['name'], object=observed,
                           backup=backup, compile_outcome='not_run', requires_user_compile=True,
                           requires_user_project_save=not registered, project_atomic=False)
+            if save_result is not None:
+                result['save_evidence'] = save_result
             source = observed.get('registration_source') or {}
             if not registered and source.get('kind') == 'closed_hcp_live_tree_verified':
                 result.update(requires_user_project_save=not plan['save_project'],

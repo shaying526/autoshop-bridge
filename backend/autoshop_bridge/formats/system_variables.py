@@ -169,3 +169,36 @@ def parse(variables_raw, types_raw, model):
         tables[node.tag] = dict(name=node.tag, base_address_raw=field(node, "BaseAddress", True),
                                 variables=rows, excluded_count=excluded_count)
     return dict(module_name=module, model=model, tables=tables, types=types)
+
+
+def verify_fb_structure_default(value, catalog, name):
+    """Qualify the observed comment-only system structure initializer shape."""
+    types = catalog["types"]
+    expected = []
+
+    def visit(kind, parents):
+        definition = types.get(kind, {})
+        if kind in parents or len(parents) >= 32 or definition.get("type_code") != 64 or not definition.get("members"):
+            raise BridgeError("Missing, recursive or unsupported installed system structure: " + kind)
+        for member in definition["members"]:
+            if len(expected) >= 4096 or not member["type_resolved"]:
+                raise BridgeError("Unresolved or oversized installed system structure: " + kind)
+            nested = member["array"] is None and member["type_code"] == 64
+            expected.append((member["name"], "(" if nested else "\x07", len(parents)))
+            if nested:
+                visit(member["type_reference"], parents | {kind})
+
+    visit(name, set())
+    actual = list(re.finditer(r"(?:(?<=\()|(?<=, ))([^\W\d]\w*):=([\x07(])", value))
+    error = "Saved system structure default does not match the installed member order and empty value profile: " + name
+    if (not actual or actual[0].start() != 1 or not value.startswith("(") or not value.endswith(")")
+            or value.count(":=") != len(expected) or value.count("\x07") != len(expected)
+            or re.search(r"[\x00-\x06\x08-\x1f]", value)
+            or [match.groups() for match in actual] != [(key, marker) for key, marker, _ in expected]):
+        raise BridgeError(error)
+    for index, match in enumerate(actual):
+        next_start, next_depth = (actual[index + 1].start(), expected[index + 1][2]) if index + 1 < len(actual) else (len(value), 0)
+        # Closing a nested structure adds its own comment marker. Other
+        # parentheses in comments are opaque to this profile.
+        if value[match.end():next_start].count(")\x07") != max(0, expected[index][2] - next_depth):
+            raise BridgeError(error)

@@ -11,7 +11,10 @@ from dataclasses import dataclass
 from typing import Tuple
 
 from autoshop_bridge.errors import BridgeError
-from autoshop_bridge.formats.st import Container, MAX_NATIVE_SIZE, encode, parse as parse_st, validate_text
+from autoshop_bridge.formats.st import (
+    ARCHIVE_62_TRAILER, ARCHIVE_62_VERSION, ARCHIVE_VERSION_OFFSET, Container,
+    MAX_NATIVE_SIZE, encode, is_archive_62, parse as parse_st, validate_text,
+)
 
 PROFILE = "autoshop-fb-embedded-st-v1-experimental"
 BUILTIN_TYPES = {1: "BOOL", 4: "INT", 16: "DINT", 32: "REAL", 8192: "BYTE", 4096: "IP"}
@@ -38,6 +41,9 @@ _NEW_INNER = bytes.fromhex(
     "00000100000000000000000000"
 )
 _NEW_BLANK_INNER = _NEW_INNER + bytes(12)
+_NEW_INNER_62 = (_NEW_INNER[:ARCHIVE_VERSION_OFFSET] + ARCHIVE_62_VERSION
+                 + _NEW_INNER[ARCHIVE_VERSION_OFFSET + len(ARCHIVE_62_VERSION):])
+_NEW_BLANK_INNER_62 = _NEW_INNER_62 + bytes(12) + ARCHIVE_62_TRAILER
 
 
 def first_body_record(source):
@@ -48,13 +54,20 @@ def first_body_record(source):
     return struct.pack("<I", len(source)) + encode(source) + struct.pack("<II", 0, 1) + bytes(16)
 
 
-def new_litest(name, source=b""):
+def empty_interface_archive(name, inner_body, *, archive_62):
+    """Frame the observed empty FB interface and an embedded 6.1 or 6.2 archive."""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,126}", name):
-        raise BridgeError("LiteST creation requires a short ASCII identifier.")
+        raise BridgeError("FB creation requires a short ASCII identifier.")
     encoded = name.encode("ascii")
-    inner = _NEW_INNER + first_body_record(source) if source else _NEW_BLANK_INNER
-    raw = (_NEW_OUTER + bytes([len(encoded)]) + encoded + struct.pack("<III", 256, 0, 0)
-           + inner + bytes(4))
+    prefix = _NEW_INNER_62 if archive_62 else _NEW_INNER
+    trailer = ARCHIVE_62_TRAILER if archive_62 else b""
+    return (_NEW_OUTER + bytes([len(encoded)]) + encoded + struct.pack("<III", 256, 0, 0)
+            + prefix + inner_body + trailer + bytes(4))
+
+
+def new_litest(name, source=b"", *, archive_62=False):
+    record = first_body_record(source) if source else bytes(12)
+    raw = empty_interface_archive(name, record, archive_62=archive_62)
     result = parse(raw)
     if result.program_name != name or result.variables or result.source != source:
         raise BridgeError("New LiteST FB failed complete readback.")
@@ -124,6 +137,25 @@ class Variable:
             "record_offset": self.offset,
             "record_bytes": self.end - self.offset,
         }
+
+
+@dataclass(frozen=True)
+class LadderDeclarationRegion:
+    raw: bytes
+    inner_offset: int
+    variable_header_offset: int
+    program_name: str
+    variables: Tuple[Variable, ...]
+
+
+def parse_ladder_declarations(raw):
+    """Read the interface of an observed V4.12 ladder FB with a complete diagram."""
+    from tools.diagnostics.inspect_autoshop_ladder import inspect_fb_archive
+
+    region, _ = inspect_fb_archive(raw, allow_archive_62=True)
+    if not is_archive_62(raw[region.inner_offset:region.inner_offset + 24]):
+        raise BridgeError("LD FB interface edits require the observed 6.2 archive.")
+    return region
 
 
 @dataclass(frozen=True)
@@ -247,14 +279,15 @@ def parse(raw: bytes) -> FBContainer:
     offset = raw.find(b"AutoShop", 8)
     while offset != -1:
         if raw[offset - 4 : offset] == b"\0\0\0\0":
+            inner_raw = raw[offset:-4]
             try:
                 # Observed AutoShop save after FB editor insertion preserves
                 # the old row table. Read both counts; never regenerate it.
-                inner = parse_st(raw[offset:-4], allow_line_count_mismatch=True)
+                inner = parse_st(inner_raw, allow_line_count_mismatch=True)
             except BridgeError:
-                if raw.startswith(_NEW_OUTER) and raw[offset:-4] == _NEW_BLANK_INNER:
+                if raw.startswith(_NEW_OUTER) and inner_raw in (_NEW_BLANK_INNER, _NEW_BLANK_INNER_62):
                     length = len(_NEW_INNER)
-                    inner = Container(_NEW_BLANK_INNER, length, length + 4, 0, b"", 0)
+                    inner = Container(inner_raw, length, length + 4, 0, b"", 0)
                 else:
                     inner = None
             if inner is not None:

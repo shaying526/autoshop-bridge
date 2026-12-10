@@ -50,7 +50,7 @@ def read_locked(stream):
 
 
 @contextmanager
-def exclusive_project_file(path, *, writable=False):
+def exclusive_project_file(path, *, writable=False, deletable=False):
     if sys.platform != "win32":
         raise BridgeError("Offline writes require the Windows exclusive HCP guard.")
     import ctypes
@@ -65,6 +65,8 @@ def exclusive_project_file(path, *, writable=False):
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
     access = 0xC0000000 if writable else 0x80000000
+    if deletable:
+        access |= 0x00010000  # DELETE access on the same share-none file identity.
     handle = kernel.CreateFileW(str(path), access, 0, None, 3, 0, None)
     if handle == ctypes.c_void_p(-1).value:
         code = ctypes.get_last_error()
@@ -77,3 +79,18 @@ def exclusive_project_file(path, *, writable=False):
         raise
     with os.fdopen(fd, "r+b" if writable else "rb") as stream:
         yield stream
+
+
+def dispose_locked_file(stream):
+    """Mark this handle's file for removal when its exclusive handle closes."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    set_info = kernel.SetFileInformationByHandle
+    set_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    set_info.restype = wintypes.BOOL
+    remove = wintypes.BOOL(True)
+    if not set_info(msvcrt.get_osfhandle(stream.fileno()), 4, ctypes.byref(remove), ctypes.sizeof(remove)):
+        raise ctypes.WinError(ctypes.get_last_error())

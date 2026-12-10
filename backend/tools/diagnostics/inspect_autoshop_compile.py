@@ -22,6 +22,14 @@ MAX_PAGES = 64
 MAX_PIXELS = 20_000_000
 
 
+class CompileViewportError(BridgeError):
+    """The verified compile list did not accept a viewport position."""
+
+
+class CompileListChanged(CompileViewportError):
+    """AutoShop replaced the visible list inside the same output pane."""
+
+
 def require(condition, message):
     if not condition:
         raise BridgeError(message)
@@ -160,24 +168,40 @@ class CompilePanel:
                  and a.class_name(h).startswith("Afx:ControlBar:") and a.user.IsWindowVisible(h)]
         require(len(panes) == 1, "Expected one visible information output pane.")
         self.pane = panes[0]
-        lists = [h for h in a.children(self.pane) if a.class_name(h) == "ListBox"
-                 and a.user.IsWindowVisible(h)]
+        lists = self.visible_lists()
         require(len(lists) == 1, "Expected one visible compile output ListBox; no tab switch.")
         self.list = lists[0]
         a.user.GetWindowLongW.argtypes = [a.types.HWND, ctypes.c_int]
         a.user.GetClientRect.argtypes = [a.types.HWND, ctypes.POINTER(a.types.RECT)]
         self.signature()
 
-    def validate(self):
+    def validate_pane(self):
         a = self.adapter
         require(a.user.IsWindow(a.main) and a.is_autoshop(a.pid)
                 and a.window_pid(a.main) == a.pid and a.title_matches(a.text(a.main))
                 and a.user.IsWindowEnabled(a.main), "Project changed or modal dialog open.")
         require(a.user.IsWindow(self.pane) and a.window_pid(self.pane) == a.pid
                 and a.user.IsChild(a.main, self.pane) and a.text(self.pane) == "信息输出窗口"
-                and a.user.IsWindowVisible(self.pane) and a.user.IsChild(self.pane, self.list)
-                and a.window_pid(self.list) == a.pid and a.class_name(self.list) == "ListBox"
-                and a.user.IsWindowVisible(self.list), "Compile output controls changed.")
+                and a.user.IsWindowVisible(self.pane), "Compile output pane identity changed.")
+
+    def visible_lists(self):
+        a = self.adapter
+        return [h for h in a.children(self.pane) if a.window_pid(h) == a.pid
+                and a.class_name(h) == "ListBox" and a.user.IsWindowVisible(h)]
+
+    def validate(self):
+        self.validate_pane()
+        if self.visible_lists() != [self.list]:
+            raise CompileListChanged("Visible compile output list changed.")
+
+    def rebind_list(self):
+        """Read the current list identity without switching tabs or scrolling."""
+        self.validate_pane()
+        lists = self.visible_lists()
+        if len(lists) != 1 or self.list == lists[0]:
+            return False
+        self.list = lists[0]
+        return True
 
     def signature(self):
         self.validate()
@@ -205,13 +229,15 @@ class CompilePanel:
     def scroll(self, position):
         self.validate()
         result = self.adapter.window_message(self.list, 0x197, position)
-        require(result == 0, "Cannot scroll compile output.")
+        if result != 0:
+            raise CompileViewportError("Cannot scroll compile output.")
 
     def restore(self, position):
         self.validate()
         if self.position() != position:
             self.scroll(position)
-        require(self.position() == position, "Compile viewport restoration failed.")
+        if self.position() != position:
+            raise CompileViewportError("Compile viewport restoration failed.")
 
     def capture(self, path):
         self.validate()

@@ -1,15 +1,17 @@
 """Qualified FBI add/set candidates; preserve archives and existing metadata."""
 
+import re
 import struct
 from itertools import groupby
 
 from autoshop_bridge.errors import BridgeError, FormatRejection
 from autoshop_bridge.formats import empty_table, fb, instances, tables
 from autoshop_bridge.formats.offline_variables import _text, instance_definition
-from autoshop_bridge.formats.st import MAX_NATIVE_SIZE
+from autoshop_bridge.formats.st import MAX_NATIVE_SIZE, lexical_spans
 from autoshop_bridge.projects.identifiers import precheck_addition_names
 
 PROFILE = "fbi-project-fb-unallocated-append-v1"
+_INITIAL_KEY = re.compile(r'\s*(\w+)\s*:=')
 
 
 def _layout(raw):
@@ -178,6 +180,58 @@ def edit_fields(raw, operations):
                 or result[new["record_offset"]:new["record_offset"]+new["record_bytes"]] != record):
             raise BridgeError("FBI field candidate failed complete record verification.")
     return result
+
+
+def rename_port_keys(value, mapping):
+    """Rename only top-level keys in a parenthesized FB initializer."""
+    if not any(match[1].casefold() in mapping for match in _INITIAL_KEY.finditer(value)):
+        return value
+    error = 'Instance initializer uses an unobserved layout for FB port synchronization.'
+    if not (value.startswith('(') and value.endswith(')')) or any(ord(c) < 32 for c in value):
+        raise BridgeError(error)
+    literals = {}
+    depth = 0
+    start = 1
+    plain = 1
+    for kind, a, b, closed in lexical_spans(value):
+        if kind != 'quoted_text' or not closed:
+            raise BridgeError(error)
+        literals[a] = b
+    parts = []
+    while plain < len(value) - 1:
+        if plain in literals:
+            plain = literals[plain]
+            continue
+        char = value[plain]
+        if char == '(':
+            depth += 1
+        elif char == ')':
+            depth -= 1
+        elif char == ',' and depth == 0:
+            parts.append((start, plain))
+            start = plain + 1
+        if depth < 0:
+            raise BridgeError(error)
+        plain += 1
+    if depth:
+        raise BridgeError(error)
+    parts.append((start, len(value) - 1))
+    replacements = []
+    names = set()
+    for start, stop in parts:
+        match = _INITIAL_KEY.match(value, start, stop)
+        if not match or not match[1].isidentifier() or not value[match.end():stop].strip():
+            raise BridgeError(error)
+        old = match[1]
+        new = mapping.get(old.casefold(), old)
+        if new.casefold() in names:
+            raise BridgeError('FB port synchronization would duplicate an instance initializer key.')
+        names.add(new.casefold())
+        if new != old:
+            replacements.append((*match.span(1), new))
+    for start, stop, new in reversed(replacements):
+        value = value[:start] + new + value[stop:]
+    return value
 
 
 def rebuild(raw, operations, definitions=None):

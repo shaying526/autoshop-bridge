@@ -11,6 +11,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from autoshop_bridge.errors import BridgeError
+from autoshop_bridge.windows.project_identity import HcpOwners, abbreviated_title_matches, unique_hcp
+
+
+class WindowMessageError(BridgeError):
+    def __init__(self, winerror):
+        self.winerror = winerror
+        super().__init__('AutoShop editor message timed out or was denied (Windows error {}).'.format(winerror))
 
 
 @dataclass(frozen=True)
@@ -42,8 +49,10 @@ def assert_baseline(state: EditorState, expected: bytes) -> None:
         )
 
 
-class Win32Editor:
-    def __init__(self, project: Path, program: str, pid=None, require_open=True):
+class WindowsDesktop:
+    """Win32 window identity and bounded observations shared by editor adapters."""
+
+    def __init__(self):
         if os.name != "nt":
             raise BridgeError(
                 "editor-sync requires an interactive Windows desktop session."
@@ -105,8 +114,14 @@ class Win32Editor:
             ctypes.POINTER(wintypes.DWORD),
         ]
         self.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        self.kernel.GetProcessTimes.restype = wintypes.BOOL
         self.user.GetParent.argtypes = [wintypes.HWND]
         self.user.GetParent.restype = wintypes.HWND
+        self.user.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        self.user.GetWindow.restype = wintypes.HWND
+        self.user.GetForegroundWindow.argtypes = []
+        self.user.GetForegroundWindow.restype = wintypes.HWND
         self.user.IsWindow.argtypes = [wintypes.HWND]
         self.user.PostMessageW.argtypes = [
             wintypes.HWND,
@@ -114,25 +129,120 @@ class Win32Editor:
             wintypes.WPARAM,
             wintypes.LPARAM,
         ]
-        self.project, self.program = str(project.resolve(strict=True)), program
-        found = []
+
+    def top_level_windows(self):
+        handles = []
 
         @self.callback_type
-        def top(hwnd, unused):
-            actual_pid = self.window_pid(hwnd)
-            if pid is not None and actual_pid != pid:
-                return True
-            if not self.title_matches(self.text(hwnd)) or not self.is_autoshop(
-                actual_pid
-            ):
-                return True
-            found.append((hwnd, actual_pid))
+        def collect(hwnd, unused):
+            handles.append(hwnd)
             return True
 
-        if not self.user.EnumWindows(top, 0):
+        if not self.user.EnumWindows(collect, 0):
             raise BridgeError(
                 "Cannot enumerate desktop windows; run in the interactive Windows user session."
             )
+        return handles
+
+    def window_pid(self, hwnd):
+        pid = self.types.DWORD()
+        self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value
+
+    def text(self, hwnd):
+        value = ctypes.create_unicode_buffer(8192)
+        self.user.GetWindowTextW(hwnd, value, len(value))
+        return value.value
+
+    def class_name(self, hwnd):
+        value = ctypes.create_unicode_buffer(256)
+        self.user.GetClassNameW(hwnd, value, len(value))
+        return value.value
+
+    def is_autoshop(self, pid):
+        handle = self.kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            value = ctypes.create_unicode_buffer(32768)
+            size = self.types.DWORD(len(value))
+            return (
+                bool(
+                    self.kernel.QueryFullProcessImageNameW(
+                        handle, 0, value, ctypes.byref(size)
+                    )
+                )
+                and Path(value.value).name.lower() == "autoshop.exe"
+            )
+        finally:
+            self.kernel.CloseHandle(handle)
+
+    def children(self, hwnd):
+        result = []
+
+        @self.callback_type
+        def callback(child, unused):
+            result.append(child)
+            return len(result) < 10000
+
+        self.user.EnumChildWindows(hwnd, callback, 0)
+        return result
+
+    def process_start_time(self, pid):
+        handle = self.kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            times = [self.types.FILETIME() for _ in range(4)]
+            if not self.kernel.GetProcessTimes(handle, *(ctypes.byref(value) for value in times)):
+                return None
+            return times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
+        finally:
+            self.kernel.CloseHandle(handle)
+
+    def abbreviated_project_matches(self, hwnd, title, project):
+        if not hwnd or not abbreviated_title_matches(title, project):
+            return False
+        pid = self.window_pid(hwnd)
+        if not pid or not self.is_autoshop(pid):
+            return False
+        try:
+            current_file = unique_hcp(Path(project))
+            if current_file is None:
+                return False
+            query = getattr(self, "_hcp_owners", None)
+            if query is None:
+                self._hcp_owners = query = HcpOwners(current_file)
+            if query.file_identity != current_file:
+                return False
+            owner = query.sole_owner()
+            return bool(owner and owner == (pid, self.process_start_time(pid))
+                        and current_file == unique_hcp(Path(project))
+                        and self.window_pid(hwnd) == pid and self.text(hwnd) == title)
+        except OSError:
+            return False
+
+    def window_message(self, hwnd, code, wparam=0, lparam=0):
+        result = ctypes.c_size_t()
+        ctypes.set_last_error(0)
+        if not self.user.SendMessageTimeoutW(
+            hwnd, code, wparam, lparam, 2, 1500, ctypes.byref(result)
+        ):
+            raise WindowMessageError(ctypes.get_last_error())
+        return result.value
+
+
+class Win32Editor(WindowsDesktop):
+    def __init__(self, project: Path, program: str, pid=None, require_open=True):
+        super().__init__()
+        self.project, self.program = str(project.resolve(strict=True)), program
+        found = []
+        for hwnd in self.top_level_windows():
+            actual_pid = self.window_pid(hwnd)
+            if pid is not None and actual_pid != pid:
+                continue
+            if self.title_matches(self.text(hwnd), hwnd=hwnd) and self.is_autoshop(actual_pid):
+                found.append((hwnd, actual_pid))
         if len(found) != 1:
             raise BridgeError(
                 "Expected one AutoShop project window; found {}. "
@@ -165,61 +275,18 @@ class Win32Editor:
             self.program_window, self.hwnd = found[0]
         return bool(found)
 
-    def window_pid(self, hwnd):
-        pid = self.types.DWORD()
-        self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        return pid.value
-
-    def text(self, hwnd):
-        value = ctypes.create_unicode_buffer(8192)
-        self.user.GetWindowTextW(hwnd, value, len(value))
-        return value.value
-
-    def class_name(self, hwnd):
-        value = ctypes.create_unicode_buffer(256)
-        self.user.GetClassNameW(hwnd, value, len(value))
-        return value.value
-
-    def title_matches(self, title):
-        return bool(
+    def title_matches(self, title, *, hwnd=None):
+        exact = bool(
             re.fullmatch(
                 r"AutoShop\s+\S+\s{2,}" + re.escape(self.project) + r"(?: - \[.*\])?",
                 title,
                 re.IGNORECASE,
             )
         )
+        return exact or self.abbreviated_project_matches(hwnd or getattr(self, "main", None), title, self.project)
 
     def program_title_matches(self, title):
         return title in (self.program, self.program + "*", self.program + " *")
-
-    def is_autoshop(self, pid):
-        handle = self.kernel.OpenProcess(0x1000, False, pid)
-        if not handle:
-            return False
-        try:
-            value = ctypes.create_unicode_buffer(32768)
-            size = self.types.DWORD(len(value))
-            return (
-                bool(
-                    self.kernel.QueryFullProcessImageNameW(
-                        handle, 0, value, ctypes.byref(size)
-                    )
-                )
-                and Path(value.value).name.lower() == "autoshop.exe"
-            )
-        finally:
-            self.kernel.CloseHandle(handle)
-
-    def children(self, hwnd):
-        result = []
-
-        @self.callback_type
-        def callback(child, unused):
-            result.append(child)
-            return len(result) < 10000
-
-        self.user.EnumChildWindows(hwnd, callback, 0)
-        return result
 
     def validate_handles(self):
         if (
@@ -240,17 +307,17 @@ class Win32Editor:
     def message(self, code, wparam=0, lparam=0):
         return self.window_message(self.hwnd, code, wparam, lparam)
 
-    def window_message(self, hwnd, code, wparam=0, lparam=0):
-        result = ctypes.c_size_t()
-        if not self.user.SendMessageTimeoutW(
-            hwnd, code, wparam, lparam, 2, 1500, ctypes.byref(result)
-        ):
-            raise BridgeError(
-                "AutoShop editor message timed out or was denied (Windows error {}).".format(
-                    ctypes.get_last_error()
-                )
-            )
-        return result.value
+    def caret_in_view(self, position):
+        self.validate_handles()
+        bounds = self.types.RECT()
+        self.user.GetClientRect.argtypes = [self.types.HWND, ctypes.POINTER(self.types.RECT)]
+        if not self.user.GetClientRect(self.hwnd, ctypes.byref(bounds)):
+            raise BridgeError("Cannot read the target editor viewport.")
+        x = self.message(2164, 0, position)  # SCI_POINTXFROMPOSITION
+        y = self.message(2165, 0, position)  # SCI_POINTYFROMPOSITION
+        self.last_caret_view = dict(x=x, y=y, width=bounds.right - bounds.left,
+                                    height=bounds.bottom - bounds.top)
+        return bounds.left <= x < bounds.right and bounds.top <= y < bounds.bottom
 
     def read(self) -> EditorState:
         self.validate_handles()
@@ -307,3 +374,9 @@ class Win32Editor:
         payload = ctypes.create_string_buffer(source + b"\0" * 4)
         if not self.message(0x000C, 0, ctypes.addressof(payload)):
             raise BridgeError("AutoShop editor rejected WM_SETTEXT.")
+
+    def mark_saved_point(self, source: bytes) -> None:
+        """Mark an already restored native body clean without saving the file."""
+        if self.read().source != source:
+            raise BridgeError("Editor body changed before restoring its save point.")
+        self.message(2014)  # SCI_SETSAVEPOINT, scalar message.

@@ -9,6 +9,13 @@ from autoshop_bridge.formats.fb import Reader, BUILTIN_TYPES, CATEGORIES
 from autoshop_bridge.formats import st
 
 PROFILE = "autoshop-fc-embedded-st-v1-experimental"
+_PREFIX = st.PROGRAM_ARCHIVE_62_PREFIX
+_OUTER_62 = _PREFIX[:st.ARCHIVE_VERSION_OFFSET] + b"6.0\0" + _PREFIX[st.ARCHIVE_VERSION_OFFSET + 4:]
+# The FC body omits the standalone routine's CLVTItem name record.
+_INNER_62 = _PREFIX.replace(b"\xff\xff\x01\x00\x08\x00CLVTItem", b"\x01\x80", 1)
+_ZERO_ROWS_62 = bytes(8) + st.ARCHIVE_62_TRAILER
+_EMPTY_INTERFACE = struct.pack("<III", 512, 0, 0)
+_ANONYMOUS_62 = _OUTER_62 + b"\0" + _EMPTY_INTERFACE + _INNER_62 + bytes(4) + _ZERO_ROWS_62
 
 
 @dataclass(frozen=True)
@@ -127,7 +134,11 @@ def inner_objects(raw):
         yield st.parse(raw, allow_line_count_mismatch=True)
         return
     except BridgeError:
-        pass
+        if st.is_archive_62(raw):
+            inner = _first_saved_body_62(raw)
+            if inner is not None:
+                yield inner
+            return
     for offset in range(8, len(raw) - 11):
         length = struct.unpack_from("<I", raw, offset)[0]
         end = offset + 4 + length
@@ -141,13 +152,63 @@ def inner_objects(raw):
         yield st.Container(raw, offset, offset + 4, length, source, 0)
 
 
+def _first_saved_body_62(raw):
+    offset = len(_INNER_62)
+    start = offset + 4
+    if len(raw) < start + len(_ZERO_ROWS_62) or not raw.startswith(_INNER_62):
+        return None
+    length, = struct.unpack_from("<I", raw, offset)
+    end = start + length
+    if raw[end:] != _ZERO_ROWS_62:
+        return None
+    source = st.decode(raw[start:end])
+    st.validate_program_edit(source)
+    return st.Container(raw, offset, start, length, source, 0)
+
+
+def name_blank_litest(raw, name):
+    """Bind the exact anonymous native archive to a verified registered name."""
+    if raw != _ANONYMOUS_62:
+        return raw
+    if not name or not name.isidentifier() or len(name.encode("utf-8")) >= 255:
+        raise BridgeError("Expected a valid FC archive name.")
+    encoded = name.encode("utf-8")
+    return _OUTER_62 + bytes([len(encoded)]) + encoded + raw[len(_OUTER_62) + 1:]
+
+
+def first_litest_body(obj, source):
+    """Reproduce the first normal V4.12 FC body save with zero row records."""
+    if (obj.source or not obj.program_name or obj.inner.raw != _INNER_62 + bytes(4) + _ZERO_ROWS_62
+            or not obj.raw.startswith(_OUTER_62)):
+        return None
+    st.validate_program_edit(source)
+    candidate = obj.raw[:obj.length_offset] + struct.pack("<I", len(source)) + st.encode(source) + _ZERO_ROWS_62
+    if len(candidate) > st.MAX_NATIVE_SIZE:
+        raise BridgeError("Initial FC body candidate exceeds the supported size limit.")
+    observed = parse(candidate)
+    if observed.source != source or observed.variable_document() != obj.variable_document() or observed.line_table_count:
+        raise BridgeError("Initial FC body failed complete readback.")
+    return candidate
+
+
+def new_litest(name, source=b""):
+    if not source:
+        return _ANONYMOUS_62
+    return first_litest_body(parse(name_blank_litest(_ANONYMOUS_62, name)), source)
+
+
 def parse(raw):
-    if len(raw) > st.MAX_NATIVE_SIZE or not raw.startswith(b"AutoShop") or not raw.endswith(b"\0" * 4):
+    if (len(raw) > st.MAX_NATIVE_SIZE or not raw.startswith(b"AutoShop")
+            or not raw.endswith((b"\0" * 4, st.ARCHIVE_62_TRAILER))):
         raise BridgeError("Unsupported FC envelope or size.")
+    if raw == _ANONYMOUS_62:
+        offset = len(_OUTER_62) + 1 + len(_EMPTY_INTERFACE)
+        return FCContainer(raw, offset, _first_saved_body_62(raw[offset:]), len(_OUTER_62), "", ())
     found = []
     offset = raw.find(b"AutoShop", 8)
     while offset != -1:
-        if raw[offset - 4:offset] == b"\0" * 4:
+        if (raw[offset - 4:offset] == b"\0" * 4
+                and (not raw.endswith(st.ARCHIVE_62_TRAILER) or st.is_archive_62(raw[offset:]))):
             for inner in inner_objects(raw[offset:]):
                 for start, name, rows in variable_tables(raw, offset - 4):
                     found.append(FCContainer(raw, offset, inner, start, name, rows))

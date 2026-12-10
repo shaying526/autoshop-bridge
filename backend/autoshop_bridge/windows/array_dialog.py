@@ -286,15 +286,19 @@ def confirm_array_definition(adapter, element_type, dimensions, expected_state=N
             raise BridgeError('Explicit ARRAY STRING capacity resume requires its exact confirmed child checkpoint; no selection was replayed.')
         evidence['string_length_confirmation']=confirmation
 
-    def unchanged():
+    def unchanged(*, allow_disabled_dimension_reset=False):
         fresh,new_choices,new_limits,state=inspect(dialog)
+        if allow_disabled_dimension_reset and state['dimensions'][1]=='1':
+            working['dimensions'][1]='1'
         if fresh!=controls or new_choices!=choices or new_limits!=limits or state!=working:
             raise BridgeError('ARRAY dialog changed outside the verified field update; do not repeat.')
 
     two=len(dimensions)==2
     if working['two_dimensional']!=two:
         unchanged();a.window_message(controls[('Button',3143,'二维')],0x00F5)  # BM_CLICK, normal notification.
-        working['two_dimensional']=two;unchanged()
+        working['two_dimensional']=two
+        # On V4.12.0.3 the checkbox can reset the disabled second edit to 1.
+        unchanged(allow_disabled_dimension_reset=not two)
     if working['element_type']!=element_type:
         unchanged();a.window_message(controls[('ComboBox',1408,None)],0x014E,choices.index(element_type))
         working['element_type']=element_type;unchanged()

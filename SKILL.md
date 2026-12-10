@@ -1,11 +1,194 @@
 ---
 name: autoshop-bridge
-description: Read and modify AutoShop PLC projects using bundled scripts. Use for ST program bodies, ST-backed FB/FC, supported variables and structures, project queries, backups, editor synchronization and experimental read-only LD programs/FBs. Not for generic Python development, ladder editing, hardware configuration or PLC download/control.
+description: Read and modify AutoShop PLC projects using bundled scripts. Use for ST program bodies, ST-backed FB/FC, supported variables and structures, project queries, backups, editor synchronization, LD inspection and guarded ladder edits, and offline Modbus TCP mapping inspection and import.
 ---
+
+## 查看 AutoShop 会话
+
+使用 `project-session-read --project <完整 HCP 路径>` 查询目标工程的窗口、标签、未保存内容及阻断提示。按实际结果定位会话，再使用对应操作命令。字段和返回码见[会话诊断](references/environment.md#会话诊断)。
+
+需要关开整个工程时，先告知用户准确 HCP 和本次步骤，取得明确许可，再用 `project-lifecycle` 的 `close`、`open` 或 `reopen`。同一任务许可内可复用授权记录，每次动作前重新读取窗口快照。遇未保存内容、未知提示或部分完成时，保留现场和回执。文件直改与重开确认按[授权关开工程](references/project-registration.md#授权关开工程)执行。
+
+## 跨工程导入已登记对象
+
+两工程保存关闭且同型号时，可用 `offline-import-plan` 选择 LiteST FB、LD FB、结构体或普通子程序。预检沿声明和已识别的调用收集依赖。检查 `embedded_bindings` 中的 EXECUTE 引用及位置，`instances` 中的全局 FB 实例，以及 `dependencies` 中 LD FB 的本地实例调用。解决同名冲突或缺失依赖后，再用 `offline-import-apply` 写入目标，重开核对工程树和编译。[用法和支持范围](references/capabilities.md#跨工程导入-fb-和结构体)
+
+## 接入项目 FB 调用
+
+`ladder-network-plan/apply` 的 `insert_project_call` 可用闭态文件或编辑器模式在独立 LD 空网接入两入三出 LD 型 FB 或一入一出 BOOL LiteST FB。显式指定同工程的已登记类型、既有全局实例和完整命名引脚。编辑器先核对缓冲及剪贴板恢复，再显式保存。用独立读取脚本的 `--section project-calls` 核对实际调用及上游触点，再重开编译。[命令与适用范围](references/ladder-writing.md#在空网接入项目-ld-型-fb)
+
+在 V4.12.0.3 Easy522 的 LD FB 内，也可接入一入一出 BOOL LiteST FB。先用 `editor-variables` 或离线声明流程建立本地 `VAR`，再选择文件或编辑器模式接线。已有调用可用 `set_project_call_pin` 按引脚原名及旧值改接。[编辑器声明](references/data-editing.md#在-ld-fb-的编辑器中新增本地实例) · [本地实例接线](references/ladder-writing.md#在-ld-fb-内接入本地实例调用) · [引脚改接](references/ladder-writing.md#原位改项目-fb-引脚)
+
+已有调用可用 `set_project_call_pin` 修改指定引脚。在文件或编辑器模式都要提供当前图元 ID、原实参与新值。编辑器先验证缓冲，再显式保存和回读。[原位改引脚](references/ladder-writing.md#原位改项目-fb-引脚)
+
+V4.12.0.3 的 `insert_network` 可在已识别的独立 LD 和梯形图 FB 中插入带标题的空网。若顺移 EXECUTE，闭态会配对写入原生梯形图和 HCP。编辑器计划回显 `selected_insert` 或 `selected_tail` 时用 `--save`，结果返回登记回执时关闭工程后确认。[指定位置插入](references/ladder-writing.md#在指定网络前后插入空网)
+
+已有 MAIN、普通 LD 和 LD 型 FB 网络可用 `set_network_title` 按原网络号及标题原位改名。含 EXECUTE 的普通 LD 和 LD FB 可核对可见网号及原生对话框的旧标题，执行 `--save` 后完整回读原图和 EXECUTE 子登记。[标题修改](references/ladder-writing.md#修改已有网络标题)
+
+`move_network` 和 `copy_network` 可在同一份 6.2 梯形图内按原网络号移动或复制已识别的整网。移动 EXECUTE 保留原引用，复制已识别的单 EXECUTE 网分配独立引用。预检列出执行顺序和受影响的 HCP 坐标。[网络换序和复制](references/ladder-writing.md#移动或复制已有网络)
+
+跨对象复制时，`copy_network` 中填写 `source_program`，`--program` 指定目标。可复制普通串联网、两支并联触点接普通线圈的网络及已识别的单 EXECUTE 网。`operand_map` 替换图元操作数，EXECUTE 正文按原文复制。跨工程时增填已关闭源工程的绝对 HCP 路径 `source_project`。[跨对象复制](references/ladder-writing.md#同工程跨对象复制普通网络) · [跨工程复制](references/ladder-writing.md#跨工程复制网络)
+
+编辑器显式 `--save` 后校验完整原生图。若返回登记回执，正常关闭工程后确认 HCP，以保存回执中的引用为准。[编辑器整网操作](references/ladder-writing.md#移动或复制已有网络)
+
+`delete` 以原网号指定连续范围。V4.12.0.3 的 6.2 梯形图可用 `include_logic: true` 预览并删除已识别的执行网、首网和末网。普通 LD 或梯形图 FB 的 EXECUTE 被删除或顺移时，闭态核对原生图与 HCP，并可配对恢复。编辑器用 `--save` 保存，在授权内正常关闭后用 `ladder-network-execute-confirm` 回读登记。[含执行逻辑的删网](references/ladder-writing.md#删除含执行逻辑的网络)
+
+删除连续空网或仅有标题注释的网络用 `delete`，按原编号给 `first` 和 `last`。V4.12.0.3 编辑器模式逐网核对缓冲，再显式保存。[删除网络](references/ladder-writing.md#删除空网络或注释网络)
+
+## 读取和导入 Modbus TCP 映射
+
+配置交接用 `modbus-tcp-review` 生成保留原行号和摘要的 CSV，并获取整份配置的绑定、范围与轮询审查结果。[审查清单](references/capabilities.md#导出配置审查清单)
+
+复用工位映射可在导入中指定 `--transform`，或为批量清单各组设置 `transform`。预检核对变换后的站号和地址范围。[工位模板](references/capabilities.md#用工位模板复用映射)
+
+目标需要新连接时，用 `modbus-tcp-import-plan --new-connection` 同时预检连接和选中映射，再用 `modbus-tcp-import-apply` 一次写入。审阅 `connection_change`、映射目标及冲突回执。[新建并导入](references/capabilities.md#一次新建目标连接并导入映射)
+
+工程保存关闭后，用 `modbus-tcp-read` 或 `modbus-tcp-diff` 确认连接和本地地址。`modbus-tcp-import-plan` 可在源连接内用 `--local` 按唯一的本地操作数选行，重复命中时按回执中的原始 `--row` 明确选择。导入符号时核对目标工程的类型、完整宽度和分配地址。用 `modbus-tcp-connection-plan/apply` 维护连接，用 `modbus-tcp-edit-plan/apply` 维护现有映射。通过预检再应用，重开核对并离线编译。恢复时使用本次写入的唯一备份和当前配置摘要。[命令及支持范围](references/capabilities.md#modbus-tcp-配置)
+
+评审两个版本时，查看 `parameter_changes` 和 `mapping_changes` 的前后值。行配对要求本地操作数在两边都唯一，重复候选由 `ambiguous_local_operands` 列出。
+
+选行导入时可用 `--target-local 源行号=目标操作数` 调整同一 D 或 M 区内的地址，或选择目标工程中类型相同的变量。用读取时的原始源行号，预检按目标完整范围检查冲突。
+
+跨多个连接时用 `modbus-tcp-import-batch-plan --selections <JSON>` 明确每组源和目标。复核各组和整批的新增、已有及冲突，再用同一个 `modbus-tcp-import-apply` 应用。冲突会阻止整个配置写入。
+
+V4.12.0.3 Easy522 若 HCP 已有 Modbus TCP 登记但配置文件缺失，在确认应从空配置开始后，可用 `modbus-tcp-connection-plan --initialize-missing` 预检创建首条连接。现有零连接配置用普通连接预检。若需要找回原有映射，应使用原配置备份。[首份配置用法](references/capabilities.md#初始化缺失配置)
+
+事件触发可用 M 位、显式 D 位、已识别的全局 BOOL、结构成员或一维全局 BOOL 数组单点。读取看 `polling.trigger_binding`，跨工程预检同时核对 `target_trigger_binding`。默认保留原条件，也可用 `--target-trigger 源行号=目标操作数` 指定目标事件触发。周期映射继续按毫秒维护。[数组触发与使能](references/capabilities.md#bool-数组单点触发和使能)
+
+一层全局结构的标量成员使用完整名称，如 `Station.Command`。预检需读取登记 GVT、STRU 和正常编译生成的地址清单。成员回执含根地址、偏移和映射范围。[结构成员示例](references/capabilities.md#全局结构的标量成员)
+
+D 区映射的长度单位由功能码决定。位功能从所填 D 寄存器的第 0 位开始，预检会检查与 D 区寄存器映射的交叠。[D 区位映射](references/capabilities.md#d-区位映射)
+
+## 在已打开的 AutoShop 中创建对象
+
+V4.12.0.3 可用 `object-plan` 和 `object-create` 自动打开对应的新建菜单，创建普通 LiteST 子程序、LiteST FB 或带初始成员的结构体。先确认工程、PID、清洁状态与登记基线。创建回执中的缓冲／原生回读、工程登记和编译分别核对。关闭工程及重新打开仍需本次任务授权。用法见[编辑器对象创建](references/capabilities.md#编辑器对象创建)。
+
+## 关闭工程创建 LiteST 子程序
+
+V4.12.0.3 使用 `offline-st-plan` 和 `offline-st-create` 创建空白或带 UTF-8 初始正文的子程序。传入 `SBR_` 后缀，确认回执中的实际名称、登记、备份及落盘状态。空白对象可以继续通过现有文件流程写正文。见[离线创建用法](references/offline-editing.md#关闭工程新建-litest-子程序)。
+
+普通空白 LD 子程序可在闭态用 `offline-ld-plan/create`，或在已打开工程用 `object-plan --kind ld-subprogram` 和 `object-create`。闭态计划可传 `--execute-source-file` 写入首网的初始 EXECUTE，默认为常开 `M8000` 驱动。编辑器显式保存后如返回 `object_created_pending_registration`，在授权内正常关闭并直接核对 HCP。见[闭态用法](references/offline-editing.md#关闭工程新建-ld-子程序)和[编辑器用法](references/capabilities.md#编辑器对象创建)。
+
+V4.12.0.3 的空白 LD 型 FB 使用 `offline-ld-fb-plan/create` 或 `object-plan --kind ld-fb` 加 `object-create`。填完整 FB 名称，默认 15 个空网络及空接口声明。用 LD 原生读取核对，新对象的登记以关闭后直接 HCP 为准。[闭态 LD FB 用法](references/offline-editing.md#关闭工程新建-ld-型-fb)
+
+LD FB 接口用 `declarations-read` 查看。添加 BOOL 或 INT、修改已有注释和受支持的标量初值可用闭态变量操作，或用 `editor-variables` 修改已打开工程中的 LD FB 声明表。编辑器使用本次的项目登记基线和原生摘要，显式 `--save` 后再核对原生文件。[接口用法](references/offline-editing.md#ld-型-fb-接口声明)
+
+V4.12.0.3 的 LiteST FC 可用 `offline-fc-plan/create` 或 `object-plan --kind litest-fc` 加 `object-create`。传完整名称，可选 UTF-8 初始正文。用具名 `IN`、`OUT` 声明定义接口，在 LiteST 中用 `:=` 连接输入、`=>` 连接输出。正常关闭后确认新对象登记，再重开编译。[FC 创建与调用](references/offline-editing.md#关闭工程新建-litest-fc)
+
+## 关闭工程创建结构体
+
+V4.12.0.3 使用 `offline-stru-plan` 和 `offline-stru-create` 新建结构体。成员按 JSON 列表顺序写入，命名成员类型须已登记。需要空结构时传 `[]`，后续先新增成员，再建立变量引用。见[离线创建用法](references/offline-editing.md#关闭工程新建结构体)。
+
+V4.12.0.3 的命名全局变量表使用 `offline-gvt-plan/create` 或 `object-plan --kind gvt` 加 `object-create`。先创建并确认空表登记，再向准确的表追加变量。编辑器回执若显示待关闭确认登记，正常关闭后直接核对 HCP。[新建命名全局变量表](references/data-editing.md#新建命名全局变量表)
+
+工程关闭后，可用 `offline-copy-plan/apply` 把已登记的子程序、FB、ST 型 FC 或结构体复制为新名称。预检核对新登记和已有引用，应用回执列出实际落盘及备份。[同工程复制对象](references/capabilities.md#同工程复制对象)
+
+整理普通子程序可用 `offline-program-plan/apply`，或用 `editor-program-plan/apply` 操作打开的 AutoShop。预检核对旧名、新名、直接调用候选和 EXECUTE 子登记。编辑器应用显式保存，在授权内关闭后用 `editor-program-verify` 核对持久登记。支持普通 LiteST 改名及普通 LiteST／LD 删除。[工程对象改名和删除](references/capabilities.md#工程对象改名和删除)
+
+工程树分组用 `program-folder-read/plan/apply`。`--category program|fb|fc` 选择程序块、FB 或 FC 分类。可创建嵌套目录、移动对象、重命名或移动整组，以及删除空目录。编辑器使用项目登记基线和 `editor-program-folder-apply/verify`，在授权内正常关闭后验证保存结果。[程序树分组](references/capabilities.md#程序树分组)
+
+
+## 修改打开的正文草稿
+
+已经打开目标标签时，先用 `editor-read --draft` 捕获准确草稿。`editor-find` 可按字面文字定位、筛选及生成所选命中的范围补丁。用 `editor-patch` 按唯一旧片段或原草稿的精确行列范围预检及修改。核对缓冲回执后，用新快照调用 `editor-save` 显式保存。[草稿补丁用法](references/source-editing.md#局部草稿补丁)
+
+多个已打开正文需要同一字面替换时，可用 `editor-replace-plan/apply` 为各对象选择具体命中，也可限定代码、注释或字符串区域。先预检并核对差异，再写入缓冲。中途从同一个 `run.json` 续作，确认后使用指定清单显式保存。[跨对象替换用法](references/source-editing.md#跨对象查找和替换)
+
+只撤回一次未保存补丁时，使用该次成功回执的 `backup` 和 `undo_sha256` 调用 `editor-patch-undo`。撤回前核对当前缓冲仍与补丁结果一致。[撤回用法](references/source-editing.md#撤回一次未保存补丁)
+
+批量注释或取消注释可用 `schema: 3` 的原正文范围清单，也可先捕获当前正文选区，再用 `editor-comment`。核对预检列出的实际行范围和变化行后再应用。[注释用法](references/source-editing.md#批量注释与取消注释)
+
+已知程序及位置时，用 `editor-goto --line` 定位 ST 正文，用 `editor-goto --network` 定位已保存的 LD 网络，用 `editor-goto --declaration` 选中精确声明名。用法见[正文定位](references/source-editing.md#定位正文)、[网络定位](references/ladder-reading.md#定位已保存的网络)和[声明定位](references/declaration-editing.md#定位已有声明)。
+
+只知道符号时，在干净的已打开工程用 `editor-goto --symbol`。默认找定义，也可查引用或调用点。先用 `--list-matches` 查看歧义或词法候选，再用同一基线和筛选条件指定 `--match`。[符号定位](references/declaration-editing.md#按符号定位)
+
+用 `code-query --relation accesses` 查看已保存变量的读取、写入和未判定位置。`reads` 和 `writes` 可分别筛选，也适用于 `editor-goto --symbol`。[读写位置](references/declaration-editing.md#查变量的读取和写入位置)
+
+需要往返时，为符号跳转加 `--remember-origin`，或先运行 `editor-position-capture`。用位置文件、返回的摘要和同一会话的登记凭据运行 `editor-position-return`。[返回原位置](references/source-editing.md#返回原编辑器位置)
+
+有多个草稿时，用 `editor-save-plan` 列明要保存的已打开标签，再用 `editor-save-apply` 和计划摘要逐项保存。支持已观察布局的正文和声明、GVT、结构表、FBI，以及梯形图标题、触点类型和设备操作数。清单外可完整读取的草稿保留。[按清单保存](references/source-editing.md#按清单保存正文草稿)
+
+清单保存中断后，保留当前会话和最新 `run.json`，用原计划执行 `editor-save-resume`。它重核先前派发，只为未派发且仍匹配计划的草稿发出新保存。[中断续作](references/source-editing.md#继续中断的清单保存)
+
+## 发起全部编译
+
+需要编译时，在已打开且状态干净的 AutoShop V4.12.0.3 会话中用 `compile-run`。核对本次工程登记、PID 和源码基线。已识别的编译面板可返回完成时间和错误总数。变量地址分配提前停止时，回执返回失败阶段和错误数。已识别的 GVT 缺失类型错误可通过声明名定位。快速编译的派发和完成同秒时，需由稳定面板及同秒更新的编译产物共同确认。其他布局以原生诊断及截图为准。[编译用法和跳转](references/capabilities.md#全部编译与诊断取证)
+
+Easy522 首次编译回写 GVT 或 FBI 分配字段时，查看 `verified_gvt_allocation_changes`、`verified_fbi_allocation_changes` 和 `source_file_deltas`。MAIN、普通 LD 和 LD 型 FB 的已验证连接编号变化，以及独立 LD 活动行缓存重建，记录在 `verified_ladder_order_changes`。编译变量标识记录在 `verified_registered_compile_metadata`。这些都要求本次编译证据和工程复核通过。
+
+正文清单保存完成后，可在同一干净会话内凭原批准计划和成功回执执行编译。保留原闭态登记基线及保存备份。[保存回执接续编译](references/capabilities.md#从正文保存回执继续编译)
+
+使用 `diagnostic_source_locations` 中已核对的正文行或 LD 网络执行 `editor-goto`。原生诊断的 `generated_line_raw` 属于编译输入坐标。 [从编译回执定位](references/capabilities.md#从编译回执定位)
+
+## 添加厂商结构输入
+
+V4.12.0.3 的 LiteST FB 已验 `Axis : _sMCAXIS_INFO`。打开工程时使用 `editor-variables --system-definitions-dir`，由真实选择器生成默认值。关闭工程时使用 `offline-export --system-definitions-dir`，在操作中显式引用同一工程已登记的默认输入样本。两种方式均传 `initial_value:null`，先预检并在保存后核对原生数据。见[编辑器用法](references/data-editing.md#litest-fb-的厂商结构输入)和[离线用法](references/offline-editing.md#litest-fb-的厂商结构输入)。
+
+## 编辑 FB 或 FC 声明
+
+V4.12.0.3 可用 `editor-variables` 新增 FB／FC 标量并修改已有字段，先预检，再显式保存。FC 声明区仅显示表头时可自动展开。适用字段、原生回执及用法见[声明新增和字段修改](references/data-editing.md#新版-fbfc-标量声明和已有字段)。
+
+V4.12.0.3 可在已打开工程中先用 `declarations-read` 取得记录摘要，再通过 `editor-declarations-delete --dry-run` 预检。应用用 `--experimental`，显式保存再加 `--save`。回执区分缓冲、保存及回读。LiteST FB 与 6.2 LD FB 都使用 `--kind fb`，LD FB 保存后另核对原生梯形图。AutoShop 保存 GVT 产生的同名 CSV 另有备份及回执。[声明删除](references/declaration-editing.md)
 
 ## s34 关闭工程创建 LiteST FB 和结构变量
 
-`offline-fb-plan` 预检空白或单行注释 LiteST FB，`offline-fb-create` 用计划摘要和唯一备份写入原生 FB、树目录与 HCP。先保存并关闭整个工程。含数组成员的已登记结构可通过 `offline-*` 新增 GVT 普通根，传 `initial_value:null`，地址由 AutoShop 分配。命令、适用布局及失败回执见[离线编辑](references/offline-editing.md)。
+`offline-fb-plan` 预检空白或单行注释 LiteST FB，`offline-fb-create` 用计划摘要和唯一备份写入原生 FB、树目录与 HCP。先保存并关闭整个工程。V4.12.0.3 已观察的空 FB 根可创建首个 LiteST FB。含数组成员的已登记结构可通过 `offline-*` 新增 GVT 普通根，传 `initial_value:null`，地址由 AutoShop 分配。命令、适用布局及失败回执见[离线编辑](references/offline-editing.md)。
+
+V4.12.0.3 Easy522 的空 GVT 可用文件或编辑器新增首个已登记结构变量。编辑器预检返回 `pending_first_default_row` 时，显式应用后才核对实际类型选择器。[空 GVT 结构首项](references/data-editing.md#空-gvt-新增首个结构变量)
+
+用[梯形图只读](references/ladder-reading.md)的 `--section calls` 查看子程序调用和上游接线。V4.12.0.3 的 `append_call` 可在合格的 `MAIN.LD` 末尾追加单常开触点驱动的无参调用，目标为已登记的普通 LD 或 LiteST 子程序。适用于关闭工程的文件模式和干净活动 MAIN 标签的编辑器模式。[调用写入](references/ladder-writing.md#mainld-末尾追加子程序调用)
+
+`insert_call` 在 `MAIN.LD` 已有空网接入相同的无参调用。按原始网号定位，保留原标题和后续执行顺序。[空网调用用法](references/ladder-writing.md#在-mainld-已有空网接入子程序调用)
+
+`set_call_target` 按网号、图元 ID 和原子程序名替换已有无参 CALL 的目标，保留条件和接线。目标可为准确登记的普通 LD 或 LiteST；编辑器通过 AutoShop 的子程序选择器操作。[更换调用目标](references/ladder-writing.md#更换-mainld-已有无参-call-的目标)
+
+独立 LD 6.2 的 `set_contact` 支持文件直改和干净活动标签中的编辑器操作。先读取原始网号、图元 ID、操作数和触点类型。同网同名时用下游 CALL 核对支路。V4.12.0.3 的 `replace_embedded_st` 支持普通 LD 和梯形图 FB 两种模式，按网号、图元 ID、引用和旧正文摘要核对。多个 EXECUTE 时，编辑器可按网络定位首执行行第 2 列的目标块，再单独验证缓冲和显式保存。[梯形图写入](references/ladder-writing.md)
+
+已有活动 LD 草稿可用 `ladder-editor-diff` 检查与磁盘的网络、图元和接线差异。用同一次工程会话的闭态登记基线，回执标记草稿状态并给出两侧摘要。[梯形图草稿对照](references/ladder-reading.md#对照编辑器草稿和磁盘)
+
+`set_operand` 可按网号、图元 ID、图元类型及原操作数，原位换普通触点或线圈的操作数。V4.12.0.3 的独立 LD 和 LD FB 均可用文件与编辑器两模式。`set_contact` 同样可切换 LD FB 的普通触点。[操作数用法](references/ladder-writing.md#原位改普通触点或线圈操作数)
+
+V4.12.0.3 的 6.2 MAIN、普通 LD 子程序和 LD FB 可用 `insert_coil_rung` 在已有空网接普通线圈。用 `contact` 接单常开触点，`contacts` 串联最多三只常开或常闭触点，`parallel_contacts` 将上、下两只触点并联。支持闭态文件写入和已打开标签的缓冲与显式保存。[串联用法](references/ladder-writing.md#在空网串联常开和常闭触点) · [并联用法](references/ladder-writing.md#在空网并联两只触点)
+
+空网添加置位或复位线圈时，用 `insert_coil_rung` 的 `coil_type:"set"` 或 `"reset"`。已有 SET／RST 用 `set_operand` 的 `kind:"set_coil"` 或 `"reset_coil"` 按原操作数原位修改。[SET 与 RST 用法](references/ladder-writing.md#置位和复位线圈)
+
+上升沿 `rising_edge` 和下降沿 `falling_edge` 可放入空网的 `contacts` 串联或 `parallel_contacts` 并联。已有边沿触点可用 `set_contact` 切换类型，或用 `set_operand` 保留类型换操作数。[边沿触点用法](references/ladder-writing.md#上升沿和下降沿触点)
+
+V4.12.0.3 的普通 LD 和梯形图 FB 已有空网可用 `insert_execute` 插入常开触点和 LiteST 执行块。闭态应用和配对恢复核对原生图与 HCP。编辑器用 `--save` 显式保存正文及工程登记，在授权内正常关闭后用 `ladder-network-execute-confirm` 核对配对。[插入及恢复用法](references/ladder-writing.md#在空网插入-execute)
+
+恢复独立 MAIN 或普通 LD 子程序时，按[关闭工程恢复独立 LD](references/ladder-writing.md#关闭工程恢复独立-ld)预检原备份并保护当前文件。
+
+用 `gvt-retention-read` 按精确变量名读取 GVT 掉电保持。关闭工程后沿 offline 流程修改已观察的保持标志。[变量和表](references/data-editing.md#已有全局变量的掉电保持)
+
+在 AutoShop V4.12.0.3 Easy522 工程，用 `gvt-device-plan/apply/read` 绑定、换址、解除和回读扁平 `INT` 结构根。占用范围按登记的实际成员数展开，已验 8 字和 12 字。编辑器应用显式传 `--save`。预检检查重叠和掉电保持区，确需接受保持属性变化时在对应请求中使用 `allow_retention_change:true`。[结构体根绑定与 ST 迁移](references/data-editing.md#已有结构体根绑定-d-区)
+
+同一命令也支持 Easy522 的 `INT`、`DINT`、`REAL` 标量及一维数组绑定 D 区，`BOOL` 标量及一维数组绑定 M 区。两区各自核算占用及与已识别 Modbus 行的共享范围。[标量和数组绑定](references/data-editing.md#已有标量和一维数组绑定-d-或-m-区)
+
+已有 GVT 变量可用 `set name` 原位改名，保留顺序、分配地址及原字段。闭态使用 `offline-*`，可将明确指定的 LiteST 正文修改放在同一批。编辑器使用 `table-editor-edit` 和闭态登记基线，显式 `--save` 落盘。另核对 ST、LD、Modbus 等引用。[全局变量原位改名](references/data-editing.md#已有-gvt-全局变量原位改名)
+
+活动 GVT、结构体成员表、FB／FC 声明或全局 FBI 有未保存更改时，用 `table-editor-diff` 对照两次稳定读回的草稿和保存的原生声明，检查字段、增删行、顺序及未核对项。GVT 一维、二维 `INT` 数组的显式初值可按下标核对。[声明草稿对照](references/data-editing.md#对照变量表草稿和磁盘)
+
+LiteST FB 声明原位改名用离线 `set name`，同批可提供 FB 和指定调用方正文。已识别的实例顶层初值键随计划同步。[FB 声明改名](references/offline-editing.md#原位改名-litest-fb-声明) · [AutoShop 变量命名与 Y1Cmd 示例](references/data-editing.md#autoshop-变量命名)
+
+比较两份已保存并关闭的独立工程时，用 [project-diff](references/project-registration.md#对照两份已保存工程) 核对登记、正文、声明、LD 网络以及文件哈希。
+
+对照同一会话的多个未保存标签时，用 [project-editor-diff](references/project-registration.md#对照同一工程的多个草稿) 核对正文、声明与受支持的 LD 图形。
+
+Easy522 已登记、未绑定软元件的普通 GVT 标量可用 `set data_type` 原位改型。预检回显旧值、目标默认初值和待分配地址。支持文件 `offline-*` 和显式保存的 `table-editor-edit`。[GVT 标量改型](references/data-editing.md#已有-gvt-标量原位改型)
+
+同一入口可原位调整显式字符串容量，以及普通一维和二维标量数组的元素类型及边界。预检回显数组初值的重置或裁剪，目标地址待 AutoShop 重分配。[字符串长度](references/data-editing.md#已有-gvt-字符串和一维数组长度) · [数组改型和维度调整](references/data-editing.md#已有-gvt-标量数组改型和维度调整)
+
+V4.12.0.3 Easy522 中，已有 D 区绑定的 `INT`、`DINT`、`REAL` 标量或一维数组也可原位改型。保留 D 起址，预检显示旧范围和新范围，扩容检查独立 GVT 占用。[已绑定 D 区的数值改型](references/data-editing.md#已绑定-d-区的-gvt-数值改型)
+
+已有 GVT 结构根可原位换用另一个已登记结构。旧成员初值重置为新结构默认。已绑定 D 区的扁平 INT 结构根改型保留起址，并预检新占用范围。[结构根改型](references/data-editing.md#已有-gvt-声明更换结构体类型) · [已绑定 D 区](references/data-editing.md#已绑定-d-区的结构体根改型)
+
+结构体内已有成员可用 `set data_type` 原位改型，保留成员名、注释和顺序。支持常用标量和同元素的一维数组长度修改。编辑器显式保存，文件直改按关闭工程流程执行，重开编译后核对引用和地址。[成员改型](references/data-editing.md#结构体成员原位改型)
+
+已打开 V4.12.0.3 的 GVT 时，可用 `table-editor-read` 完整读取，并通过 `table-editor-edit` 预检和显式保存已有变量的注释、受支持的标量初值及掉电保持。保持变化可使 AutoShop 清空目标的分配地址。定位、保存回执和重开回读见[全局变量表编辑器](references/data-editing.md#新版全局变量表的编辑器读取及注释)。
+
+V4.12.0.3 的全局 FB 实例可用 `instances-editor-initial-read` 读取直接成员，再用 `instances-editor-edit --dry-run` 预检。已验 BOOL 和 INT 当前值以及显式保存。需要写入时使准确的 AutoShop 窗口处于前台，并使用原生哈希和唯一备份目录。[FB 实例初值](references/data-editing.md#新版-fb-实例成员初值)
+
+需要核对 EtherCAT 轴反馈时，保存关闭工程后使用 `ethercat-pdo-read`。按精确轴名查询 TxPDO、生成变量和指定 LD 的内嵌 ST 用法。见[EtherCAT PDO 查询](references/capabilities.md#ethercat-pdo-查询)。
 
 ## s33历史本地修订：FBI初值分页与显式成员路径
 
@@ -114,7 +297,7 @@ python -B $bridge project-summary --project $project --limit 20
 ## 最短可靠流程
 
 1. 先有界工程摘要；需要定义/引用时用`code-context`，按需导出和读片段，避免把整工程或窗口整表倾倒到上下文。已保存内容优先文件读取，磁盘不包含未保存缓冲。
-   梯形图程序/FB读取改走[梯形图只读](references/ladder-reading.md)的随包独立脚本；已知文件绝对路径可直接读，不依赖HCP。先摘要，再分页读指定网络、引脚、连接和FB变量；不要用ST导出器或把默认scan的“仅识别”误当新读取入口。LD写入/排序仍未发布。
+   梯形图程序/FB读取用[梯形图读取脚本](references/ladder-reading.md)。已知文件绝对路径可直接读，不依赖 HCP。先看摘要，再分页读取指定网络、引脚、连接和 FB 变量。已登记的梯形图 FB 可按[网络写入说明](references/ladder-writing.md)在末尾追加受支持的常开触点与 `MC_ResetFollowingError`。文件方式要求关闭整个工程，编辑器方式要求干净的活动标签和显式保存。
 2. 选择模式。工程已关闭，需要正文增删行、空FB首变量、内部/全局FB实例、GVT结构根声明或已有非空STRU命名结构成员时，读[离线开发](references/offline-editing.md)，使用独立offline系列；方法一库/LD示例另见[变量和表](references/data-editing.md)，先核对本包版本。不要沿用旧build/apply的同LF限制或放宽未知行字段。方法二通过编辑器修改，可自动打开/切换目标标签；默认只改缓冲，显式`--save`才保存。不要先文件写入再用旧窗口/旧基线同步。
 3. 正文任务按[正文编辑](references/source-editing.md)导出、核对基线、制作唯一原文补丁、预检并调用既有写入器。变量/表/实例新增修改改读[变量和表](references/data-editing.md)；明确删除改读[声明删除](references/declaration-editing.md)，使用独立declarations-read/editor-declarations-delete或offline入口，不向旧清单塞入delete。删除不查引用、不级联，语义交编译，完整性保护仍保留。不要把变量声明塞进正文或编辑只读快照。
 4. 逐条检查退出码及JSON状态后再继续。备份成功、当前原文/哈希和完整回读不能省。保存后重新导出用于后续修改；同一工程/会话串行执行。
@@ -137,7 +320,7 @@ python -B $bridge source-read "$artifacts/calc-work" --start 1 --limit 20
 
 - 退出非0、`blocked`、目标/PID歧义、未知格式/布局、未保存用户内容、磁盘与缓冲基线不同、备份失败、模态提示或结果不确定：停止依赖写入。先保存诊断摘要/备份路径、只读核对当前状态，再决定恢复或请求用户处理；不盲目重放写入、不保存旧窗口、不假定回滚。
 - 旧文件入口发现行数变化或FB/FC行记录滞后，不能手补元数据；关闭工程后的ST/FB按离线参考检查已实现profile。s22的offline FC仅接受正文/行表匹配且三个未知行字段全零的输入，写正文时保留完整旧行表，输出可能滞后，不能制造新LF行表或直接续写旧工作目录。未知值按具体行/字段/值报告，不清零绕过；详见[FC说明](references/data-editing.md)。嵌套/值初始化等范围另列，单程序上限1000行（LF数+1，含空行）。
-- 默认scan仍仅识别`LD`；独立梯形图入口支持已观察格式的只读记录查询，未知布局拒绝。含内嵌ST禁止整图复制，先读磁盘正文，当前物化控件另读且不冒充完整实时混合图。系统变量只读；不编辑梯形图、不自动编译、不从编译面板取结果，不做PLC下载、启停或强制IO。更多未开放范围见能力表。
+- 默认 `scan` 识别 LD。用独立读取入口查询图元和连线，按[梯形图写入](references/ladder-writing.md)选择已验操作。含内嵌 ST 的整图复制会被拒绝，磁盘正文及当前物化控件各有读取入口。系统变量保持只读。报告实际编译时间和证据来源。PLC 下载、启停和强制 IO 在工具范围之外。
 
 ## 结果交付
 

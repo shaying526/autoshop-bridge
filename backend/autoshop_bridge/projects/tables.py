@@ -36,7 +36,8 @@ def capture(target):
 
 
 def enabled(manifest, operations):
-    return manifest["kind"] == "gvt" and any(op["op"] == "add" for op in operations)
+    return manifest['kind'] == 'gvt' and (manifest.get('bound_retype') or any(
+        op['op'] == 'add' or op['op'] == 'set' and op.get('field') == 'name' for op in operations))
 
 
 def validate(manifest, operations, target, include_target=True):
@@ -54,12 +55,12 @@ def validate(manifest, operations, target, include_target=True):
         or context["tables"].get(target.name) != manifest["native_sha256"]
     ):
         raise BridgeError(
-            "Global additions require a fresh export with its original global-table context."
+            "Global namespace edits require a fresh export with its original global-table context."
         )
     files = global_files(target.parent)
     if {p.name for p in files} != set(context["tables"]):
         raise ConflictError(
-            "Global table set changed; export again before adding variables."
+            "Global table set changed; export again before changing global declarations."
         )
     other_names = set()
     for path in files:
@@ -71,11 +72,10 @@ def validate(manifest, operations, target, include_target=True):
         if path != target:
             other_names.update(r.name.casefold() for r in parse(raw, "gvt").rows)
     for op in operations:
-        if op["op"] == "add" and op["name"].casefold() in other_names:
+        new = op['name'] if op['op'] == 'add' else op.get('value') if op.get('field') == 'name' else None
+        if new and new.casefold() in other_names:
             raise BridgeError(
-                "Global variable already exists in another table: {}.".format(
-                    op["name"]
-                )
+                "Global variable already exists in another table: {}.".format(new)
             )
 
 

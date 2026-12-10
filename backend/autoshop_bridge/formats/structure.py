@@ -1,10 +1,46 @@
 """Observed structure member sequences and comment-default serialization."""
 
+import struct
+
 from autoshop_bridge.errors import BridgeError, FormatRejection
 from autoshop_bridge.formats.fb import Reader
 from autoshop_bridge.formats.scalar_types import descriptor
-from autoshop_bridge.formats.tables import TYPES as BUILTIN_TYPES
+from autoshop_bridge.formats import tables
 from autoshop_bridge.formats.st import MAX_NATIVE_SIZE
+
+# A separately observed STRU 6.0 archive prefix through its local-variable classes.
+_NEW_STRUCTURE_PREFIX = (
+    b"AutoShop" + bytes(12) + b"6.0\0\x006.0\0\0\0clQobtqa" + bytes(96)
+    + bytes.fromhex(
+        "0400ffff01000800434c56544974656d0000000001000000000000000000000180"
+        "0100000001000000000000000000000180020000000100000000000000000000"
+        "0180020000000100000000000000000000"
+    )
+)
+
+
+def new_definition(name, members, definitions):
+    """Build the observed STRU framing and use the existing member encoder."""
+    if not tables.identifier(name):
+        raise BridgeError("Expected a valid structure name.")
+    if not isinstance(members, list) or len(members) > 32:
+        raise BridgeError("Expected a JSON list of up to 32 initial structure members.")
+    operations = []
+    for member in members:
+        if not isinstance(member, dict) or set(member) != {"name", "data_type", "comment"}:
+            raise BridgeError("Initial structure members require name, data_type and comment.")
+        operations.append(dict(op="add", **member))
+    header = _NEW_STRUCTURE_PREFIX + tables.string(name) + struct.pack("<II", 64, 0)
+    result = tables.parse(header, "stru").rebuild(operations, structure_definitions=definitions)
+    verified = tables.parse(result, "stru")
+    expected = []
+    for op in operations:
+        dtype = tables.addition_type(op, "stru", definitions)
+        expected.append((op["name"], dtype.code, dtype.type_text, op["comment"]))
+    actual = [(row.name, row.type_code, row.type_text, row.comment) for row in verified.rows]
+    if verified.name != name or actual != expected:
+        raise BridgeError("New native structure failed complete readback.")
+    return result
 
 
 def flat_scalar_definition(raw, name):
@@ -14,13 +50,11 @@ def flat_scalar_definition(raw, name):
     must be explicit and canonical; accepting code 2048 alone would also admit
     unknown descriptors. This never qualifies ARRAY/nested/default layouts.
     """
-    from autoshop_bridge.formats import tables
-
     definition = tables.parse(raw, "stru")
     if definition.name != name or not definition.rows:
         raise BridgeError("Expected the exact nonempty structure definition.")
     for index, row in enumerate(definition.rows):
-        dtype = row.type_text or BUILTIN_TYPES.get(row.type_code)
+        dtype = row.type_text or tables.TYPES.get(row.type_code)
         scalar = descriptor(dtype)
         text_matches = (scalar is not None and (
             row.type_text == scalar.type_text if scalar.string_length is not None
@@ -83,7 +117,7 @@ def parse(raw):
                         display_order=index + 1,
                         name=member,
                         comment=comment,
-                        data_type=type_text or BUILTIN_TYPES.get(code),
+                        data_type=type_text or tables.TYPES.get(code),
                         type_text_raw=type_text,
                         type_code=code,
                     )

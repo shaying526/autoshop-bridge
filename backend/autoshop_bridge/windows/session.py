@@ -2,6 +2,7 @@
 
 import base64
 import ctypes
+from ctypes import wintypes
 import json
 import subprocess
 import time
@@ -10,6 +11,7 @@ from pathlib import Path
 from autoshop_bridge.windows.editor import Win32Editor
 from autoshop_bridge.errors import BridgeError, FormatRejection
 from autoshop_bridge.formats.native import parse
+from autoshop_bridge.formats.st import validate_program_edit
 from autoshop_bridge.formats.fb import FBContainer, array_comment_display
 from autoshop_bridge.formats.scalar_types import descriptor, STRING_DEFAULT_LENGTH
 from autoshop_bridge.formats.array_types import descriptor as array_descriptor
@@ -144,7 +146,7 @@ def confirm_string_length(adapter, length, expected_default=128):
                 confirmation_dispatched_once=True,rows=a.grid())
 
 
-def resolve_target(project, program, *, registration_receipt=None, live_observation=None):
+def resolve_target(project, program, *, registration_receipt=None, live_observation=None, with_language=False):
     if registration_receipt is not None:
         from autoshop_bridge.projects.registration_evidence import verify_target_receipt
         verified = verify_target_receipt(project, program, registration_receipt, live_observation)
@@ -163,6 +165,11 @@ def resolve_target(project, program, *, registration_receipt=None, live_observat
             )
         )
     target = native_file(Path(matches[0]["path"]))
+    if with_language:
+        language = matches[0].get("language")
+        if language == "LD" and inventory["registration_source"].get("possibly_stale"):
+            raise BridgeError("LD FB declarations require an explicit closed-HCP project registration baseline.")
+        return Path(inventory["project"]), target, language
     return Path(inventory["project"]), target
 
 
@@ -273,7 +280,7 @@ class WindowsSession(Win32Editor):
                 args,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                timeout=30,
+                timeout=60 if action == "grid_warm_viewport" else 30,
                 creationflags=0x08000000,
             )
             if len(call.stdout) > 8 * 1024 * 1024:
@@ -389,6 +396,9 @@ class WindowsSession(Win32Editor):
         self.activate()
         self.assert_no_cell_edit()
         grid = self.variable_grid()
+        if (getattr(self, "columns", COLUMNS) == FC_COLUMNS
+                and self.text(self.main).startswith("AutoShop V4.12.0.3  ")):
+            self.reveal_fc_declaration_rows(grid)
         self.select_cell_for_edit(grid, variable, field, expected)
         self.post(grid, 0x100, 113)  # F2, targeted to the verified grid.
         self.post(grid, 0x101, 113)
@@ -403,11 +413,26 @@ class WindowsSession(Win32Editor):
 
         self.wait_until(lambda: len(cell_editors()) == 1, "FB cell editor")
         handle = cell_editors()[0]
-        if self.control_text(handle) != expected:
+        inline = self.control_text(handle)
+        if inline != expected and not self._empty_parameterized_type_selector(handle, field, expected, inline):
             raise BridgeError(
                 "Inline variable editor baseline differs; inspect before proceeding."
             )
         return grid, handle
+
+    def _empty_parameterized_type_selector(self, handle, field, expected, inline):
+        if field != "data_type" or inline != "":
+            return False
+        if (getattr(self, "kind", None) != "gvt"
+                and not self.text(self.main).startswith("AutoShop V4.12.0.3  ")):
+            return False
+        scalar = descriptor(expected)
+        if not (scalar and scalar.string_length is not None) and (
+                "[" not in expected or array_descriptor(expected) is None):
+            return False
+        # The selected grid cell already proved its full displayed type. The
+        # native combo lists only bare STRING and ARRAY, so it can open unselected.
+        return self.window_message(handle, 0x0147) in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
 
     def select_cell_for_edit(self, grid, variable, field, expected):
         """Select and verify the live cell before begin_cell dispatches F2."""
@@ -431,6 +456,69 @@ class WindowsSession(Win32Editor):
                 lambda: not self.user.IsIconic(self.main), "AutoShop window restore"
             )
             self.validate_main()
+
+    def reveal_fc_declaration_rows(self, grid):
+        """Expand the observed V4.12 FC splitter when only its header is visible."""
+        self.validate_handles()
+        user, w = self.user, self.types
+        user.GetWindowRect.argtypes = [w.HWND, ctypes.POINTER(w.RECT)]
+        user.GetDlgCtrlID.argtypes = [w.HWND]
+        user.ScreenToClient.argtypes = [w.HWND, ctypes.POINTER(w.POINT)]
+
+        def bounds(handle):
+            rect = w.RECT()
+            if not user.GetWindowRect(handle, ctypes.byref(rect)):
+                raise BridgeError("Cannot read FC declaration layout.")
+            return rect
+
+        def height(handle):
+            rect = bounds(handle)
+            return rect.bottom - rect.top
+
+        declaration_height = height(grid)
+        if declaration_height > 24:
+            return
+        pane = user.GetParent(grid)
+        split = user.GetParent(pane)
+        if (self.columns != FC_COLUMNS or grid != self.variable_grid()
+                or not self.text(self.main).startswith("AutoShop V4.12.0.3  ")
+                or self.class_name(pane) != "#32770" or self.class_name(split) != "AfxMDIFrame90u"
+                or not 0 < declaration_height <= 24 or user.GetParent(split) != self.program_window
+                or user.GetDlgCtrlID(pane) != 0xE900 or user.GetDlgCtrlID(split) != 0xE900
+                or any(self.window_pid(handle) != self.pid for handle in (grid, pane, split))):
+            raise BridgeError("Unrecognized collapsed FC declaration splitter.")
+        editors = [handle for handle in self.children(split) if user.GetParent(handle) == split
+                   and user.GetDlgCtrlID(handle) == 0xE910]
+        if (len(editors) != 1 or self.class_name(editors[0]) != "AfxMDIFrame90u"
+                or not user.IsChild(editors[0], self.hwnd) or not user.IsWindowVisible(editors[0])):
+            raise BridgeError("Unrecognized FC source pane under declaration splitter.")
+        panel, source, splitter = bounds(pane), bounds(editors[0]), bounds(split)
+        if (not 3 <= source.top - panel.bottom <= 8
+                or source.left > panel.left or source.right < panel.right
+                or splitter.bottom - source.top < 180):
+            raise BridgeError("FC declaration splitter geometry differs from the observed layout.")
+        start = w.POINT((panel.left + panel.right) // 2, (panel.bottom + source.top) // 2)
+        end = w.POINT(start.x, start.y + (splitter.bottom - start.y) // 3)
+        for point in (start, end):
+            if not user.ScreenToClient(split, ctypes.byref(point)) or not (
+                    0 <= point.x <= 32767 and 0 <= point.y <= 32767):
+                raise BridgeError("FC declaration splitter coordinates are outside the supported range.")
+        self.validate_handles()
+        self.assert_no_cell_edit()
+        if self.variable_grid() != grid or height(grid) != declaration_height:
+            raise BridgeError("FC declaration layout changed before expansion.")
+
+        def dispatch(message, key, point):
+            if not user.PostMessageW(split, message, key, (point.y << 16) | point.x):
+                raise BridgeError("FC declaration splitter message failed.")
+
+        dispatch(0x201, 1, start)
+        try:
+            dispatch(0x200, 1, end)
+        finally:
+            dispatch(0x202, 0, end)
+        self.wait_until(lambda: height(grid) > declaration_height + 60, "FC declaration pane expansion")
+        self.validate_handles()
 
     def control_text(self, handle):
         length = self.window_message(handle, 0x000E)
@@ -486,8 +574,11 @@ class WindowsSession(Win32Editor):
         array=array_descriptor(value) if field=='data_type' and value!='ARRAY' else None
         string_type=scalar is not None and scalar.string_length is not None
         selected_value='ARRAY' if array is not None else 'STRING' if string_type else value
-        if field in ("data_type", "category"):
+        retention = field == "retention" and getattr(self, "kind", None) == "gvt"
+        if field in ("data_type", "category") or retention:
             count = self.window_message(control, 0x0146)  # CB_GETCOUNT
+            if retention and count != 2:
+                raise BridgeError("Unsupported GVT retention selector item count.")
             if not 1 <= count <= 4096:
                 raise BridgeError("Unsupported data-type selector.")
             choices = []
@@ -500,8 +591,11 @@ class WindowsSession(Win32Editor):
                 choices.append(text.value)
             if field == "category" and choices != ["VAR", "IN", "OUT", "INOUT"]:
                 raise BridgeError("Unsupported FB category selector choices.")
+            if retention and set(choices) != {"不保持", "保持"}:
+                raise BridgeError("Unsupported GVT retention selector choices.")
             if choices.count(selected_value) != 1:
-                raise BridgeError("Requested data type is unavailable or ambiguous.")
+                raise BridgeError("Requested GVT retention value is unavailable." if retention else
+                                  "Requested data type is unavailable or ambiguous.")
             self.window_message(control, 0x014E, choices.index(selected_value))
         elif field == "initial_value":
             cls=self.class_name(control)
@@ -534,11 +628,18 @@ class WindowsSession(Win32Editor):
                 raise BridgeError("Inline editor rejected text.")
         if self.control_text(control) != selected_value:
             raise BridgeError("Inline editor text readback differs.")
-        if getattr(self, "columns", COLUMNS) == FC_COLUMNS and field == "comment":
-            # The observed FC comment editor is multiline: Enter inserts CRLF.
-            # A targeted click on this verified row's name commits focus loss.
+        columns = getattr(self, "columns", COLUMNS)
+        multiline_comment = field == "comment" and columns == FC_COLUMNS
+        if field == "comment" and getattr(self, "kind", None) == "gvt":
+            style = self.user.GetWindowLongW
+            style.argtypes = [wintypes.HWND, ctypes.c_int]
+            style.restype = ctypes.c_long
+            multiline_comment = bool(style(control, -16) & 0x0004)  # GWL_STYLE, ES_MULTILINE
+        if multiline_comment:
+            # Enter inserts a line break in these controls. Commit with focus loss
+            # on the verified name cell in the same declaration row.
             self.accessible("select_cell", grid, variable=variable,
-                            column=FC_COLUMNS["name"], expected=variable)
+                            column=columns["name"], expected=variable)
         else:
             self.post(control, 0x100, 13)
             self.post(control, 0x101, 13)
@@ -568,9 +669,22 @@ class WindowsSession(Win32Editor):
                                 self.last_array_definition=confirm_array_definition(self,'STRING',list(array.dimensions),
                                                                                   string_length=element.string_length)
                             else:
-                                self.last_array_definition=confirm_array_definition(self,array.element_type,list(array.dimensions))
+                                previous = array_descriptor(expected) if "[" in expected else None
+                                definition_options = {}
+                                if previous is not None:
+                                    axes = list(previous.dimensions)
+                                    if len(axes) == 1:
+                                        axes.append(1)
+                                    definition_options["expected_state"] = dict(
+                                        element_type=previous.element_type,
+                                        dimensions=axes, two_dimensional=len(previous.dimensions) == 2)
+                                self.last_array_definition=confirm_array_definition(
+                                    self, array.element_type, list(array.dimensions), **definition_options)
                             return
-                        result=confirm_string_length(self,scalar.string_length,STRING_DEFAULT_LENGTH)
+                        previous = descriptor(expected)
+                        initial_length = (previous.string_length if previous and previous.string_length is not None
+                                          else STRING_DEFAULT_LENGTH)
+                        result=confirm_string_length(self,scalar.string_length,initial_length)
                         self.last_string_length_confirmation=dict(
                             variable=variable,requested_type=value,native_type=scalar.canonical,
                             length=result['length'],dialog=result['dialog'],confirmation_dispatched_once=True)
@@ -582,11 +696,19 @@ class WindowsSession(Win32Editor):
             lambda: not self.user.IsWindowVisible(control), "variable edit commit"
         )
 
-    def save(self):
+    def save(self, *, before_dispatch=None, after_dispatch=None):
         self.assert_no_cell_edit()
         self.activate()
+        if before_dispatch is not None:
+            before_dispatch()
+            self.assert_no_cell_edit()
+            mdi = self.user.GetParent(self.program_window)
+            if self.window_message(mdi, 0x0229) != self.program_window:
+                raise BridgeError("Active AutoShop document changed before save.")
         # Standard MFC ID_FILE_SAVE; exact active MDI verified above.
         self.post(self.main, 0x0111, 0xE103)
+        if after_dispatch is not None:
+            after_dispatch()
         self.wait_until(lambda: not self.dirty(), "document save", seconds=8)
 
     def close(self):
@@ -628,11 +750,68 @@ def snapshot(adapter, target):
     return result
 
 
+def draft_snapshot(scope, adapter, target, *, disk_sha256=None):
+    identity = scope.draft_identity(adapter, target)
+    relative = target.relative_to(scope.hcp.parent).as_posix()
+    digest = disk_sha256 if disk_sha256 is not None else scope.receipt["native_hashes"][relative]
+    native = parse(assert_hash(target, digest), target.suffix.lower()[1:])
+    value = snapshot(adapter, target)
+    ending = adapter.read()
+    if (value["native_sha256"] != digest or ending.source.decode("utf-8") != value["source"]
+            or adapter.dirty() != value["modified"] or scope.draft_identity(adapter, target) != identity):
+        raise BridgeError("Draft editor buffer or native baseline changed during capture.")
+    assert_hash(target, digest)
+    value.update(draft_identity=identity, saved_source_sha256=sha256(native.source))
+    return value
+
+
+class LadderDeclarationSession(WindowsSession):
+    """Use the variable grid of a registered LD FB while keeping its canvas separate."""
+
+    def locate_editor(self, required=True):
+        from tools.diagnostics.inspect_autoshop_ladder_editor import LadderWindow
+
+        matches = []
+        for child in self.children(self.main):
+            if (self.program_title_matches(self.text(child))
+                    and self.class_name(self.user.GetParent(child)) == "MDIClient"):
+                canvases = LadderWindow.diagram_canvases(self, child)
+                if len(canvases) == 1:
+                    matches.append((child, canvases[0]))
+        if len(matches) > 1 or (required and not matches):
+            raise BridgeError("Expected one exact LD FB declaration document.")
+        if matches:
+            self.program_window, self.hwnd = matches[0]
+        return bool(matches)
+
+    def validate_handles(self):
+        self.validate_main()
+        if (not self.text(self.main).startswith("AutoShop V4.12.0.3  ")
+                or self.window_pid(self.hwnd) != self.pid
+                or not self.program_title_matches(self.text(self.program_window))
+                or self.class_name(self.hwnd) != "AfxFrameOrView90u"
+                or not self.user.IsChild(self.program_window, self.hwnd)):
+            raise BridgeError("LD FB project, version, document or canvas changed.")
+
+    def dirty(self):
+        self.validate_handles()
+        return self.text(self.program_window).endswith("*")
+
+
 def connect(project, program, pid=None, open_if_missing=False, *,
-            registration_receipt=None, live_observer=None):
+            registration_receipt=None, live_observer=None, live_caption=None,
+            allow_ladder_declarations=False):
+    if live_caption is not None and (registration_receipt is not None or live_caption.casefold() != program.casefold()):
+        raise BridgeError('Live program caption differs from the resolved registered object.')
     if registration_receipt is None:
-        directory, target = resolve_target(project, program)
-        adapter = WindowsSession(directory, program, pid)
+        cls = WindowsSession
+        if allow_ladder_declarations:
+            directory, target, language = resolve_target(project, program, with_language=True)
+            if target.suffix.lower() == ".fb" and language == "LD":
+                cls = LadderDeclarationSession
+        else:
+            directory, target = resolve_target(project, program)
+        adapter = cls(directory, live_caption or program, pid)
     else:
         from autoshop_bridge.projects.registration_evidence import receipt_identity
         from autoshop_bridge.windows.registration_observer import RegistrationObserver
@@ -664,7 +843,24 @@ def open_program(project, program, pid=None):
 def read_program(project, program, pid=None, open_if_missing=False, output=None,
                  registration_receipt=None):
     if registration_receipt is None:
-        adapter, target, opened = connect(project, program, pid, open_if_missing)
+        from autoshop_bridge.projects import registration_baseline
+        provider = registration_baseline.current()
+        live_caption = None
+        if provider is not None:
+            from autoshop_bridge.projects.inventory import registration
+            rows = [row for row in registration(provider.raw).findall('file')
+                    if (row.findtext('FileType'), row.findtext('ProgType')) == ('80', '1')
+                    and program in (row.findtext('Caption'), row.findtext('Alias'))]
+            if len(rows) == 1:
+                stored = rows[0].findtext('Caption')
+                alias = rows[0].findtext('Alias') or ''
+                if stored != alias and alias.casefold() == stored.casefold():
+                    aliases = [item['live_caption'] for item in provider.observe()['caption_aliases']
+                               if item['registered_caption'] == stored]
+                    if aliases != [alias]:
+                        raise BridgeError('Renamed program alias differs from the proven live tree.')
+                    program, live_caption = stored, alias
+        adapter, target, opened = connect(project, program, pid, open_if_missing, live_caption=live_caption)
     else:
         adapter, target, opened = connect(project, program, pid, open_if_missing,
                                           registration_receipt=registration_receipt)
@@ -745,10 +941,13 @@ def verify_saved(adapter, target, expected):
     return sha256(raw)
 
 
-def save_snapshot(snapshot_file, pid=None, close_after=False, backup_root=None):
-    expected = read_json(snapshot_file)
+def load_editor_snapshot(snapshot_file):
+    return validate_editor_snapshot(read_json(snapshot_file))
+
+
+def validate_editor_snapshot(expected):
     if (
-        expected.get("schema") != 1
+        not isinstance(expected, dict) or expected.get("schema") != 1
         or not all(
             isinstance(expected.get(k), str)
             for k in ("project", "program", "target", "source", "native_sha256")
@@ -760,38 +959,82 @@ def save_snapshot(snapshot_file, pid=None, close_after=False, backup_root=None):
         )
     ):
         raise BridgeError("Unsupported editor snapshot.")
+    return expected
+
+
+def save_snapshot(snapshot_file, pid=None, close_after=False, backup_root=None):
+    return save_captured_snapshot(load_editor_snapshot(snapshot_file), pid, close_after, backup_root)
+
+
+def assert_editor_snapshot(expected, current, message, *, draft=False):
+    fields = ("project", "program", "target", "source", "variables", "native_sha256", "modified")
+    if draft:
+        fields += ("draft_identity", "source_sha256", "saved_source_sha256")
+    for key in fields:
+        if current[key] != expected.get(key):
+            raise BridgeError(message.format(key))
+
+
+def validate_draft_save(target, raw, expected):
+    validate_program_edit(expected["source"].encode("utf-8"))
+    original = parse(raw, target.suffix.lower()[1:])
+    if expected["variables"] is not None:
+        assert_native_variables(original, expected["variables"])
+    return original
+
+
+def verify_saved_draft(adapter, target, expected, original):
+    digest = verify_saved(adapter, target, expected)
+    if expected["variables"] is not None:
+        after = parse(assert_hash(target, digest), target.suffix.lower()[1:])
+        if ([original.raw[var.offset:var.end] for var in original.variables]
+                != [after.raw[var.offset:var.end] for var in after.variables]):
+            raise BridgeError("Saved native declaration records differ from the draft baseline.")
+    return digest
+
+
+def save_captured_snapshot(expected, pid=None, close_after=False, backup_root=None, *, draft_scope=None):
+    if draft_scope is None and "draft_identity" in expected:
+        raise BridgeError("Saving a scoped draft requires --project-registration-baseline.")
     adapter, target, _ = connect(
         Path(expected["project"]),
         expected["program"],
         pid if pid is not None else expected.get("pid"),
     )
     writable_target(target)
-    current = snapshot(adapter, target)
-    for key in (
-        "project",
-        "program",
-        "target",
-        "source",
-        "variables",
-        "native_sha256",
-        "modified",
-    ):
-        if current[key] != expected.get(key):
-            raise BridgeError("Editor snapshot baseline changed: {}.".format(key))
+    def captured():
+        return snapshot(adapter, target) if draft_scope is None else draft_snapshot(draft_scope, adapter, target)
+
+    def check_snapshot(message):
+        assert_editor_snapshot(expected, captured(), message, draft=draft_scope is not None)
+
+    check_snapshot("Editor snapshot baseline changed: {}.")
     with target_lock(target):
         raw = assert_hash(target, expected["native_sha256"])
+        if draft_scope is not None:
+            original = validate_draft_save(target, raw, expected)
         saved = create_backup(target, raw, backup_root, "editor_save")
         write_json_new(saved / "editor_expected.json", expected)
         # Recheck the buffer and disk after durable backup, before saving.
-        check = snapshot(adapter, target)
-        for key in ("source", "variables", "native_sha256", "modified"):
-            if check[key] != expected[key]:
-                raise BridgeError("Editor changed during save backup.")
-        assert_hash(target, expected["native_sha256"])
+        phase = "pre_dispatch"
         try:
-            adapter.save()
-            result_hash = verify_saved(adapter, target, expected)
+            check_snapshot("Editor changed during save backup: {}.")
+            assert_hash(target, expected["native_sha256"])
+            if draft_scope is None:
+                adapter.save()
+            else:
+                def recheck_draft():
+                    draft_scope.get_registration(draft_scope.hcp)
+                    check_snapshot("Editor changed before dispatching save: {}.")
+                phase = "dispatch_or_save_confirmation"
+                adapter.save(before_dispatch=recheck_draft)
+            phase = "saved_readback"
+            result_hash = (verify_saved(adapter, target, expected) if draft_scope is None
+                           else verify_saved_draft(adapter, target, expected, original))
             if close_after:
+                phase = "close_saved_tab"
+                if draft_scope is not None:
+                    draft_scope.draft_identity(adapter, target)
                 adapter.close()
             result = dict(
                 status="editor_saved_closed" if close_after else "editor_saved",
@@ -800,9 +1043,20 @@ def save_snapshot(snapshot_file, pid=None, close_after=False, backup_root=None):
                 sha256=result_hash,
                 autoshop_compile_verified=False,
             )
+            if draft_scope is not None:
+                result.update(source_sha256=expected["source_sha256"], previous_native_sha256=expected["native_sha256"],
+                              draft_identity=expected["draft_identity"])
             write_json_new(saved / "editor_save_result.json", result)
             return result
         except (BridgeError, OSError) as exc:
+            if draft_scope is not None:
+                try:
+                    seen = sha256(native_file(target).read_bytes())
+                except (BridgeError, OSError):
+                    seen = None
+                return dict(status="partial", phase=phase, error=str(exc), backup=str(saved),
+                            target=str(target), observed_native_sha256=seen,
+                            previous_native_sha256=expected["native_sha256"])
             raise BridgeError(
                 "{} Save may have changed disk; inspect AutoShop. Backup: {}".format(
                     exc, saved

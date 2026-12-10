@@ -1,8 +1,8 @@
 # 梯形图只读 / Read-only ladder inspection
 
 整理方式：AI 根据实际读取接口与已记录验证整理  
-当前状态：s6 独立实验读取入口；不交付梯形图写入或排序  
-最后更新：2026-10-25
+当前状态：文件只读入口已验证 AutoShop V4.12.0.3 保存的独立 `.LD` 和 LD FB，兼容已支持的旧布局。限定网络写入见[梯形图写入](ladder-writing.md)。  
+最后更新：2026-12-05
 
 Use the two absolute script paths below, separately from the existing ST CLI.
 Prefer saved file reads. Editor reads require the already-open target tab and
@@ -24,14 +24,37 @@ python -B $ldeditor --help
 
 不修改随包程序或manifest。不导入未随包提供的梯形图writer、排序、生命周期或编译调度模块。既有ST写入能力仍在原CLI中，本页的“只读”限定新增梯形图入口，并不声称整个Skill禁止写入。
 
+## 对照编辑器草稿和磁盘
+
+V4.12.0.3 的 `ladder-editor-diff` 对照活动 MAIN、普通 LD 或 LD 型 FB 标签和它的已保存 6.2 原生文件。使用同一个进程在关闭工程时捕获的登记基线。目标标签可有一份梯形图草稿。活动单元格、其他未保存对象、外部文件变化和不明确的窗口身份会停止读取。
+
+```powershell
+python -B $bridge ladder-editor-diff --project "$hcp" --program MAIN --pid $pidValue --registration-baseline "$registration"
+python -B $bridge ladder-editor-diff --project "$hcp" --program MAIN --pid $pidValue --registration-baseline "$registration" --offset 0 --limit 50 --output "$artifacts/ladder-draft-diff.json"
+```
+
+`native_sha256` 和 `buffer_graph_sha256` 标识两侧快照。差异逐项返回网络标题和位置、图元数据及连接分区，比较连接时按成员和端点核对。网络按当前序号及行列呈现，插网或删网可让后续条目的位置也出现差异。`change_count` 是差异条数，`--offset`、`--limit` 仅分页终端结果，`--output` 写完整报告。
+
+回执的 `dirty` 来自活动标签状态。普通 LD 比较双方可读取的图元和接线，观察可能改变选区并使用已验证的剪贴板恢复流程。FB 声明草稿需另核。保存继续使用相应编辑器回执和显式保存命令。
+
+含内嵌 ST 的梯形图返回 `coverage=partial`。命令直接读取已经展开的文本控件，无需剪贴板、导航或保存。回执区分磁盘 EXECUTE 数量和实时控件数量。先按完整正文及重复次数比较，两侧各剩一个唯一项时给出 `embedded_source_candidate`，附磁盘网号、引用和候选正文差异。重复正文或未展开的控件保持未配对。候选的网号和引用来自磁盘记录，实时控件与网号的绑定仍待核对。整图、未展开正文和接线继续列为未覆盖。同一工程的多标签报告也返回这一信息。
+
 ## 文件读取（方法一，优先）
+
+独立 `.LD` 和 LD FB 文件读取识别 V4.12.0.3 已观察的 6.2 归档尾部，仍须完整通过图元、引脚和连接记录校验。`native_sha256` 覆盖全部原生文件字节。LD FB 的外层零尾单独检查。
 
 下面假定`$native`已是实际扫描得到的`.LD`或LD型`.FB`绝对路径：
 
 ```powershell
 python -B $ldfile $native --section summary --limit 20
 python -B $ldfile $native --section network --network 1 --offset 0 --limit 20
+python -B $ldfile $native --section calls --limit 20
+python -B $ldfile $native --section project-calls --limit 20
 ```
+
+`calls` 列出已识别的无参数 `CALL`、网络编号、原生行列和通向左母线的上游图元与连接 ID。串并联关系以这些连接记录为准。新版独立 6.2 文件中已观察的带端口 `MUL` 记录也会验证操作数与端口；未知尾字段报偏移、Kind 和实际值。
+
+`project-calls` 列出已识别的项目 FB 调用。每条返回类型、实例名、有序引脚、网络编号、上游图元及连接。V4.12.0.3 独立 LD 已验证六列八行的两入三出 LD 型 FB 调用和五列四行的一入一出 LiteST FB 调用。Easy522 的 LD FB 也已验证内部一入一出 LiteST FB 调用，宿主局部声明可从同一原生文件读取。
 
 读取FB局部变量：
 
@@ -81,8 +104,18 @@ python -B $ldeditor --project $project --program $program --pid $pid --section e
 
 如需落地完整编辑器JSON，可给复制命令显式`--output $newOutputDirectory`。必须是全新绝对目录，位于Skill安装目录及目标工程之外；生成`editor.json`，不输出剪贴板分配区剩余容量。变量与内嵌正文读取不接受该选项。退出非0、模态、身份歧义、剪贴板恢复失败或未知布局时，保留错误，先核对现状，不盲目重复。
 
+## 定位已保存的网络
+
+在 V4.12.0.3 同进程重开已捕获项目登记基线的工程后，可用主 CLI 按磁盘网络序号定位干净的独立 LD 或 LD FB。提供精确已登记程序名，网络从 1 开始。要保留画布证据时，用 `--output` 指定工程外的新 PNG。
+
+```powershell
+python -B $bridge editor-goto --project $project --pid $pidValue --program $program --project-registration-baseline "$artifacts/project-registration.json" --open --network 2 --output "$artifacts/network-2.png"
+```
+
+选区及图形视口会随操作移动。仅在画布中读到实际选中网络且原生哈希一致时返回 `editor_position_verified`。未确认的画布布局返回 `partial`，可用已记录的 PNG 核对。该入口没有写图、保存、编译或剪贴板操作。
+
 ## 验证与限制
 
 既有真实证据：Windows10 / AutoShop V4.11.0.5 / Python3.9.1；普通LD程序、33变量的LD型FB、边沿/SET/RST探针及磁盘内嵌中文/空ST记录已与界面核对。读取不等于执行语义/编译/设备行为已验收。旧版Skill s5没有这些读取资源；s6本轮打包、重定位、真实只读复测状态见随包[验收说明](validation.md)，不据历史能力冒充新电脑验收。
 
-当前仍不支持完整实时含ST整图、未知元件布局、梯形图写入/排序、自动打开缺失LD标签、梯形图自动编译/PLC操作。默认`scan`/公共service仍仅识别LD，须通过本页独立脚本读取，不把CLI1.02或“仅识别”的旧状态误当本页读取结果。
+完整实时含 ST 整图、未知元件布局、排序、自动打开缺失 LD 标签、自动编译和 PLC 操作在本入口范围之外。默认 `scan` 和公共 service 返回 LD 识别结果，网络详情用本页独立脚本读取。

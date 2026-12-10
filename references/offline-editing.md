@@ -1,8 +1,140 @@
 # 关闭工程后的离线编辑
 
+## AutoShop V4.12.0.3 已有 ST、LiteST FB 和 FC
+
+同一套 `offline-export`、`offline-check`、`offline-build` 和 `offline-apply` 命令可处理已验证的 6.2 正文归档和旧布局。先保存并关闭整个工程，再导出当前磁盘，不复用转换前的工作区或计划。`source_file` 提供完整正文，FB／FC 的 `variable_operations` 可在同一目标中随正文修改；删除声明使用独立批次及该声明的当前记录哈希。现有各类型、行表和声明操作的格式资格继续适用。
+
+新版在正常打开和保存时可逐步转换工程中的对象，同一工程内允许存在新旧布局。Bridge 按每个文件的原生布局处理，保留已识别的尾部字节。应用后先核对文件回读和备份，再重开整个工程确认已加载正文与声明并编译。未确认的归档尾部或行表仍会在预检停止。
+
+## GVT 指定位置插入和换序
+
+关闭工程后通过 `offline-export`、`offline-check`、`offline-build`、`offline-apply` 修改已登记的 GVT。`add` 可以只填一个 `before` 或 `after`，以本表中的准确声明名为位置锚点。`move` 只需要目标名称和一个位置锚点。操作依序执行，后续操作可引用同一批刚新增的名称。
+
+```json
+{"schema":1,"targets":[{"file":"变量表.gvt","variable_operations":[
+  {"op":"add","name":"iStationMode","data_type":"INT","initial_value":"0","comment":"工位模式","before":"iStationStep"},
+  {"op":"move","name":"iStationStep","after":"iStationStatus"}
+]}]}
+```
+
+从 `gvt_order_changes` 核对每个目标的原始和最终序号，序号从 1 开始，新行的原始序号为 `null`。预检继续检查准确登记、同名冲突和工程文件哈希。移位保留每条已有声明的完整记录，包括初值、掉电保持和已经保存的地址。插入复用已有 GVT 新增类型，分配地址由 AutoShop 编译决定。应用后核对备份、完整原生记录、重开顺序，再执行全部编译。
+
+## 已有 GVT 声明调整长度
+
+保存并关闭工程，通过 `offline-export/check/build/apply` 修改已登记 GVT 的 `variable_operations`。适用未绑定软元件的显式 `STRING<n>`，以及 `BOOL`、`INT`、`DINT`、`REAL`、`BYTE`、`IP` 的一维和二维数组。保留注释和保持属性，清空该行的分配地址，由 AutoShop 重新分配。更换数组元素类型或维数会清空显式成员初值。同元素同维数的缩小保留边界内的已识别初值，二维按原坐标保留。
+
+```json
+{"schema":1,"targets":[{"file":"变量表.gvt","variable_operations":[
+  {"op":"set","name":"sLabel","field":"data_type","expected":"STRING<12>","value":"STRING<20>"},
+  {"op":"set","name":"iBuffer","field":"data_type","expected":"INT[4]","value":"DINT[2,3]"}
+]}]}
+```
+
+预检查看 `gvt_type_changes`，应用时按计划摘要提供唯一备份目录。再重开核对长度并编译。缩小字符串容量前检查是否需要同时更新原初值。
+
+V4.12.0.3 Easy522 的已绑定 D 区数值标量及一维数值数组也支持同一条 `set data_type`。类型限 `INT`、`DINT`、`REAL`，原 D 起址保留。预检的 `device_range` 显示首字和改型前后的末字。扩容前核对新占用区域与其他已登记 GVT 的独立变量，写入后通过 AutoShop 编译刷新分配。
+
+## 已有 GVT 结构体根改型
+
+在整个工程关闭时用 `offline-export/check/build/apply` 编辑已登记 GVT。变量名和两个已登记结构名都按原生精确拼写。两侧结构定义和原 GVT 纳入基线，应用结果保留原行位置和属性。旧成员初值清空并改用新结构的默认值，地址交由 AutoShop 重新分配。V4.12.0.3 Easy522 的既有 D 字区绑定也可改型，原类型和目标类型均为已登记的扁平 INT 结构时保留 D 起址，预检核对拓宽后的占用。
+
+```json
+{"schema":1,"targets":[{"file":"变量表.gvt","variable_operations":[
+  {"op":"set","name":"gStationConfig","field":"data_type","expected":"ST_RecipeSmall","value":"ST_RecipeWide"}
+]}]}
+```
+
+按 `gvt_type_changes` 核对旧初值和目标类型，显式应用后重开核对变量表及本次编译结果。
+
+## 已有结构体成员改型
+
+保存并关闭工程，通过 `offline-export/check/build/apply` 修改已登记 `.stru` 的 `variable_operations`。`set data_type` 按成员的精确名称和旧类型操作，保留原有位置、注释和其他成员。适用于 `BOOL`、`INT`、`DINT`、`REAL` 标量改型及这四类元素的一维数组同元素改长度。
+
+```json
+{"schema":1,"targets":[{"file":"ST_Station.stru","variable_operations":[
+  {"op":"set","name":"Count","field":"data_type","expected":"INT","value":"DINT"},
+  {"op":"set","name":"Samples","field":"data_type","expected":"INT[4]","value":"INT[6]"}
+]}]}
+```
+
+预检核对 `declaration_type_changes`。应用时传计划 SHA-256 和唯一备份目录，回读结构体成员后重开项目编译。GVT 和 FB 引用各自保留原结构类型，现有初值、索引和地址占用需按调整后的定义核对。
+
+## LiteST FB 的厂商结构输入
+
+V4.12.0.3 已验 `_sMCAXIS_INFO`。准备真实 AutoShop 安装的 `xml` 目录，以及同一工程中已登记的 LiteST FB 输入样本。样本必须用 AutoShop 默认值正常保存，类型和变量名精确匹配。Bridge 读取 HCP 型号、冻结两份安装定义及工程基线，按安装目录的成员树核对样本顺序和原生默认布局，再完整复制样本初值字节。闭态请求限定 `category:"IN"` 和 `initial_value:null`。
+
+```json
+{"schema":1,"targets":[{"file":"Host.FB","variable_operations":[{"op":"add","name":"Axis","category":"IN","data_type":"_sMCAXIS_INFO","type_kind":"system_structure","initial_value":null,"comment":"轴输入","system_sample":{"file":"AxisTemplate.FB","variable":"Axis"}}]}]}
+```
+
+```powershell
+python -B $bridge offline-export --project $project --workspace $work --system-definitions-dir $definitions
+python -B $bridge offline-check --workspace $work --changes "$artifacts/axis-offline.json"
+python -B $bridge offline-build --workspace $work --changes "$artifacts/axis-offline.json"
+python -B $bridge offline-apply --plan-file $planFile --expect-plan-sha256 $planHash --backup-root $backups --experimental
+```
+
+在独立工程副本中，把示例文件和声明名替换为实际登记的精确名称。计划摘要取自 `offline-build`，保存后用独立原生读取核对新增和原声明，再重开 AutoShop 编译。原生默认值含安装 XML 未提供的本地化注释。如果工程尚无这样的输入样本，可在打开工程时用编辑器模式创建并保存一项，然后关闭工程重新导出。系统变量表和安装 XML 保持只读。项目同名定义、样本错名、初始化布局不匹配及安装定义变化在写入前停止。
+
+## 关闭工程新建 LiteST 子程序
+
+保存并关闭整个工程后，使用 `offline-st-plan` 规划新子程序。`--name` 填 `SBR_` 后面的名字，允许合格的中文标识符。`--source-file` 可传 UTF-8 无 BOM 正文，省略时创建零行表的空白子程序。
+
+```powershell
+$plan = python -B $bridge offline-st-plan --project $project --name DemoRoutine --source-file "$artifacts/initial.st" --output "$artifacts/st-plan.json" | ConvertFrom-Json
+python -B $bridge offline-st-create --plan-file $plan.plan_file --expect-plan-sha256 $plan.plan_sha256 --backup-root "$artifacts/st-backups" --experimental
+```
+
+`offline_st_created` 且 `pair_verified=true` 表示原生 ST、`folder.txt` 和 HCP 已完整回读。回执同时给出实际名称、HCP 行 ID、子程序 POUID、备份及各文件的落盘状态。空白子程序后续可走 `offline-export/check/build/apply` 写入多行正文。首次写入前重新捕获基线。
+
+适用于 V4.12.0.3 已观察的平面程序根和 6.2 原生对象。文件模式从独占 HCP 读取，并核对目录与现有 MAIN、子程序和中断登记。嵌套程序分组、未知编号、被占用工程和并发变化会在相应阶段停止。回执为 `partial` 时，结合 `landed`、`intent.json` 和登记备份检查实际状态，再处理残留对象。
+
+V4.12.0.3 的平面项目若只缺一个中间 HCP 文件 ID，LiteST 子程序可沿 AutoShop 正常保存的规则复用该 ID，在原登记之后追加新行。POUID 沿普通子程序的独立槽位序列分配。旧对象的 ID、POUID 和登记内容保持，目录通过 `folder.txt` 另行核对。
+
+## 关闭工程新建 LD 子程序
+
+V4.12.0.3 已验带既有子程序的平面程序根，也已验原生删除默认 LD 后的已观察空分类。空分类创建复用登记号 2，POUID 从 0 开始。保存并关闭整个工程后，`--name` 填 `SBR_` 后缀。新独立 `.LD` 含 AutoShop 默认的 15 个空网络。
+
+```powershell
+$plan = python -B $bridge offline-ld-plan --project $project --name DemoLadder --output "$artifacts/ld-plan.json" | ConvertFrom-Json
+python -B $bridge offline-ld-create --plan-file $plan.plan_file --expect-plan-sha256 $plan.plan_sha256 --backup-root "$artifacts/ld-backups" --experimental
+```
+
+核对 `offline_ld_created`、`pair_verified` 和 `non_targets_verified`。回执记录实际名称、HCP 行 ID、POUID、唯一备份及各文件的实际落盘状态。`partial` 时从回执和 `intent.json` 核对状态。闭态新对象可用 `ladder-network-plan --mode file` 的 `append_call` 接入符合范围的 MAIN 末网，条件为一个常开触点，调用无参数。[调用例子](ladder-writing.md#mainld-末尾追加子程序调用)
+
+首次创建时可在第 1 网生成一个常开触点驱动的 EXECUTE。传入 `--execute-source-file` 指定非空 UTF-8 ST 正文。`--execute-contact` 可指定触点操作数，默认 `M8000`。后续 14 网保持空白，并按块的原生高度顺移。`execute` 回执列明目标 `_STB` 引用、图元坐标和正文摘要。子程序、HCP 父子登记和目录树通过同一创建计划生效。
+
+```powershell
+$plan = python -B $bridge offline-ld-plan --project $project --name DemoLadder --execute-source-file "$artifacts/first-network.st" --execute-contact M8000 --output "$artifacts/execute-ld-plan.json" | ConvertFrom-Json
+python -B $bridge offline-ld-create --plan-file $plan.plan_file --expect-plan-sha256 $plan.plan_sha256 --backup-root "$artifacts/ld-backups" --experimental
+```
+
+## 关闭工程新建 LD 型 FB
+
+V4.12.0.3 的平面 FB 分类可用完整名称创建空白梯形图 FB。默认 15 个空网络和空接口声明。计划冻结新 `.FB`、`folder.txt` 和直接 HCP 的候选，以及项目现有文件哈希。
+
+```powershell
+$plan = python -B $bridge offline-ld-fb-plan --project $project --name FB_DemoLadder --output "$artifacts/ld-fb-plan.json" | ConvertFrom-Json
+python -B $bridge offline-ld-fb-create --plan-file $plan.plan_file --expect-plan-sha256 $plan.plan_sha256 --backup-root "$artifacts/ld-fb-backups" --experimental
+```
+
+核对 `offline_ld_fb_created`、`pair_verified` 和 `non_targets_verified`。用梯形图原生读取检查 `.FB`，并在 AutoShop 重开核对工程树和编译。`partial` 时查看 `landed`、备份和 `intent.json`。
+
+### LD 型 FB 接口声明
+
+用 `declarations-read` 查看已保存的接口。对于直接 HCP 已登记的 6.2 LD 型 FB，在 `offline-export/check/build/apply` 的目标中传 `variable_operations`。新增支持 BOOL、INT 的 VAR、IN 和 OUT，已有注释或受支持的标量初值可沿同一流程修改。按完整记录摘要删除时使用独立批次。候选完整保留内部梯形图和连接字节。LD 声明目标只提交变量操作。
+
+```json
+{"schema":1,"targets":[{"file":"FB_DemoLadder.FB","variable_operations":[{"op":"add","name":"enableCmd","data_type":"BOOL","category":"IN","initial_value":"OFF","comment":"使能输入"},{"op":"add","name":"stateCode","data_type":"INT","category":"OUT","initial_value":"7","comment":"状态输出"}]}]}
+```
+
+保存后独立读取声明并重开核对。打开工程时也可用 `editor-variables` 处理这些新增及已有字段。声明变更可能影响工程其他对象的使用，检查和编译仍由调用方明确触发。
+
+V4.12.0.3 Easy522 可在已登记的 6.2 LD FB 中闭态追加 LiteST FB 局部实例。传 `category:"VAR"`、`type_kind:"function_block"`、`initial_value:null` 和准确登记的 LiteST FB 类型名。写入后用 `declarations-read` 核对类型码 256 与原生类型名。已有本地实例可用于 LD FB 内一入一出 BOOL 调用。[请求及两种接线流程](ladder-writing.md#在-ld-fb-内接入本地实例调用)
+
 ## 关闭工程新建 LiteST FB
 
-保存并关闭整个工程。`offline-fb-plan` 从直接 HCP 和 `folder.txt` 识别已观察的平面 FB 根目录，核对重名和现有文件，生成绑定全工程文件哈希的计划。`offline-fb-create` 使用该计划与实际摘要创建空白 FB。可在规划时加 `--comment '一行注释'`，工具会生成 `(* 一行注释 *)`。
+保存并关闭整个工程。`offline-fb-plan` 从直接 HCP 和 `folder.txt` 识别已观察的平面 FB 根目录，核对重名和现有文件，生成绑定全工程文件哈希的计划。`offline-fb-create` 使用该计划与实际摘要创建空白 FB。可在规划时加 `--comment '一行注释'`，工具会生成 `(* 一行注释 *)`。V4.12.0.3 的平面分类已有符合原生登记布局的 LD FB 时，可直接创建首个 LiteST FB。
 
 ```powershell
 $plan = python -B $bridge offline-fb-plan --project $project --name FB_PressCycle --output "$artifacts/fb-plan.json" | ConvertFrom-Json
@@ -11,7 +143,111 @@ python -B $bridge offline-fb-create --plan-file $plan.plan_file --expect-plan-sh
 
 `offline_fb_created` 且 `pair_verified=true` 表示原生 FB、`folder.txt` 和直接 HCP 已完整回读。计划和备份放在工程外。应用时先备份两个登记文件，再写入 FB、树目录和 HCP。写入期间持有独占句柄，HCP 最后写。`partial` 时检查 `landed`、备份和 `receipt`。若登记失败，工具尝试通过仍独占的句柄恢复原登记，保留已创建的 FB 供核对。强制中断时以写前 `intent.json` 和实际文件为准。
 
-资格限于 AutoShop V4.11.0.5 已观察的 UTF-16LE HCP、连续文件登记号、平面 FB 根目录及 LiteST 记录。未知目录布局、重名、被占用工程和并发修改会停止。创建后重新执行 `offline-export`，即可通过现有流程追加声明和写正文。空白 FB 的首次文件正文写入支持一行，生成正常首行保存所观察到的一条零元数据记录。
+支持 AutoShop V4.11.0.5 和 V4.12.0.3 已观察的 UTF-16LE HCP、平面 FB 根目录及 LiteST 记录。新版 HCP 允许原文件登记号顺序不同，编号集合仍须连续且唯一，追加时保留原行顺序。V4.12.0.3 的二号 `folder.txt` 布局中，若 FB 根完全空且 HCP 无 FB 登记，可以直接创建首个 LiteST FB。按 HCP 的 `ProjVersion` 选择新 FB 的 6.1 或 6.2 内嵌正文格式。未知目录布局、重名、被占用工程和并发修改会停止。创建后重新执行 `offline-export`，即可追加声明和写正文。空白 FB 的首次文件正文写入支持一行，生成正常首行保存所观察到的一条零元数据记录，并保留原归档尾部。
+
+## 原位改名 LiteST FB 声明
+
+在 `offline-export/check/build/apply` 的 `variable_operations` 中使用 `set name`，以准确原名为 `name` 与 `expected`，新名为 `value`。保留同一声明位置及原类别、类型、初值、注释和其他原生字段。可在同批为 FB 本身和指定 LiteST 调用方各提供完整 UTF-8 `source_file`。
+
+```json
+{"schema":1,"targets":[
+  {"file":"FB_CncYMap.FB","source_file":"cnc-y-map.st","variable_operations":[
+    {"op":"set","name":"Y1","field":"name","expected":"Y1","value":"Y1Cmd"},
+    {"op":"set","name":"Y2","field":"name","expected":"Y2","value":"Y2Cmd"},
+    {"op":"set","name":"Y3","field":"name","expected":"Y3","value":"Y3Cmd"}
+  ]},
+  {"file":"SBR_CncYMapDispatch.ST","source_file":"cnc-y-map-dispatch.st"}
+]}
+```
+
+`offline-check` 回显候选文件数，`offline-build` 生成的计划列出拟写入文件。按登记类型核对全局 FBI 以及可解析 LiteST FB 的直接内部实例。当其括号赋值初值包含已改端口的顶层键，计划自动同步该键，保留右侧结构成员、初值和实例记录其他字段。撞名或命中未知初值布局时停止。调用方正文按清单写入，其他 ST、梯形图引脚、库、嵌套 FB 实例内更深端口和不透明对象的引用由调用方核对。使用唯一备份、全量原生回读及 AutoShop 重开编译确认。
+
+## 原位调整 LiteST FB／FC 局部变量容量
+
+保留声明位置，通过 `offline-export/check/build/apply` 的 `variable_operations` 提交 `set data_type`。目标是 6.2 LiteST FB／FC 内已存在的局部 `VAR`。支持显式 `STRING<n>` 及同元素的一维 `INT[n]`、`REAL[n]` 改长度。FB 数组要求空原生初值。STRING 改长或改短会清空 FB 原初值，预检用 `declaration_type_changes` 回显。FC 声明没有独立初值字段。
+
+```json
+{"schema":1,"targets":[{"file":"FB_Demo.FB","variable_operations":[{"op":"set","name":"sLocalCaption","field":"data_type","expected":"STRING<12>","value":"STRING<24>"}]},{"file":"FC_Demo.FC","variable_operations":[{"op":"set","name":"aiLocalBuffer","field":"data_type","expected":"INT[4]","value":"INT[7]"}]}]}
+```
+
+核对预检后应用，保留唯一备份并重开回读。编译检查已有正文或调用方中的索引及容量用法。
+
+## 原位改名 LiteST FC 声明
+
+工程关闭后，在 `offline-export/check/build/apply` 的 FC 目标中用 `set name`。`name` 和 `expected` 填准确旧名，`value` 填新名。保留声明顺序、类别、类型、注释和其余原生字节。要更新本体或带具名参数的调用方，在同一计划中显式提交相应 `source_file`。
+
+```json
+{"schema":1,"targets":[
+  {"file":"FC_BridgeAdd.FC","source_file":"fc.st","variable_operations":[
+    {"op":"set","name":"InVal","field":"name","expected":"InVal","value":"InputValue"},
+    {"op":"set","name":"OutVal","field":"name","expected":"OutVal","value":"OutputValue"}
+  ]},
+  {"file":"SBR_BridgeFcDispatch.ST","source_file":"caller.st"}
+]}
+```
+
+示例 `fc.st` 为 `OutputValue := InputValue + 1;`，`caller.st` 为 `FC_BridgeAdd(InputValue := 7, OutputValue => D3000);`。从已保存基线确认全部引用，并在重开后核对声明、正文、调用方及 F7。V4.12.0.3 的 6.2 单行正文若保有正常保存的零记录尾段，可替换为另一行并保留尾段原字节。增删行仍走既有匹配行表的资格检查。
+
+## 原位改名 LD 型 FB 声明
+
+通过 `offline-export/check/build/apply` 在已确认的 LD FB 目标上使用 `set name`。下面的操作在声明表原行改名，并同步本块中识别到的普通触点和普通线圈操作数。其他声明、图元、网络顺序和连接保持。目标为 V4.12.0.3 已识别的 6.2 LD FB。新操作数须能保持原有图元宽度。命中未识别的指令或内嵌 ST 引用时，预检报网络和图元 ID 并停止。
+
+```json
+{"schema":1,"targets":[{"file":"BridgeBlankLdFb.FB","variable_operations":[
+  {"op":"set","name":"enableCmd","field":"name","expected":"enableCmd","value":"goCmd"},
+  {"op":"set","name":"readyOut","field":"name","expected":"readyOut","value":"runOk"}
+]}]}
+```
+
+预检会把需要同步的已登记独立 LD 调用方列入目标。同一计划能更新已识别 6.2 `CALL_FB` 的引脚名，并保留实参、方向、顺序和接线。对于其他调用方式，明确提交对应修改并核对重开和编译。使用唯一备份、完整回读和非目标校验。已知触点、线圈范围见[梯形图写入](ladder-writing.md)。
+
+## 关闭工程新建 LiteST FC
+
+适用于 AutoShop V4.12.0.3 的已识别根级 FC 登记。先保存并关闭整个工程，`--name` 填完整对象名，不加 `.FC`。`--source-file` 可选。下例先创建空 FC，再通过现有变量与正文流程设置接口。
+
+```powershell
+python -B $bridge offline-fc-plan --project $project --name FC_BridgeAdd --output "$artifacts/fc-plan.json"
+$hash = (Get-FileHash "$artifacts/fc-plan.json" -Algorithm SHA256).Hash.ToLower()
+python -B $bridge offline-fc-create --plan-file "$artifacts/fc-plan.json" --expect-plan-sha256 $hash --backup-root "$artifacts/backups" --experimental
+python -B $bridge declarations-read "$projectDir/FC_BridgeAdd.FC"
+```
+
+首次正文示例保存在 `fc-body.st`，内容为 `OutVal := InVal + 1;`。通过 `offline-export/check/build/apply` 提交下列变更，请求和正文均放在工程外。FC 声明的 `initial_value` 为 `null`。
+
+```json
+{"schema":1,"targets":[{"file":"FC_BridgeAdd.FC","source_file":"fc-body.st","variable_operations":[
+  {"op":"add","name":"InVal","category":"IN","data_type":"INT","comment":"","initial_value":null},
+  {"op":"add","name":"OutVal","category":"OUT","data_type":"INT","comment":"","initial_value":null}
+]}]}
+```
+
+调用示例为 `FC_BridgeAdd(InVal := 7, OutVal => D3000);`，`D3000` 为验收使用的测试软元件。需要周期执行时，可从 MAIN 调用含该语句的普通 LiteST 子程序。`compile-run` 可核验由空 FCI 表生成的已观察记录，以及已有 FCI 的地址重分配。核验使用本次地址清单和 FC 登记。该流程使用具名类型输出。表达式形式的独立返回值、手工改写 FCI 和未知布局仍需另外验证。
+
+FC 初次正文保存可能有零条原生行表记录。可以回读正文，但已有正文的再次闭态改写仍要求匹配的行表。遇到滞后记录时查询当前状态，并可用编辑器保存正文。
+
+已打开工程时可用 `object-plan --kind litest-fc` 和 `object-create`。该流程依赖 AutoShop 原生对话框，可选 `--source-file`。项目级保存显式加 `--save-project`。返回待登记时正常关闭，再验证 HCP。[编辑器创建示例](capabilities.md#编辑器对象创建)
+
+## 关闭工程新建结构体
+
+保存并关闭整个 V4.12.0.3 工程后，`offline-stru-plan` 使用结构体名称和 UTF-8 JSON 成员列表。按列表顺序生成成员。已实测标量、定长 STRING、基本类型数组、已登记结构根及结构数组。空列表 `[]` 生成零成员原生文件，AutoShop 打开表格时可能显示默认 `member_1`。用 `declarations-read` 核对磁盘实际成员数，再补成员及创建引用该结构的 GVT 变量。
+
+例如，将以下 JSON 存入 `members.json`。
+
+```json
+[
+  {"name":"Enabled","data_type":"BOOL","comment":"启用"},
+  {"name":"Samples","data_type":"REAL[4]","comment":"采样值"}
+]
+```
+
+```powershell
+$plan = python -B $bridge offline-stru-plan --project $project --name ST_Sample --members-file "$artifacts/members.json" --output "$artifacts/stru-plan.json" | ConvertFrom-Json
+python -B $bridge offline-stru-create --plan-file $plan.plan_file --expect-plan-sha256 $plan.plan_sha256 --backup-root "$artifacts/stru-backups" --experimental
+```
+
+`offline_stru_created` 且 `pair_verified=true` 表示原生 `.stru`、`folder.txt` 平面结构根和直接 HCP 已完整回读，`member_count` 是实际写入的成员数。计划文件及备份在工程外，目标名称、成员、依赖和全工程文件哈希由计划冻结。未知目录分组、注册布局或文件占用会停止。发生部分写入时，查看 `landed`、原始登记备份和操作回执。
+
+结构体同样可在 V4.12.0.3 单个中间文件 ID 缺口中复用该 ID。结构体的 POUID 仍为 `-1`。创建后重新导出工程，再在已登记 GVT 中添加结构变量。
 
 ## 含数组成员的结构变量
 

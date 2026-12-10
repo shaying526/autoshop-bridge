@@ -2,20 +2,19 @@
 
 Empty layouts are gated by the pure candidate builder. No cascade, retry,
 rollback, or implicit save.
-FB, FC, structure, GVT and nonempty FBI menu profiles have desktop evidence.
+LiteST FB, LD FB, FC, structure, GVT and FBI use separately qualified native layouts.
 """
 
 import copy
-import struct
 from pathlib import Path
 
 from autoshop_bridge.errors import BridgeError
-from autoshop_bridge.formats import declaration_delete, fb, fc, tables, instances
-from autoshop_bridge.storage import assert_hash, create_backup, sha256, target_lock, write_json_new
-from autoshop_bridge.windows.session import snapshot, assert_native_variables
+from autoshop_bridge.formats import declaration_delete, fb, fc, tables, instances, st
+from autoshop_bridge.storage import assert_hash, create_backup, sha256, target_lock, write_json_new, write_new
+from autoshop_bridge.windows.session import snapshot, assert_native_variables, LadderDeclarationSession
 
 
-VERIFIED_UI_KINDS = frozenset({"fb", "fc", "stru", "gvt", "fbi"})
+VERIFIED_UI_KINDS = frozenset({"fb", "ld_fb", "fc", "stru", "gvt", "fbi"})
 
 
 def _disk_inventory(project):
@@ -58,16 +57,21 @@ def preflight(project, target, kind, operations):
     target = Path(target).resolve()
     matches = [row for row in observed["files"]
                if row.get("path") and Path(row["path"]).resolve() == target]
-    expected_kind = {"fb": "function_block", "fc": "function",
+    expected_kind = {"fb": "function_block", "ld_fb": "function_block", "fc": "function",
                      "stru": "structure", "gvt": "global_variables",
                      "fbi": "function_block_instances"}[kind]
+    source = observed["registration_source"]
+    expected_status = "identified_not_parsed" if kind == "ld_fb" else "parsed"
     if (len(matches) != 1 or matches[0].get("kind") != expected_kind
-            or matches[0].get("status") != "parsed"):
+            or matches[0].get("status") != expected_status):
         raise BridgeError("Declaration deletion target must be exactly registered, parsed and present.")
+    if kind == "ld_fb" and (matches[0].get("language") != "LD"
+            or (matches[0].get("file_type_raw"), matches[0].get("program_type_raw")) != ("45", "7")
+            or source["kind"] not in ("hcp", "closed_hcp_live_tree_verified")):
+        raise BridgeError("LD FB deletion requires the observed LD FB registration and direct HCP or verified baseline.")
     originals = {name: (inventory._read_hcp(root / name)
                         if name == Path(observed["project_file"]).name
                         else inventory.bounded_read(root / name)) for name in names}
-    source = observed["registration_source"]
     if source["kind"] == "hcp" and sha256(originals[Path(observed["project_file"]).name]) != source["sha256"]:
         raise BridgeError("Declaration project registration changed during observation.")
     relative = target.relative_to(root).as_posix()
@@ -105,38 +109,51 @@ def _recheck_guard(guard, target):
 
 
 def _parse(raw, kind):
+    if kind == "ld_fb":
+        return fb.parse_ladder_declarations(raw)
     if kind == "fbi":
         return instances.parse(raw)
     return (fb if kind == "fb" else fc).parse(raw) if kind in ("fb", "fc") else tables.parse(raw, kind)
 
 
-def verify_saved_bytes(candidate, actual, kind):
-    """Require exact deletion bytes, allowing only observed zero FB row refresh."""
+def verify_saved_bytes(candidate, actual, kind, *, allow_fbi_flag_refresh=False):
+    """Require exact deletion bytes or an independently observed save normalization."""
     if actual == candidate:
         return "exact"
+    if kind == "ld_fb":
+        from autoshop_bridge.formats.ladder_network import same_archive_records, compile_connection_changes
+
+        if same_archive_records(candidate, actual, function_block=True):
+            return "ld_fb_record_order_normalized"
+        if compile_connection_changes(candidate, actual, function_block=True) is not None:
+            return "ld_fb_connection_ids_normalized"
+        raise BridgeError("Saved LD FB changed surviving declarations or diagram outside observed normalization.")
+    if kind == "fbi" and allow_fbi_flag_refresh and instances.observed_unallocated_save_flags(candidate, actual):
+        return "fbi_unallocated_flags_normalized"
     if kind != "fb":
         raise BridgeError("Saved declaration bytes differ from the exact candidate.")
     old, new = fb.parse(candidate), fb.parse(actual)
-    def region(obj):
-        start = obj.inner_offset + obj.inner.payload_offset + obj.inner.payload_length
-        end = start + 8 + obj.inner.line_table_count * 16
-        tail = obj.raw[start:end]
-        zero, count = struct.unpack_from("<II", tail)
-        expected = struct.pack("<II", 0, count) + b"".join(
-            struct.pack("<IIII", i, 0, 0, 0) for i in range(count))
-        if zero or tail != expected:
-            raise BridgeError("Unknown nonzero FB line metadata changed during save.")
-        return start, end
-    a, b = region(old)
-    c, d = region(new)
-    if (old.line_table_count == new.line_table_count
-            or new.line_table_count != new.source.count(b"\n") + 1
-            or candidate[:a] != actual[:c] or candidate[b:] != actual[d:]):
+    if (candidate[:old.inner_offset] == actual[:new.inner_offset] and candidate[-4:] == actual[-4:]
+            and st.matches_saved_archive_upgrade(old.inner.raw, new.inner.raw)):
+        return "fb_archive_62_normalized"
+
+    if not (st.matches_saved_zero_line_refresh(old.inner, new.inner)
+            and candidate[:old.inner_offset] == actual[:new.inner_offset]
+            and candidate[-4:] == actual[-4:]):
         raise BridgeError("Saved FB changed outside the observed zero-field line-table refresh.")
     return "fb_zero_line_table_normalized"
 
 
-def _snapshot(adapter, target):
+def _snapshot(adapter, target, kind):
+    if kind == "ld_fb":
+        raw = target.read_bytes()
+        rows = adapter.grid()
+        modified = adapter.dirty()
+        digest = sha256(raw)
+        assert_hash(target, digest)
+        return dict(schema=1, project=adapter.project, program=adapter.program, target=str(target),
+                    pid=adapter.pid, language="LD", source=None, variables=rows,
+                    native_sha256=digest, modified=modified)
     value = snapshot(adapter, target)
     if value["variables"] is None:
         value["variables"] = adapter.grid()
@@ -150,7 +167,7 @@ def _assert_same(a, b):
 
 def _assert_native(raw, kind, rows):
     obj = _parse(raw, kind)
-    if kind in ("fb", "fc"):
+    if kind in ("fb", "ld_fb", "fc"):
         assert_native_variables(obj, rows)
     elif kind == "fbi":
         from autoshop_bridge.windows.instance_session import assert_native
@@ -170,30 +187,82 @@ def _remaining(rows, name):
     return result
 
 
+def _verify_surviving_rows(expected, observed, kind):
+    if kind == 'gvt':
+        from autoshop_bridge.windows.table_session import gvt_metadata_growth
+
+        gvt_metadata_growth(expected, observed)
+        ids = [row['id'] for row in observed if row.get('id')]
+        if len(ids) != len(set(ids)):
+            raise BridgeError('Duplicate visible IDs after GVT deletion.')
+    elif observed != expected:
+        raise BridgeError('Full surviving declaration grid differs after deletion.')
+
+
+def _read_gvt_companion(path):
+    from autoshop_bridge.projects.inventory import bounded_read
+    from autoshop_bridge.workflows.offline import _no_links
+
+    _no_links(path)
+    try:
+        return bounded_read(path)
+    except FileNotFoundError:
+        return None
+
+
+def open_declaration_row_menu(adapter, grid, owned_popups):
+    if not adapter.user.PostMessageW(grid, 0x007B, grid, -1):
+        raise BridgeError("Cannot open declaration row context menu.")
+    popup = None
+
+    def locate():
+        nonlocal popup
+        windows = owned_popups()
+        if not windows:
+            return False
+        if len(windows) != 1 or ":800:" not in adapter.class_name(windows[0]) or adapter.text(windows[0]):
+            raise BridgeError("Unknown declaration popup; stopped without answering it.")
+        popup = windows[0]
+        return True
+
+    adapter.wait_until(locate, "verified declaration row context menu")
+    return popup
+
+
 class NormalDeleteDriver:
-    """Observed V4.11.0.5 declaration context-menu Delete Row (L) action."""
+    """Observed declaration context-menu Delete Row (L) action."""
 
     def __init__(self, adapter, kind):
         self.a, self.kind = adapter, kind
 
-    def validate(self):
+    def validate(self, *, prepare=False):
         if self.kind not in VERIFIED_UI_KINDS:
             raise BridgeError("Normal declaration deletion UI profile is not verified for this kind.")
         a = self.a
         a.validate_main()
-        if not a.text(a.main).startswith("AutoShop V4.11.0.5  "):
-            raise BridgeError("Declaration delete requires the observed AutoShop V4.11.0.5.")
+        title = a.text(a.main)
+        if not ((self.kind != "ld_fb" and title.startswith("AutoShop V4.11.0.5  "))
+                or title.startswith("AutoShop V4.12.0.3  ")):
+            raise BridgeError("Declaration delete for this object requires the observed V4.11.0.5 or a verified V4.12.0.3 layout.")
         from autoshop_bridge.windows.session import COLUMNS, FC_COLUMNS
         from autoshop_bridge.windows.table_session import STRUCT_COLUMNS, GLOBAL_COLUMNS
         from autoshop_bridge.windows.instance_session import INSTANCE_COLUMNS
-        columns = {"fb": COLUMNS, "fc": FC_COLUMNS,
+        columns = {"fb": COLUMNS, "ld_fb": COLUMNS, "fc": FC_COLUMNS,
                    "stru": STRUCT_COLUMNS, "gvt": GLOBAL_COLUMNS,
                    "fbi": INSTANCE_COLUMNS}[self.kind]
         if a.columns != columns:
             raise BridgeError("Declaration delete columns differ from observed {} profile.".format(self.kind))
         a.assert_no_cell_edit()
-        if self._owned_popups():
-            raise BridgeError("Existing popup/dialog must be inspected before deletion.")
+        popups = self._owned_popups()
+        if popups:
+            if not (self.kind in {"fb", "fc"} and title.startswith("AutoShop V4.12.0.3  ")
+                    and len(popups) == 1 and a.class_name(popups[0]) == "CallTip"
+                    and a.text(popups[0]) == "ACallTip" and a.message(2202) == 1):  # SCI_CALLTIPACTIVE
+                raise BridgeError("Existing popup/dialog must be inspected before deletion.")
+            if prepare:
+                a.message(2201)  # SCI_CALLTIPCANCEL on the connected Scintilla.
+                a.wait_until(lambda: not self._owned_popups() and a.message(2202) == 0,
+                             "target declaration editor call tip to close")
 
     def _owned_popups(self):
         a, found = self.a, []
@@ -209,31 +278,21 @@ class NormalDeleteDriver:
         return found
 
     def delete_row(self, name, before):
-        self.validate()
+        self.validate(prepare=True)
         a = self.a
         if a.grid() != before:
             raise BridgeError("UI changed before declaration deletion.")
         a.restore_for_cell_edit()
         a.activate()
         grid = a.variable_grid()
+        if self.kind == "fc" and a.text(a.main).startswith("AutoShop V4.12.0.3  "):
+            a.reveal_fc_declaration_rows(grid)
         if a.accessible("select_verified_cell", grid, variable=name,
                         column=a.columns["name"], expected=name) != "selection_verified":
             raise BridgeError("Declaration delete selection was not verified.")
         if a.grid() != before:
             raise BridgeError("Selecting declaration altered the grid.")
-        if not a.user.PostMessageW(grid, 0x007B, grid, -1):
-            raise BridgeError("Cannot open declaration row context menu.")
-        state = {}
-        def locate():
-            windows = self._owned_popups()
-            if not windows:
-                return False
-            if len(windows) != 1 or ":800:" not in a.class_name(windows[0]) or a.text(windows[0]):
-                raise BridgeError("Unknown declaration popup; stopped without answering it.")
-            state["popup"] = windows[0]
-            return True
-        a.wait_until(locate, "verified declaration row context menu")
-        popup = state["popup"]
+        popup = open_declaration_row_menu(a, grid, self._owned_popups)
         a.post(popup, 0x100, ord("L"))
         a.post(popup, 0x101, ord("L"))
         desired = _remaining(before, name)
@@ -243,7 +302,13 @@ class NormalDeleteDriver:
                 return False  # Allow the already verified menu's posted key to run.
             if windows:
                 raise BridgeError("Unknown prompt appeared after declaration deletion.")
-            return a.grid() == desired
+            if self.kind != 'gvt':
+                return a.grid() == desired
+            actual = a.grid()
+            if actual == before:
+                return False
+            _verify_surviving_rows(desired, actual, self.kind)
+            return True
         a.wait_until(verify, "complete declaration deletion readback")
         return a.grid()
 
@@ -253,7 +318,7 @@ def edit_connected(adapter, target, opened, document, expected_sha256, *, kind,
                    preflight=None, driver=None):
     """Injectable orchestration; caller's connection must establish registration."""
     target = Path(target)
-    if target.suffix.lower() != "." + kind:
+    if target.suffix.lower() != (".fb" if kind == "ld_fb" else "." + kind):
         raise BridgeError("Declaration target kind differs from requested kind.")
     if not isinstance(document, dict) or set(document) != {"schema", "operations"} or document["schema"] != 1:
         raise BridgeError("Declaration delete requires schema=1 and operations only.")
@@ -263,13 +328,22 @@ def edit_connected(adapter, target, opened, document, expected_sha256, *, kind,
     with target_lock(target):
         raw = assert_hash(target, expected_sha256)
         candidate = declaration_delete.rebuild(raw, kind, document["operations"])
-        before = _snapshot(adapter, target)
+        before = _snapshot(adapter, target, kind)
         obj = _assert_native(raw, kind, before["variables"])
-        if before["modified"] or (kind in ("fb", "fc") and obj.source.decode("utf-8") != before["source"]):
+        if (before["modified"] or before["native_sha256"] != expected_sha256
+                or (kind in ("fb", "fc") and obj.source.decode("utf-8") != before["source"])):
             raise BridgeError("Dirty/cached declaration editor does not match native baseline.")
+        if kind == "ld_fb" and obj.program_name != target.stem:
+            raise BridgeError("LD FB declaration container name differs from the registered target.")
         guard = preflight(project or adapter.project, target, kind, document["operations"])
+        companion = target.with_suffix(".csv") if kind == "gvt" else None
+        companion_before = _read_gvt_companion(companion) if companion is not None else None
+
         def check_sources():
             _recheck_guard(guard, target)
+            if companion is not None and _read_gvt_companion(companion) != companion_before:
+                raise BridgeError("The GVT companion CSV changed before the explicit table save.")
+
         check_sources()
         if dry_run:
             return dict(status="declaration_delete_ready", target=str(target), opened=opened,
@@ -284,31 +358,43 @@ def edit_connected(adapter, target, opened, document, expected_sha256, *, kind,
         saved = create_backup(target, raw, backup_root, "editor_declaration_delete")
         write_json_new(saved / "editor_before.json", before)
         write_json_new(saved / "deletion_preflight.json", guard)
-        _assert_same(before, _snapshot(adapter, target))
+        csv_evidence = None
+        if companion is not None:
+            csv_evidence = dict(path=str(companion), before_sha256=None, backup=None)
+            if companion_before is not None:
+                csv_backup = saved / "original.gvt-companion.csv"
+                write_new(csv_backup, companion_before)
+                csv_evidence.update(before_sha256=sha256(companion_before), backup=str(csv_backup))
+            write_json_new(saved / "gvt_companion_before.json", csv_evidence)
+        _assert_same(before, _snapshot(adapter, target, kind))
         assert_hash(target, expected_sha256)
         check_sources()
         result = dict(status="declaration_delete_started", target=str(target), backup=str(saved),
                       opened=opened, completed_operations=[], save_requested=save,
                       autoshop_compile_verified=False, automatic_retry=False,
                       reference_check="not_performed_by_design")
+        if csv_evidence is not None:
+            result["gvt_companion"] = csv_evidence
         current = before["variables"]
         stage = "before_delete"
         try:
             for op in document["operations"]:
                 assert_hash(target, expected_sha256)
                 check_sources()
-                if adapter.read().source.decode("utf-8") != before["source"]:
+                if kind != "ld_fb" and adapter.read().source.decode("utf-8") != before["source"]:
                     raise BridgeError("Declaration deletion changed editor body.")
                 stage = "delete:" + op["name"]
                 desired = _remaining(current, op["name"])
                 actual = driver.delete_row(op["name"], current)
-                if actual != desired or adapter.grid() != desired:
-                    raise BridgeError("Full surviving declaration grid differs after deletion.")
-                current = desired
+                _verify_surviving_rows(desired, actual, kind)
+                current = adapter.grid()
+                _verify_surviving_rows(actual, current, kind)
                 result["completed_operations"].append(op["name"])
             stage = "verify_buffer"
-            after = _snapshot(adapter, target)
-            if after["variables"] != current or after["source"] != before["source"] or not after["modified"]:
+            after = _snapshot(adapter, target, kind)
+            _verify_surviving_rows(current, after["variables"], kind)
+            current = after['variables']
+            if after["source"] != before["source"] or not after["modified"]:
                 raise BridgeError("Declaration final buffer verification failed.")
             assert_hash(target, expected_sha256)
             check_sources()
@@ -316,15 +402,24 @@ def edit_connected(adapter, target, opened, document, expected_sha256, *, kind,
             result.update(status="declarations_updated_not_saved", requires_manual_save=True)
             if save:
                 stage = "save_dispatched"
+                result.update(save_dispatch_started=True, requires_manual_save=None)
                 adapter.save()
                 stage = "verify_saved"
+                if csv_evidence is not None:
+                    companion_after = _read_gvt_companion(companion)
+                    csv_evidence.update(after_sha256=sha256(companion_after) if companion_after is not None else None,
+                                        changed=companion_after != companion_before)
                 actual = target.read_bytes()
-                normalization = verify_saved_bytes(candidate, actual, kind)
-                final = _snapshot(adapter, target)
-                if final["modified"] or final["variables"] != current or final["source"] != before["source"]:
+                fbi_refresh = (kind == "fbi" and actual != candidate and isinstance(driver, NormalDeleteDriver)
+                               and adapter.text(adapter.main).startswith("AutoShop V4.12.0.3  "))
+                normalization = verify_saved_bytes(candidate, actual, kind, allow_fbi_flag_refresh=fbi_refresh)
+                final = _snapshot(adapter, target, kind)
+                _verify_surviving_rows(current, final["variables"], kind)
+                if (final["modified"] or final["source"] != before["source"]
+                        or final["native_sha256"] != sha256(actual)):
                     raise BridgeError("Saved declaration editor baseline differs.")
                 _assert_native(actual, kind, current)
-                check_sources()
+                _recheck_guard(guard, target)
                 result.update(status="declarations_saved_verified", sha256=sha256(actual),
                               requires_manual_save=False, native_validation=normalization)
             result.update(stage="complete", declaration_count=len(current))
@@ -333,6 +428,13 @@ def edit_connected(adapter, target, opened, document, expected_sha256, *, kind,
         except (BridgeError, OSError) as exc:
             result.update(status="declaration_delete_failed", stage=stage, error=str(exc),
                           recovery="Inspect current editor and backup; no automatic retry or rollback.")
+            if result.get("save_dispatch_started"):
+                try:
+                    observed = sha256(target.read_bytes())
+                    result.update(disk_sha256_after_save_attempt=observed,
+                                  disk_changed_from_baseline=observed != expected_sha256)
+                except OSError as observation_error:
+                    result["disk_observation_error"] = str(observation_error)
             write_json_new(saved / "declaration_failure.json", result)
             raise BridgeError("Declaration deletion stopped at {}; backup {}; {}".format(stage, saved, exc)) from exc
 
@@ -346,7 +448,12 @@ def edit(project, program, document, expected_sha256, *, kind="fb", pid=None,
         adapter, target, opened, _ = connect(project, program, pid, open_if_missing)
     elif kind in ("fb", "fc"):
         from autoshop_bridge.windows.session import connect
-        adapter, target, opened = connect(project, program, pid, open_if_missing)
+        if kind == "fb":
+            adapter, target, opened = connect(project, program, pid, open_if_missing, allow_ladder_declarations=True)
+            if isinstance(adapter, LadderDeclarationSession):
+                kind = "ld_fb"
+        else:
+            adapter, target, opened = connect(project, program, pid, open_if_missing)
     else:
         from autoshop_bridge.workflows.tables import connect
         adapter, target, opened = connect(project, program, pid, open_if_missing)

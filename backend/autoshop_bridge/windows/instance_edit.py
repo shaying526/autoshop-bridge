@@ -404,16 +404,28 @@ def edit_connected(adapter, target, opened, document, expected, *, guard,
                 adapter.save()
                 saved = target.read_bytes()
                 saved_rows = instances.parse(saved)["instances"]
+                candidate_rows = instances.parse(candidate)["instances"]
+                if [row["name"] for row in saved_rows] != [row["name"] for row in candidate_rows]:
+                    raise BridgeError("Saved FBI changed the expected instance names or order.")
+                original_rows = instances.parse(raw)["instances"]
+                initialized_from_default = set()
                 for index in sorted(member_indices):
-                    candidate_row = instances.parse(candidate)["instances"][index]
-                    original = instances.parse(raw)["instances"][index]
+                    candidate_row = candidate_rows[index]
+                    original = original_rows[index]
                     preflight = member_preflight[original["name"]]
-                    if (preflight["before"] != preflight["expected"]
-                            and saved_rows[index]["initial_value_raw"] == original["initial_value_raw"]):
+                    saved_initializer = saved_rows[index]["initial_value_raw"]
+                    if preflight["before"] != preflight["expected"] and saved_initializer == original["initial_value_raw"]:
                         raise BridgeError("Changed initial-value member was not persisted in the native initializer.")
+                    if not original["initial_value_raw"] and saved_initializer:
+                        initialized_from_default.add(candidate_row["name"])
                     candidate = edit_fields(candidate, [dict(op="set", name=candidate_row["name"], field="initial_value",
-                        expected=candidate_row["initial_value_raw"], value=saved_rows[index]["initial_value_raw"])])
-                if saved != candidate or adapter.dirty() or adapter.grid() != current:
+                        expected=candidate_row["initial_value_raw"], value=saved_initializer)])
+                refreshed = []
+                if (saved != candidate and initialized_from_default and isinstance(adapter, ui.WindowsInstanceSession)
+                        and adapter.text(adapter.main).startswith("AutoShop V4.12.0.3  ")):
+                    refreshed = instances.observed_unallocated_save_flags(
+                        candidate, saved, initialized_from_default=initialized_from_default)
+                if (saved != candidate and not refreshed) or adapter.dirty() or adapter.grid() != current:
                     raise BridgeError("Saved FBI differs from exact field candidate/table.")
                 ui.assert_native(saved, current)
                 _selection_baseline(adapter, current, saved)
@@ -421,6 +433,8 @@ def edit_connected(adapter, target, opened, document, expected, *, guard,
                 _assert_current(sources)
                 _check_scope(guard)
                 result.update(status="instances_fields_saved", sha256=sha256(saved), requires_manual_save=False)
+                if refreshed:
+                    result["native_flag_refresh"] = refreshed
                 if expected_members:
                     actual_members = {}
                     for index in sorted(expected_members):

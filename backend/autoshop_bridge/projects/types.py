@@ -103,7 +103,7 @@ def check(context):
         assert_hash(Path(path), expected)
 
 
-def ide_catalog(project, requested, owner=None, *, target=None, fb_only=False):
+def ide_catalog(project, requested, owner=None, *, target=None, fb_only=False, system_definitions_dir=None):
     """Qualify named types whose default records will be produced by the IDE.
 
     Project definitions are identified, not recursively interpreted. Freeze all
@@ -115,6 +115,14 @@ def ide_catalog(project, requested, owner=None, *, target=None, fb_only=False):
     """
     inventory = scan(project)
     definitions, hashes = {}, {}
+    system_types = {}
+    if system_definitions_dir is not None:
+        from autoshop_bridge.projects.system_variables import load_catalog
+
+        model = inventory["project_metadata"].get("GCMModal")
+        installed, sources = load_catalog(system_definitions_dir, model)
+        system_types = {name.casefold(): row for name, row in installed["types"].items() if row["members"]}
+        hashes.update({source["path"]: source["sha256"] for source in sources})
     target_path = str(Path(target).resolve()).casefold() if target is not None else None
     for row in inventory["files"]:
         if row.get("kind") not in ("function_block", "structure"):
@@ -138,8 +146,11 @@ def ide_catalog(project, requested, owner=None, *, target=None, fb_only=False):
         array=structure_array(name)
         root_name=array.element_type if array is not None else name
         matches = definitions.get(root_name.casefold(), [])
+        system = system_types.get(root_name.casefold())
         if len(matches) > 1:
             raise BridgeError("Ambiguous registered type name: " + name)
+        if matches and system is not None:
+            raise BridgeError("Project declaration conflicts with an installed system type: " + name)
         if matches:
             row = matches[0]
             if Path(row["path"]).stem != root_name:
@@ -159,6 +170,11 @@ def ide_catalog(project, requested, owner=None, *, target=None, fb_only=False):
             else:
                 types[name] = dict(code=64 if row["kind"] == "structure" else 256,
                                    path=row["path"], source="registered_project")
+        elif system is not None:
+            if system["name"] != name or array is not None or system["type_code"] != 64 or fb_only:
+                raise BridgeError("Expected an exact installed system structure for a LiteST FB input: " + name)
+            types[name] = dict(code=64, source="vendor_system_structure", member_count=len(system["members"]),
+                               model=installed["model"], module=installed["module_name"])
         elif array is not None:
             raise BridgeError('ARRAY element must be an exact registered project structure: '+root_name)
         elif len(name.split(".")) > 1 and all(part.isidentifier() for part in name.split(".")):

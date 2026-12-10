@@ -9,7 +9,7 @@ compile, save, input or PLC action is dispatched by this module.
 import copy
 from pathlib import Path
 
-from autoshop_bridge.projects import inventory
+from autoshop_bridge.projects import inventory, program_folders
 from autoshop_bridge.projects import registration_evidence as receipts
 from autoshop_bridge.storage import write_json_new
 
@@ -30,7 +30,7 @@ def _require(condition, code, message, context=None):
         raise receipts.RegistrationEvidenceError(code, message, context=context)
 
 
-def normalize_tree_inventory(raw, receipt, *, category_kinds=None):
+def normalize_tree_inventory(raw, receipt, *, category_kinds=None, folder_layouts=None):
     """Map complete native tree items in supported categories, without guessing.
 
     Unknown nodes outside supported categories are reported, not treated as
@@ -49,6 +49,14 @@ def normalize_tree_inventory(raw, receipt, *, category_kinds=None):
     objects, category_nodes, unclassified = [], {}, []
     object_nodes, global_containers, excluded_nodes = {}, set(), set()
     internal_nodes, excluded_global_nodes, caption_aliases = [], [], []
+    folder_layouts = folder_layouts or {}
+    category_labels = {program_folders.CATEGORIES[key]: key for key in folder_layouts}
+    folder_paths = {}
+    live_rows = {category: [] for category in folder_layouts}
+    folder_entries = {(category, item.path): item for category, layout in folder_layouts.items()
+                      for item in layout.entries if item.kind == 'FOLDER'}
+    member_entries = {(category, item.parent, Path(item.name).stem.casefold()): item
+                      for category, layout in folder_layouts.items() for item in layout.entries if item.kind == 'FILE'}
 
     def matches_for(name, kinds):
         # AutoShop's observed tree spells SBR_Tray while its closed HCP keeps
@@ -117,18 +125,36 @@ def normalize_tree_inventory(raw, receipt, *, category_kinds=None):
                 continue
             _require(name in ("结构体", "数据类型"), "registration_stale",
                      "Unmapped object in the observed global-variable container: {}.".format(name))
-        if name in categories:
+        category_indexes = set(category_nodes.values())
+        ancestor = parent
+        while ancestor != -1 and ancestor not in category_indexes:
+            ancestor = nodes[ancestor]['parent']
+        if name in categories and ancestor == -1:
             _require(name not in category_nodes, "registration_needs_refresh", "Duplicate supported category name.")
             category_nodes[name] = index
             continue
-        ancestor = parent
-        while ancestor != -1 and nodes[ancestor]["name"] not in categories:
-            ancestor = nodes[ancestor]["parent"]
         if ancestor == -1:
             unclassified.append(dict(index=index, parent=parent, name=name))
             continue
         kinds = categories[nodes[ancestor]["name"]]
+        category = category_labels.get(nodes[ancestor]['name'])
+        if category is not None:
+            parent_path = () if parent == ancestor else folder_paths.get(parent, (None, None))[1]
+            _require(parent_path is not None, 'registration_stale', 'Object tree contains an unknown folder parent.')
+            path = parent_path + (name,)
+            if (category, path) in folder_entries:
+                live_rows[category].append(folder_entries[category, path])
+                folder_paths[index] = (category, path)
+                continue
+            item = member_entries.get((category, parent_path, name.casefold()))
+            _require(item is not None, 'registration_stale', 'Object or folder placement differs from the closed tree: ' + name)
+            live_rows[category].append(item)
         record_object(index, name, matches_for(name, kinds))
+    if folder_layouts:
+        roles = {row['file']: row['program_type'] for row in receipt['registration_rows'] if row['file']}
+        for category, layout in folder_layouts.items():
+            _require(tuple(live_rows[category]) == program_folders.display_order(layout, roles), 'registration_stale',
+                     'Object folder membership or visible order differs from the closed folder.txt: ' + category)
     objects.sort(key=lambda item: (item["kind"], item["caption"]))
     _require(objects == expected, "registration_stale", "Supported project-object set differs from closed HCP.",
              receipts.comparison("live_project_tree", {r["caption"]: r for r in expected},
@@ -137,6 +163,10 @@ def normalize_tree_inventory(raw, receipt, *, category_kinds=None):
                 tree_scope="mapped_editable_object_categories_only",
                 observed_categories=sorted(category_nodes), unclassified_tree_nodes=unclassified,
                 internal_tree_nodes=internal_nodes, excluded_global_nodes=excluded_global_nodes,
+                program_folder_nodes=[dict(index=index, path='/'.join(path)) for index, (category, path) in folder_paths.items()
+                                      if category == 'program'],
+                object_folder_nodes=[dict(index=index, category=category, path='/'.join(path))
+                                     for index, (category, path) in folder_paths.items()],
                 caption_aliases=caption_aliases,
                 excluded_registration_files=[row["file"] for row in receipt["registration_rows"]
                                              if row["file"] and (receipts.TREE_KINDS.get(Path(row["file"]).suffix.lower())

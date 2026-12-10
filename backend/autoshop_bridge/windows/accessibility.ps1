@@ -26,9 +26,19 @@ try {
  } elseif($r.action -eq 'instance_grid_page') {
   $value=[BridgeAccessibility]::ReadInstancePage([long]$r.main,[long]$r.target,[int]$r.pid,
    [string]$r.project,[string]$r.program,[int]$r.offset,[int]$r.limit)
+ } elseif($r.action -eq 'gvt_name_page') {
+  $value=[BridgeAccessibility]::ReadGvtNamePage([long]$r.main,[long]$r.target,[int]$r.pid,
+   [string]$r.project,[string]$r.program,[int]$r.offset,[int]$r.limit)
+ } elseif($r.action -eq 'gvt_name_selection') {
+  $value=[BridgeAccessibility]::GvtNameSelection([long]$r.main,[long]$r.target,[int]$r.pid,
+   [string]$r.project,[string]$r.program,[int]$r.physical_rows,[int]$r.row,[string]$r.variable,
+   [string]$r.before_full,[string]$r.after_full,[string]$r.step)
  } elseif($r.action -eq 'grid_diagnostic_page') {
   $value=[BridgeAccessibility]::ReadGridDiagnosticPage([long]$r.main,[long]$r.target,[int]$r.pid,
    [string]$r.project,[string]$r.program,[int]$r.offset,[int]$r.limit)
+ } elseif($r.action -eq 'grid_refresh_inserted_viewport') {
+  $value=[BridgeAccessibility]::RefreshInsertedGridViewport([long]$r.main,[long]$r.target,[int]$r.pid,
+   [string]$r.project,[string]$r.program,[int]$r.physical_row,[int]$r.physical_rows,[string]$r.variable)
  } elseif($r.action -eq 'grid_prepare_root_step') {
   $value=[BridgeAccessibility]::PrepareGridRootStep([long]$r.main,[long]$r.target,[int]$r.pid,
    [string]$r.project,[string]$r.program,[int]$r.physical_rows,[int]$r.physical_row,

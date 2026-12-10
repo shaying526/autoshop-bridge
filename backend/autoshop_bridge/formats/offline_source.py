@@ -11,8 +11,9 @@ only its body length and encoded body, retaining the entire old row table.
 The FB profile follows that evidence even when body/table counts differ. It
 never interprets or regenerates row metadata, or changes the stable writer.
 
-FC uses its independent 512 envelope and EOF boundary. Only observed matching
-all-zero input row tables qualify; their complete bytes are preserved on edits.
+FC uses its independent 512 envelope and EOF boundary. Observed matching
+zero rows and 6.2 single-line bodies with a zero-record trailer keep the
+complete original row-table bytes.
 """
 
 import struct
@@ -34,6 +35,18 @@ def _row_rejection(index, field, value, offset, reason, profile):
         context=dict(profile=profile, line=index + 1, row_index=index, field=field,
                      value=value, byte_offset=offset, reason=reason),
     )
+
+
+def relocate_fold_rows(original_source, source, old_rows):
+    """Keep rows for equal logical lines and start edited lines neutral."""
+    old_lines = [line.removesuffix(b"\r") for line in original_source.split(b"\n")]
+    new_lines = [line.removesuffix(b"\r") for line in source.split(b"\n")]
+    new_rows = [(0, 0, 0)] * len(new_lines)
+    if not old_rows:
+        return new_rows
+    for block in SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_matching_blocks():
+        new_rows[block.b:block.b + block.size] = old_rows[block.a:block.a + block.size]
+    return new_rows
 
 
 def rebuild_fold_row_st(raw: bytes, source: bytes, *, profile: str) -> bytes:
@@ -71,18 +84,15 @@ def rebuild_fold_row_st(raw: bytes, source: bytes, *, profile: str) -> bytes:
         return raw
     # Keep LF+1 indexing, including a final empty logical row. CRLF and LF have
     # the same logical content for matching, without changing source bytes.
-    old_lines = [line.removesuffix(b"\r") for line in original.source.split(b"\n")]
-    new_lines = [line.removesuffix(b"\r") for line in source.split(b"\n")]
-    new_rows = [(0, 0, 0)] * len(new_lines)
-    for block in SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_matching_blocks():
-        new_rows[block.b:block.b + block.size] = old_rows[block.a:block.a + block.size]
+    new_rows = relocate_fold_rows(original.source, source, old_rows)
     result = (raw[:original.length_offset] + struct.pack("<I", len(source)) + st.encode(source)
-              + struct.pack("<II", 0, len(new_lines))
-              + b"".join(struct.pack("<IIII", i, *row) for i, row in enumerate(new_rows)))
+              + struct.pack("<II", 0, len(new_rows))
+              + b"".join(struct.pack("<IIII", i, *row) for i, row in enumerate(new_rows))
+              + raw[original.line_table_end:])
     if len(result) > st.MAX_NATIVE_SIZE:
         raise BridgeError("Offline ST candidate exceeds the supported size limit.")
     verified = st.parse(result)
-    if (verified.source != source or verified.line_table_count != len(new_lines)
+    if (verified.source != source or verified.line_table_count != len(new_rows)
             or verified.payload_offset != original.payload_offset
             or result[:verified.length_offset] != raw[:original.length_offset]):
         raise BridgeError("Offline ST fold-row candidate failed structural verification.")
@@ -116,6 +126,7 @@ def rebuild_zero_row_st(raw: bytes, source: bytes, *, profile: str) -> bytes:
         + st.encode(source)
         + struct.pack("<II", 0, count)
         + rows
+        + raw[original.line_table_end:]
     )
     if len(candidate) > st.MAX_NATIVE_SIZE:
         raise BridgeError("Offline ST candidate exceeds the supported size limit.")
@@ -133,18 +144,21 @@ def rebuild_zero_row_st(raw: bytes, source: bytes, *, profile: str) -> bytes:
 def rebuild_zero_row_fc(raw: bytes, source: bytes, *, profile: str) -> bytes:
     """Replace an FC body while preserving its qualified row table verbatim.
 
-    FC has its own 512 declaration envelope and ends at the embedded object's
-    row table, without FB's outer trailer. Normal saved FC samples contain
+    FC has its own 512 declaration envelope and ends with the embedded object,
+    which also carries the 6.2 archive trailer when present. Normal samples contain
     sequential indices and three zero DWORDs in matched input snapshots. Normal
-    IDE insertion retains the old row count/records. Compact/lagging inputs and
-    nonzero fields are not interpreted or cleared. The output may be lagging;
-    another edit then needs normal IDE save and a fresh matched input baseline.
+    IDE insertion retains the old row count/records. A normal V4.12 rename
+    also preserves the zero-record trailer of a nonempty single-line body.
+    Other lagging inputs and nonzero fields remain unsupported.
     This pure candidate needs independent normal IDE reload/save acceptance.
     """
     if profile != FC_ZERO_ROWS_V1:
         raise BridgeError("Unknown offline FC row profile.")
     st.validate_program_edit(source)
     original = fc.parse(raw)
+    first_body = fc.first_litest_body(original, source)
+    if first_body is not None:
+        return first_body
     table_offset = original.payload_offset + original.payload_length
 
     def reject(index, field, value, byte_offset, reason, **detail):
@@ -155,7 +169,11 @@ def rebuild_zero_row_fc(raw: bytes, source: bytes, *, profile: str) -> bytes:
                          value=value, byte_offset=byte_offset, reason=reason, **detail),
         )
 
-    if not original.line_metadata_matches_source:
+    compact_single_line = (bool(original.source) and bool(source)
+                           and original.line_count == 1 and b"\n" not in source
+                           and st.is_archive_62(original.inner.raw)
+                           and raw[table_offset:] == bytes(8) + st.ARCHIVE_62_TRAILER)
+    if not original.line_metadata_matches_source and not compact_single_line:
         reject(min(original.line_table_count, original.line_count), "line_table_count",
                original.line_table_count, table_offset + 4,
                "source and FC row-table counts differ", expected=original.line_count)
@@ -178,8 +196,7 @@ def rebuild_zero_row_fc(raw: bytes, source: bytes, *, profile: str) -> bytes:
             or verified.payload_offset != original.payload_offset
             or verified.variable_document() != original.variable_document()
             or candidate[:verified.length_offset] != raw[:original.length_offset]
-            or candidate[new_table_offset:] != raw[table_offset:]
-            or new_table_offset + 8 + original.line_table_count * 16 != len(candidate)):
+            or candidate[new_table_offset:] != raw[table_offset:]):
         raise BridgeError("Offline FC zero-row candidate failed envelope/metadata verification.")
     return candidate
 
@@ -204,7 +221,8 @@ def rebuild_preserved_row_fb(raw: bytes, source: bytes, *, profile: str) -> byte
     if original.line_table_count == 0:
         # Only the exact new LiteST blank layout can parse with zero rows.
         # Its first normal one-line save adds one neutral row.
-        candidate = raw[:original.length_offset] + fb.first_body_record(source) + raw[-4:]
+        tail_offset = original.inner_offset + original.inner.line_table_end
+        candidate = raw[:original.length_offset] + fb.first_body_record(source) + raw[tail_offset:]
         verified = fb.parse(candidate)
         if (verified.source != source or verified.line_table_count != 1
                 or verified.variable_document() != original.variable_document()

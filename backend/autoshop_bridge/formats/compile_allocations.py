@@ -1,0 +1,248 @@
+"""Verify compiler-owned allocation changes against the native address list."""
+
+import re
+
+from autoshop_bridge.errors import BridgeError
+from autoshop_bridge.formats import empty_table, instances, tables
+from autoshop_bridge.formats.fb import Reader
+
+
+ADDRESS_LIST = 'VarNameAndAddr.csv'
+VARIABLE_INFO = 'varsinfo.foid'
+VARIABLE_ID = 'varid.vid'
+_UNBOUND_AREAS = {0x101: (0x02100000, 0x02110000), 0x102: (0x02000000, 0x02010000)}
+EASY522_DEVICE_AREAS = {'D': (0x00400000, 8000, 16), 'M': (0x00100000, 8000, 1)}
+EASY522_DEVICE_ADDRESS = re.compile(r'([DM])(0|[1-9][0-9]{0,3})', re.ASCII)
+_D_ARRAY_ELEMENT_BITS = {4: 16, 16: 32, 32: 32}
+EASY522_GVT_SCALAR_BITS = {1: 1, **_D_ARRAY_ELEMENT_BITS}
+EASY522_RETAINED_START = 1000
+_GUID = re.compile(rb'\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}', re.I)
+
+
+def generation_id(file, raw):
+    if file == 'userprog.prg' and raw[-46:-38] == b'\x80\x02\0\0\x26\0\0\0':
+        value = raw[-38:]
+    elif file == VARIABLE_INFO and raw[:8] == b'\0\x80\x02\0\x26\0\0\0':
+        value = raw[8:46]
+    else:
+        return None
+    return value.decode('ascii') if _GUID.fullmatch(value) else None
+
+
+def compare_variable_id(before, after, generated):
+    if (len(before) != len(after) or before[:-38] != after[:-38]
+            or not before.startswith(b'AutoShop')
+            or not before[:-38].endswith(empty_table.DECLARATION_TAIL[:-4] + b'\x26')
+            or not all(_GUID.fullmatch(raw[-38:]) for raw in (before, after))):
+        return None
+    old, new = (raw[-38:].decode('ascii') for raw in (before, after))
+    return dict(before_id=old, after_id=new) if old != new and new == generated else None
+
+
+def address_rows(raw):
+    if not raw.startswith(b'\xff\xfe'):
+        raise BridgeError('Unobserved compiled address list encoding.')
+    try:
+        text = raw.decode('utf-16')
+    except UnicodeError as exc:
+        raise BridgeError('Invalid compiled address list text.') from exc
+    rows = {}
+    for line in text.splitlines():
+        fields = line.split('\t', 2)
+        name = fields[0]
+        if not name.isidentifier():
+            continue
+        value = None
+        if len(fields) == 3:
+            address = fields[1]
+            _, delimiter, width = fields[2].rpartition('\t')
+            if (delimiter and re.fullmatch(r'0[xX][0-9a-fA-F]{1,8}', address)
+                    and re.fullmatch(r'[0-9]{1,10}', width)):
+                value = (name, int(address, 16), int(width))
+        rows.setdefault(name.casefold(), []).append(value)
+    return rows
+
+
+def _fci_records(raw, registered_functions):
+    prefix = tables.new_empty_gvt()[:-4]
+    if not raw.startswith(prefix):
+        return None
+    reader = Reader(raw, len(prefix), len(raw))
+    count = reader.u32()
+    if not 1 <= count <= 4096:
+        return None
+    records = []
+    names = set()
+    for _ in range(count):
+        start = reader.pos
+        if (reader.u32(), reader.u32()) != (512, 512):
+            return None
+        name = reader.string()
+        if reader.string() or reader.u32() != 1:
+            return None
+        offset = reader.pos
+        address = reader.u32()
+        if reader.take(13) != b'\x00\xff\xfe\xff\x00' + bytes(8):
+            return None
+        function = reader.string()
+        if (reader.u32() != 0xFFFFFFFF or function not in registered_functions
+                or name != '_FC_' + function.upper() or name in names):
+            return None
+        names.add(name)
+        records.append((name, function, address, offset, slice(start, reader.pos)))
+    return records if reader.pos == len(raw) else None
+
+
+def _compiled_fci_records(records, allocations):
+    if records is None:
+        return None
+    compiled = []
+    for name, function, address, offset, _ in records:
+        matching = allocations.get(name.casefold(), [])
+        if len(matching) != 1 or matching[0] is None:
+            return None
+        symbol, allocated, width = matching[0]
+        if symbol != name or address != allocated or width <= 0:
+            return None
+        compiled.append((offset, dict(name=name, function=function, address_raw=address, bit_length=width)))
+    return compiled
+
+
+def compare_new_fci(before, after, allocations, registered_functions):
+    """Prove new compiler allocations while retaining each prior record byte for byte."""
+    original = [] if before == tables.new_empty_gvt() else _fci_records(before, registered_functions)
+    current = _fci_records(after, registered_functions)
+    compiled = _compiled_fci_records(current, allocations)
+    if original is None or compiled is None or len(original) >= len(compiled):
+        return None
+    names = {name for name, _, _, _, _ in original}
+    prior_records = [(name, before[span]) for name, _, _, _, span in original]
+    retained = [(name, after[span]) for name, _, _, _, span in current if name in names]
+    if retained != prior_records:
+        return None
+    return [record for _, record in compiled if record['name'] not in names]
+
+
+def compare_fci_allocations(before, after, allocations, registered_functions):
+    """Prove that only the address DWORDs of already registered FC instances moved."""
+    if len(before) != len(after) or before == after:
+        return None
+    original = _fci_records(before, registered_functions)
+    compiled = _compiled_fci_records(_fci_records(after, registered_functions), allocations)
+    if original is None or compiled is None or len(original) != len(compiled):
+        return None
+    projected = bytearray(before)
+    changes = []
+    for (name, function, old, offset, _), (new_offset, record) in zip(original, compiled):
+        if (offset, name, function) != (new_offset, record['name'], record['function']):
+            return None
+        if old != record['address_raw']:
+            projected[offset:offset + 4] = after[offset:offset + 4]
+            changes.append(dict(record, before_address_raw=old))
+    return changes if projected == after else None
+
+
+def _bound_gvt_allocation_matches(row, device, previous, address, width):
+    match = EASY522_DEVICE_ADDRESS.fullmatch(device)
+    if match is None or previous != tables.UNALLOCATED_ADDRESS:
+        return False
+    area, start = match.groups()
+    base, capacity, unit = EASY522_DEVICE_AREAS[area]
+    if address != base + unit * int(start) or address + width > base + unit * capacity:
+        return False
+    metadata = row.metadata
+    one_dimensional = row.type_code == 128 and metadata['array_trailer_raw'] == [0, 1, 1]
+    if area == 'M':
+        bit = int(start)
+        return (metadata['trailing_fields_raw'] == [0, 0]
+                and row.gvt_retention() is (bit >= EASY522_RETAINED_START)
+                and not bit < EASY522_RETAINED_START < bit + width
+                and ((row.type_code == 1 and width == 1)
+                     or (one_dimensional and metadata['array_descriptor_raw'] == [128, 1, width])))
+    if one_dimensional:
+        _, element, count = metadata['array_descriptor_raw']
+        if element in _D_ARRAY_ELEMENT_BITS:
+            return width == count * _D_ARRAY_ELEMENT_BITS[element]
+    return True
+
+
+def compare_gvt(before, after, allocations):
+    """Only accept verified DWORD changes at independently parsed row offsets."""
+    if len(before) != len(after):
+        return None
+    original = tables.parse(before, 'gvt')
+    current = tables.parse(after, 'gvt')
+    if len(original.rows) != len(current.rows):
+        return None
+    projected = bytearray(before)
+    changes = []
+    for old, new in zip(original.rows, current.rows):
+        if old.name != new.name or old.spans['address_raw'] != new.spans['address_raw']:
+            return None
+        first, last = old.spans['address_raw']
+        if before[first:last] == after[first:last]:
+            continue
+        previous = old.metadata['address_raw']
+        address = new.metadata['address_raw']
+        matches = allocations.get(old.name.casefold(), [])
+        if len(matches) != 1 or matches[0] is None:
+            return None
+        name, compiled_address, width = matches[0]
+        if name != old.name or compiled_address != address or width <= 0:
+            return None
+        device = old.metadata['device_address_text']
+        if device:
+            if not _bound_gvt_allocation_matches(old, device, previous, address, width):
+                return None
+        else:
+            area = _UNBOUND_AREAS.get(old.metadata['flags_raw'])
+            if area is None or not area[0] <= address <= area[1] - width:
+                return None
+            if previous != tables.UNALLOCATED_ADDRESS and not area[0] <= previous < area[1]:
+                return None
+        projected[first:last] = after[first:last]
+        changes.append(dict(name=name, before_address_raw=previous, after_address_raw=address,
+                            bit_length=width, device_address=device))
+    return changes if changes and projected == after else None
+
+
+def compare_fbi(before, after, allocations):
+    """Prove first allocations and address-only moves in the observed FB area."""
+    if len(before) != len(after):
+        return None
+    original = instances.parse(before)['instances']
+    current = instances.parse(after)['instances']
+    if len(original) != len(current):
+        return None
+    projected = bytearray(before)
+    changes = []
+    for old, new in zip(original, current):
+        if old == new:
+            continue
+        name = old['name']
+        if old['record_offset'] != new['record_offset'] or name != new['name']:
+            return None
+        previous, persisted = old['uninterpreted_metadata'], new['uninterpreted_metadata']
+        start, end = _UNBOUND_AREAS[0x101]
+        old_address = previous['address_raw']
+        first_allocation = old_address == tables.UNALLOCATED_ADDRESS and previous['flags_raw'] in (0, 256)
+        existing_allocation = previous['flags_raw'] == 256 and old_address % 16 == 0 and start <= old_address < end
+        if (previous['device_address_text'] or previous['trailing_fields_raw'] != [0, 0]
+                or not (first_allocation or existing_allocation) or persisted['flags_raw'] != 256):
+            return None
+        matches = allocations.get(name.casefold(), ())
+        if len(matches) != 1 or matches[0] is None:
+            return None
+        symbol, address, width = matches[0]
+        if (symbol != name or address != persisted['address_raw'] or width <= 0
+                or address % 16 or not start <= address <= end - width):
+            return None
+        reader = Reader(before, old['record_offset'] + 8, old['record_offset'] + old['record_bytes'])
+        reader.string()  # Name
+        reader.string()  # Initializer
+        position = reader.pos
+        projected[position:position + 8] = after[position:position + 8]
+        changes.append(dict(name=name, type_name=old['data_type'], before_address_raw=old_address,
+                            after_address_raw=address, bit_length=width,
+                            before_flags_raw=previous['flags_raw'], after_flags_raw=persisted['flags_raw']))
+    return changes if changes and projected == after else None

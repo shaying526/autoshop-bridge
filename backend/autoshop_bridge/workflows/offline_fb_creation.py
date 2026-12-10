@@ -1,5 +1,6 @@
 """Closed-project creation with explicit planning and durable recovery evidence."""
 
+import json
 import os
 import stat
 import uuid
@@ -9,10 +10,20 @@ from pathlib import Path
 
 from autoshop_bridge import storage
 from autoshop_bridge.errors import BridgeError, ConflictError
-from autoshop_bridge.formats import fb
+from autoshop_bridge.formats import fb, fc, ladder_network, st, structure, tables
 from autoshop_bridge.projects import inventory, litest_registration
 from autoshop_bridge.projects.offline_guard import error_code, exclusive_project_file, read_locked
 from autoshop_bridge.workflows.offline import _no_links, _outside, _registered, _seal, _verify
+
+_OBJECTS = {
+    litest_registration.PROFILE: ("fb", "comment", ".FB", "81", "7"),
+    litest_registration.ST_PROFILE: ("st", "source", ".ST", "80", "1"),
+    litest_registration.LD_PROFILE: ("ld", "initial_network", ".LD", "1", "1"),
+    litest_registration.LD_FB_PROFILE: ("ld_fb", "initial", ".FB", "45", "7"),
+    litest_registration.FC_PROFILE: ("fc", "source", ".FC", "82", "8"),
+    litest_registration.STRUCTURE_PROFILE: ("stru", "members", ".stru", "31", "3"),
+    litest_registration.GVT_PROFILE: ("gvt", "initial", ".gvt", "30", "3"),
+}
 
 
 def _project(path):
@@ -23,25 +34,31 @@ def _project(path):
     return hcp
 
 
-def _snapshot(hcp, locked):
+def _snapshot(hcp, locked, *, ignored=(), digest_file=None):
     """Hash all regular project files. The HCP/folder bytes use their held handles."""
     root = hcp.parent
     hashes = {}
     for path in sorted(root.rglob("*")):
         _no_links(path)
+        if path in ignored:
+            continue
         if path.is_dir():
             continue
         if not path.is_file():
             raise BridgeError("Unexpected project entry: {}".format(path))
         name = path.relative_to(root).as_posix()
-        raw = locked[name] if name in locked else inventory.bounded_read(path)
-        hashes[name] = storage.sha256(raw)
+        if name in locked:
+            hashes[name] = storage.sha256(locked[name])
+        elif digest_file is not None:
+            hashes[name] = digest_file(path)
+        else:
+            hashes[name] = storage.sha256(inventory.bounded_read(path))
     if len({name.casefold() for name in hashes}) != len(hashes):
         raise BridgeError("Project filenames collide under casefold comparison.")
     return hashes
 
 
-def _candidates(hcp, original, files, name, comment, stamp):
+def _comment_body(comment):
     if not isinstance(comment, str) or any(ord(c) < 32 for c in comment) or "*)" in comment or "(*" in comment:
         raise BridgeError("Provide one line of plain comment text without delimiters.")
     try:
@@ -50,18 +67,140 @@ def _candidates(hcp, original, files, name, comment, stamp):
         raise BridgeError("Invalid UTF-8 comment text.") from exc
     if len(source) > 4096:
         raise BridgeError("Initial FB comment exceeds 4096 UTF-8 bytes.")
-    raw_fb = fb.new_litest(name, source)
-    filename = name + ".FB"
-    if any(Path(path).parent == Path(".") and Path(path).stem.casefold() == name.casefold() for path in files):
+    return source
+
+
+def _candidates(hcp, original, files, name, initial, stamp, profile):
+    kind, _, extension, _, _ = _OBJECTS[profile]
+    if not isinstance(name, str):
+        raise BridgeError("Expected a valid new object name.")
+    actual_name = litest_registration.subprogram_name(name) if kind in ("st", "ld") else name
+    filename = actual_name + extension
+    if any(Path(path).parent == Path(".") and Path(path).stem.casefold() == actual_name.casefold()
+           for path in files):
         raise ConflictError("An existing root file already uses the requested name.")
-    _registered(hcp.parent, original[hcp.name])
-    raw_hcp, raw_folder, row_id = litest_registration.add_litest(
-        original[hcp.name], original["folder.txt"], name, stamp
-    )
-    return {filename: raw_fb, "folder.txt": raw_folder, hcp.name: raw_hcp}, row_id
+    registered = _registered(hcp.parent, original[hcp.name])
+    if kind in ("st", "ld"):
+        if kind == "st" and not isinstance(initial, str):
+            raise BridgeError("Expected a UTF-8 ST initial body.")
+        raw_hcp, raw_folder, row_id, pou_id = litest_registration.add_subprogram(
+            original[hcp.name], original["folder.txt"], name, stamp, ladder=kind == "ld")
+        registration = dict(registration_id=row_id, pou_id=pou_id)
+        if kind == "st":
+            native = st.new_subprogram(initial.encode("utf-8"))
+        elif initial is None:
+            native = ladder_network.new_subprogram()
+        else:
+            if not isinstance(initial, dict) or set(initial) != {"contact", "source"}:
+                raise BridgeError("Initial LD EXECUTE requires an exact contact and source.")
+            row, col = ladder_network.FIRST_EXECUTE_POSITION
+            raw_hcp, reference = litest_registration.add_subprogram_execute(raw_hcp, row_id, row, col, stamp)
+            native, execute = ladder_network.new_subprogram_with_execute(initial["contact"], initial["source"], reference)
+            litest_registration.verify_execute_rows(inventory.registration(raw_hcp), row_id,
+                                                     {reference: (row, col)}, program_type="1")
+            registration["execute"] = execute
+    elif kind == "fc":
+        if not isinstance(initial, str):
+            raise BridgeError("Expected a UTF-8 FC initial body.")
+        raw_hcp, raw_folder, row_id = litest_registration.add_fc(original[hcp.name], original['folder.txt'], name, stamp)
+        native = fc.new_litest(name, initial.encode('utf-8'))
+        observed = fc.parse(native)
+        if (observed.program_name != (name if initial else "") or observed.source.decode('utf-8') != initial
+                or observed.variables or observed.line_table_count):
+            raise BridgeError("New FC candidate did not match the expected name, body and empty interface.")
+        registration = dict(registration_id=row_id)
+    elif kind == "stru":
+        raw_hcp, raw_folder, row_id = litest_registration.add_structure(
+            original[hcp.name], original["folder.txt"], name, stamp)
+        definitions = {Path(relative).stem: inventory.bounded_read(hcp.parent / relative)
+                       for relative, row in registered.items() if row["file_type_raw"] == "31"
+                       and row["program_type_raw"] == "3" and Path(relative).suffix.lower() == ".stru"}
+        native = structure.new_definition(name, initial, definitions)
+        registration = dict(registration_id=row_id, member_count=len(initial))
+    elif kind == 'gvt':
+        if initial is not None:
+            raise BridgeError('Empty global table creation accepts only its name.')
+        raw_hcp, raw_folder, row_id = litest_registration.add_gvt(original[hcp.name], original['folder.txt'], name, stamp)
+        native = tables.new_empty_gvt()
+        default = '变量表.gvt'
+        baseline = registered.get(default)
+        if baseline is None:
+            raise BridgeError('No observed default global table registration.')
+        table = tables.parse(inventory.bounded_read(hcp.parent/default), 'gvt')
+        if table.raw[:table.count_offset] + bytes(4) != native:
+            raise BridgeError('Unobserved default global table header.')
+        registration = dict(registration_id=row_id)
+    elif kind == "ld_fb":
+        if initial is not None:
+            raise BridgeError("Blank LD FB creation accepts only the object name.")
+        raw_hcp, raw_folder, row_id, _ = litest_registration.add_ld_fb(
+            original[hcp.name], original["folder.txt"], name, stamp)
+        native = ladder_network.new_fb(actual_name)
+        registration = dict(registration_id=row_id)
+    else:
+        raw_hcp, raw_folder, row_id, archive_62 = litest_registration.add_litest(
+            original[hcp.name], original["folder.txt"], name, stamp)
+        native = fb.new_litest(name, _comment_body(initial), archive_62=archive_62)
+        registration = dict(registration_id=row_id)
+    return {filename: native, "folder.txt": raw_folder, hcp.name: raw_hcp}, filename, registration
 
 
 def plan(project, name, comment, output):
+    return _plan(project, name, comment, output, litest_registration.PROFILE)
+
+
+def plan_ld_fb(project, name, output):
+    return _plan(project, name, None, output, litest_registration.LD_FB_PROFILE)
+
+
+def plan_gvt(project, name, output):
+    return _plan(project, name, None, output, litest_registration.GVT_PROFILE)
+
+
+def _initial_source(source_file, label):
+    source = ""
+    if source_file is not None:
+        _no_links(source_file)
+        try:
+            source = inventory.bounded_read(storage.regular_file(Path(source_file))).decode("utf-8")
+        except UnicodeError as exc:
+            raise BridgeError("Initial {} does not contain valid UTF-8 text.".format(label)) from exc
+    return source
+
+
+def plan_subprogram(project, name, output, source_file=None):
+    return _plan(project, name, _initial_source(source_file, "ST"), output, litest_registration.ST_PROFILE)
+
+
+def plan_fc(project, name, output, source_file=None):
+    return _plan(project, name, _initial_source(source_file, "FC"), output, litest_registration.FC_PROFILE)
+
+
+def plan_ld_subprogram(project, name, output, execute_source_file=None, execute_contact=None):
+    initial = None
+    if execute_source_file is not None:
+        _no_links(execute_source_file)
+        try:
+            source = inventory.bounded_read(storage.regular_file(Path(execute_source_file))).decode("utf-8")
+        except UnicodeError as exc:
+            raise BridgeError("Initial LD EXECUTE source must be UTF-8.") from exc
+        initial = dict(source=source, contact="M8000" if execute_contact is None else execute_contact)
+    elif execute_contact is not None:
+        raise BridgeError("--execute-contact requires --execute-source-file.")
+    return _plan(project, name, initial, output, litest_registration.LD_PROFILE)
+
+
+def plan_structure(project, name, members_file, output):
+    _no_links(members_file)
+    try:
+        members = json.loads(inventory.bounded_read(storage.regular_file(Path(members_file))).decode("utf-8"))
+    except (UnicodeError, ValueError) as exc:
+        raise BridgeError("Expected a UTF-8 JSON list of initial structure members.") from exc
+    return _plan(project, name, members, output, litest_registration.STRUCTURE_PROFILE)
+
+
+def _plan(project, name, initial, output, profile):
+    kind, initial_key, _, _, _ = _OBJECTS[profile]
     hcp = _project(project)
     folder = hcp.parent / "folder.txt"
     _no_links(folder)
@@ -70,15 +209,20 @@ def plan(project, name, comment, output):
     with exclusive_project_file(hcp) as hcp_handle, exclusive_project_file(folder) as folder_handle:
         original = {hcp.name: read_locked(hcp_handle), folder.name: read_locked(folder_handle)}
         files = _snapshot(hcp, original)
-        candidates, row_id = _candidates(hcp, original, files, name, comment, stamp)
+        candidates, filename, registration = _candidates(hcp, original, files, name, initial, stamp, profile)
         if _snapshot(hcp, original) != files:
-            raise ConflictError("Project changed during LiteST creation preflight.")
+            raise ConflictError("Project changed during object creation preflight.")
         expected = {key: storage.sha256(data) for key, data in candidates.items()}
-        value = _seal(dict(schema=1, profile=litest_registration.PROFILE, project=str(hcp), name=name,
-                           comment=comment, stamp=stamp, files=files, candidates=expected, registration_id=row_id))
+        content = {initial_key: initial}
+        value = _seal(dict(schema=1, profile=profile, project=str(hcp), name=name, stamp=stamp,
+                           files=files, candidates=expected, **content, **registration))
         storage.write_json_new(output, value)
-    return dict(status="offline_fb_ready", plan_file=str(output), plan_sha256=storage.sha256(output.read_bytes()),
-                registration_id=row_id, protected_files=len(files), candidate_sha256=expected)
+    result = dict(status="offline_{}_ready".format(kind), plan_file=str(output),
+                  plan_sha256=storage.sha256(output.read_bytes()), protected_files=len(files),
+                  candidate_sha256=expected, **registration)
+    if kind != "fb":
+        result["actual_name"] = Path(filename).stem
+    return result
 
 
 def _write_existing(stream, data):
@@ -109,22 +253,71 @@ def _observed_files(hcp, candidates, files, handles):
     return states
 
 
-def apply(plan_file, expected_plan_sha256, backup_root):
+def publish_registered_bodies(hcp, candidates, target_types, originals, files, handles, locks, result):
+    """Publish new native bodies before their folder/HCP links on exclusive handles."""
+    attempted = []
+    try:
+        for name in target_types:
+            target = hcp.parent / name
+            storage.write_new(target, candidates[name])
+            handles[name] = locks.enter_context(exclusive_project_file(target))
+            if read_locked(handles[name]) != candidates[name]:
+                raise ConflictError("New native object changed before registration: " + name)
+        for name in ("folder.txt", hcp.name):
+            attempted.append(name)
+            _write_existing(handles[name], candidates[name])
+        current = {name: read_locked(stream) for name, stream in handles.items()}
+        entries = _registered(hcp.parent, current[hcp.name])
+        for name, (file_type, program_type) in target_types.items():
+            entry = entries.get(name, {})
+            if (entry.get("name"), entry.get("file_type_raw"), entry.get("program_type_raw")) != (
+                    Path(name).stem, file_type, program_type):
+                raise ConflictError("Created object registration differs: " + name)
+        if _snapshot(hcp, current) != dict(files, **{name: storage.sha256(raw) for name, raw in candidates.items()}):
+            raise ConflictError("Created object, registration or non-target file readback differs.")
+        result["non_targets_verified"] = True
+    except (OSError, BridgeError) as exc:
+        # Retain newly created objects for a hash-bound recovery instead of deleting them.
+        failures = {}
+        for name in reversed(attempted):
+            try:
+                _write_existing(handles[name], originals[name])
+            except (OSError, BridgeError) as recovery_error:
+                failures[name] = str(recovery_error)
+        result.update(status="stopped", error=str(exc), error_code=error_code(exc), rollback_errors=failures)
+    result["landed"] = _observed_files(hcp, candidates, files, handles)
+    result["pair_verified"] = result["non_targets_verified"] and all(
+        item["state"] == "candidate" for item in result["landed"].values())
+    if result["status"] == "stopped" and any(item["state"] not in ("original", "absent")
+                                             for item in result["landed"].values()):
+        result["status"] = "partial"
+
+
+def apply(plan_file, expected_plan_sha256, backup_root, *, profile=litest_registration.PROFILE):
+    kind, initial, _, file_type, program_type = _OBJECTS[profile]
     _no_links(plan_file)
     plan_file = storage.regular_file(Path(plan_file))
     raw_plan = storage.assert_hash(plan_file, expected_plan_sha256)
     value = storage.read_json(plan_file)
     if plan_file.read_bytes() != raw_plan:
-        raise ConflictError("LiteST creation plan changed during read.")
+        raise ConflictError("Object creation plan changed during read.")
     _verify(value)
-    if (set(value) != {"schema", "profile", "project", "name", "comment", "stamp", "files", "candidates",
-                       "registration_id", "integrity_sha256"} or value["schema"] != 1
-            or value["profile"] != litest_registration.PROFILE or not isinstance(value["project"], str)
+    keys = {"schema", "profile", "project", "name", initial, "stamp", "files", "candidates",
+            "registration_id", "integrity_sha256"}
+    if kind in ("st", "ld"):
+        keys.add("pou_id")
+    if kind == "ld" and value.get(initial) is not None:
+        keys.add("execute")
+    if kind == "stru":
+        keys.add("member_count")
+    if (set(value) != keys or value["schema"] != 1
+            or value["profile"] != profile or not isinstance(value["project"], str)
             or not Path(value["project"]).is_absolute()):
-        raise BridgeError("Unsupported LiteST creation plan.")
+        label = {"stru": "structure", "ld": "LD", "ld_fb": "LD FB"}.get(kind, "LiteST")
+        raise BridgeError("Unsupported {} creation plan.".format(label))
     hcp = _project(value["project"])
     if str(hcp) != value["project"]:
-        raise ConflictError("LiteST creation project path differs.")
+        raise ConflictError("Object creation project path differs.")
     _outside(plan_file, hcp.parent)
     backup_root = _outside(backup_root, hcp.parent)
     folder = hcp.parent / "folder.txt"
@@ -137,59 +330,31 @@ def apply(plan_file, expected_plan_sha256, backup_root):
         original = {name: read_locked(stream) for name, stream in handles.items()}
         files = _snapshot(hcp, original)
         if files != value["files"]:
-            raise ConflictError("Project files differ from the reviewed LiteST creation plan.")
-        candidates, row_id = _candidates(hcp, original, files, value["name"], value["comment"], value["stamp"])
+            raise ConflictError("Project files differ from the reviewed object creation plan.")
+        candidates, filename, registration = _candidates(hcp, original, files, value["name"], value[initial],
+                                                          value["stamp"], profile)
         hashes = {name: storage.sha256(raw) for name, raw in candidates.items()}
-        if hashes != value["candidates"] or row_id != value["registration_id"]:
-            raise ConflictError("Rebuilt LiteST creation candidates differ from the plan.")
-        filename = value["name"] + ".FB"
+        if hashes != value["candidates"] or any(value[key] != content for key, content in registration.items()):
+            raise ConflictError("Rebuilt object creation candidates differ from the plan.")
         target = hcp.parent / filename
-        run = backup_root / ("offline-fb-" + uuid.uuid4().hex)
+        run = backup_root / ("offline-{}-{}".format(kind, uuid.uuid4().hex))
         run.mkdir(parents=True)
-        backups = {name: str(storage.create_backup(hcp.parent / name, raw, run, "offline_litest_create", hashes[name]))
+        reason = {"ld": "offline_ld_create", "ld_fb": "offline_ld_fb_create",
+                  "stru": "offline_structure_create"}.get(kind, "offline_litest_create")
+        backups = {name: str(storage.create_backup(hcp.parent / name, raw, run, reason, hashes[name]))
                    for name, raw in original.items()}
         storage.write_new(run / "plan.json", raw_plan)
         storage.write_json_new(run / "intent.json", dict(project=str(hcp), absent_before=filename,
                               backups=backups, candidate_sha256=hashes, plan_sha256=expected_plan_sha256))
         if _snapshot(hcp, original) != files:
-            raise ConflictError("Project changed while preparing LiteST creation backups.")
+            raise ConflictError("Project changed while preparing object creation backups.")
 
-        result = dict(status="offline_fb_created", project=str(hcp), native_path=str(target),
-                      registration_id=row_id, backup_run=str(run), non_targets_verified=False)
-        attempted = []
-        try:
-            # Publish the body first. The HCP is the last write and remains
-            # exclusively held, so AutoShop cannot load intermediate registration.
-            storage.write_new(target, candidates[filename])
-            handles[filename] = locks.enter_context(exclusive_project_file(target))
-            if read_locked(handles[filename]) != candidates[filename]:
-                raise ConflictError("New native FB changed before registration.")
-            for name in (folder.name, hcp.name):
-                attempted.append(name)
-                _write_existing(handles[name], candidates[name])
-            current = {name: read_locked(stream) for name, stream in handles.items()}
-            registered = _registered(hcp.parent, current[hcp.name])
-            if (registered[filename]["name"] != value["name"] or registered[filename]["file_type_raw"] != "81"
-                    or _snapshot(hcp, current) != dict(files, **hashes)):
-                raise ConflictError("Created FB, registration or non-target file readback differs.")
-            result["non_targets_verified"] = True
-        except (OSError, BridgeError) as exc:
-            # Restore only files on our still-exclusive handles. If a newly
-            # created FB exists, leave it visible in the receipt for recovery.
-            failures = {}
-            for name in reversed(attempted):
-                try:
-                    _write_existing(handles[name], original[name])
-                except (OSError, BridgeError) as recovery_error:
-                    failures[name] = str(recovery_error)
-            result.update(status="stopped", error=str(exc), error_code=error_code(exc),
-                          rollback_errors=failures)
-        result["landed"] = _observed_files(hcp, candidates, files, handles)
-        result["pair_verified"] = result["non_targets_verified"] and all(
-            item["state"] == "candidate" for item in result["landed"].values())
-        if result["status"] == "stopped" and any(item["state"] not in ("original", "absent")
-                                                 for item in result["landed"].values()):
-            result["status"] = "partial"
+        result = dict(status="offline_{}_created".format(kind), project=str(hcp),
+                      native_path=str(target), backup_run=str(run), non_targets_verified=False, **registration)
+        if kind != "fb":
+            result["actual_name"] = target.stem
+        publish_registered_bodies(hcp, candidates, {filename: (file_type, program_type)}, original, files,
+                                  handles, locks, result)
         try:
             receipt = run / "receipt.json"
             storage.write_json_new(receipt, result)

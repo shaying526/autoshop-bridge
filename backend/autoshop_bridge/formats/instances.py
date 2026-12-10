@@ -108,3 +108,30 @@ def parse(raw):
     if len(candidates) != 1:
         raise BridgeError("Unsupported/ambiguous FBI instance-record segment.")
     return candidates[0]
+
+
+def observed_unallocated_save_flags(candidate, saved, *, initialized_from_default=()):
+    """Check only the observed V4.12 flag refresh against the reviewed candidate.
+
+    Callers may name a row whose originally empty initializer was explicitly
+    edited and verified separately. Other nonempty initializers are ineligible.
+    """
+    if len(candidate) != len(saved) or candidate == saved:
+        return []
+    comparison = bytearray(candidate)
+    refreshed = []
+    for row in parse(candidate)["instances"]:
+        metadata = row["uninterpreted_metadata"]
+        if (metadata != dict(flags_raw=0, address_raw=0xFFFFFFFF, device_address_text="",
+                             trailing_fields_raw=[0, 0])
+                or (row["initial_value_raw"] and row["name"] not in initialized_from_default)):
+            continue
+        start = row["record_offset"]
+        reader = Reader(candidate, start, start + row["record_bytes"])
+        reader.take(8)
+        reader.string()
+        reader.string()
+        if struct.unpack_from("<I", saved, reader.pos)[0] == 0x100:
+            struct.pack_into("<I", comparison, reader.pos, 0x100)
+            refreshed.append(row["name"])
+    return refreshed if comparison == saved else []

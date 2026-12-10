@@ -72,8 +72,10 @@ def native_file(path: Path) -> Path:
     return resolved
 
 
-def writable_target(path: Path) -> Path:
-    resolved = native_file(path)
+def writable_target(path: Path, *, allow_ld=False, allow_modbus_tcp=False) -> Path:
+    extra_target = ((allow_ld and path.suffix.lower() == ".ld")
+                    or (allow_modbus_tcp and path.name.casefold() == "tcpmodbusconfig.cfg"))
+    resolved = regular_file(path) if extra_target else native_file(path)
     info = resolved.stat()
     if info.st_nlink > 1:
         raise BridgeError("Refusing to replace a file with multiple hard links.")
@@ -150,6 +152,9 @@ def replace_verified(
     backup_root: Optional[Path],
     reason: str,
     validate_context=None,
+    *,
+    allow_modbus_tcp=False,
+    validate_staged=None,
 ) -> dict:
     """Backup first, stage on the same filesystem, recheck, then replace.
 
@@ -158,7 +163,7 @@ def replace_verified(
     editor reload behavior requires separate verification. No project
     transaction or power-loss durability guarantee is made.
     """
-    target = writable_target(target)
+    target = writable_target(target, allow_modbus_tcp=allow_modbus_tcp)
     with target_lock(target):
         original = assert_hash(target, expected)
         if validate_context is not None:
@@ -179,10 +184,12 @@ def replace_verified(
             if staged.read_bytes() != data:
                 raise BridgeError("Staged file failed verification.")
             os.chmod(staged, stat.S_IMODE(target.stat().st_mode))
-            writable_target(target)
+            writable_target(target, allow_modbus_tcp=allow_modbus_tcp)
             assert_hash(target, expected)
             if validate_context is not None:
                 validate_context()
+            if validate_staged is not None:
+                validate_staged(staged, backup)
             os.replace(str(staged), str(target))
             staged = None
             if target.read_bytes() != data:
