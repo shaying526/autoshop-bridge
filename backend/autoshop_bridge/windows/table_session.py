@@ -534,6 +534,12 @@ class WindowsTableSession(WindowsSession):
         except BridgeError as exc:
             if self.kind != "gvt" or getattr(self, "_gvt_root_preparing", False):
                 raise
+            if getattr(self, '_gvt_rename_readback', False) and _GVT_MONITOR_ORDER_MARKER in str(exc):
+                report = self.accessible('grid_gvt_rename_roots', self.variable_grid())
+                if not report.get('stable_two_pass') or report.get('scope') != 'physical_gvt_rename_roots':
+                    raise BridgeError('GVT rename requires complete stable physical rows.')
+                self.last_gvt_rename_readback = {key: value for key, value in report.items() if key != 'rows'}
+                return report['rows']
             move_readback = self._gvt_move_frame_action(self.dirty()) if getattr(self, '_gvt_move_readback', None) else None
             if _GVT_STALE_NUMBER_MARKER in str(exc):
                 try:
@@ -563,6 +569,16 @@ class WindowsTableSession(WindowsSession):
             return self._prepare_gvt_read_roots(inventory, context)
 
     @contextmanager
+    def gvt_rename_readback(self):
+        previous = getattr(self, '_gvt_rename_readback', False)
+        self._gvt_rename_readback = True
+        self.last_gvt_rename_readback = None
+        try:
+            yield
+        finally:
+            self._gvt_rename_readback = previous
+
+    @contextmanager
     def gvt_move_readback(self, *, after_save=False):
         previous = getattr(self, '_gvt_move_readback', None)
         self._gvt_move_readback = 'saved' if after_save else 'editing'
@@ -578,6 +594,16 @@ class WindowsTableSession(WindowsSession):
         if not dirty and mode == 'saved':
             return 'grid_after_gvt_move_save'
         return None
+
+    @contextmanager
+    def gvt_move_removal(self, row):
+        previous = getattr(self, '_gvt_move_removed_fields', None)
+        self._gvt_move_removed_fields = [row[key] for key in
+            ('row', 'name', 'data_type', 'initial_raw', 'initial_value', 'retention', 'network', 'comment')]
+        try:
+            yield
+        finally:
+            self._gvt_move_removed_fields = previous
 
     def _read_gvt_move_roots(self):
         rows, _, _ = self._read_gvt_frame_pair()
@@ -779,8 +805,9 @@ class WindowsTableSession(WindowsSession):
         cells = {(cell[0], cell[1]): cell[4] for cell in frame["observed_cells"]}
         expected_differences = set()
         physical_rows = {record["physical_row"] for record in roots.values()}
+        removed_alias = frame["grid"]["metadata"].get("removed_move_alias")
         for compact in range(1, len(roots) + 1):
-            if compact in physical_rows:
+            if compact in physical_rows or (removed_alias and compact == removed_alias[1]):
                 continue
             if (compact, 1) not in cells:
                 raise BridgeError("Incomplete GVT compact field observations.")
@@ -838,18 +865,30 @@ class WindowsTableSession(WindowsSession):
                       process_identity=copy.deepcopy(identity), native_source_baseline=copy.deepcopy(baseline["states"]))
         self.last_read_frame_verification = record
         edits = getattr(self, "_gvt_field_edits", {})
-        action = "grid_after_field_edit" if edits else self._gvt_move_frame_action(context['dirty']) or "grid_hybrid_frame"
+        move_action = self._gvt_move_frame_action(context['dirty'])
+        if edits:
+            action = move_action + "_field_edit" if move_action else "grid_after_field_edit"
+        else:
+            action = move_action or "grid_hybrid_frame"
+        removed = getattr(self, '_gvt_move_removed_fields', None)
+        options = {'removed_fields': removed} if move_action and removed else {}
         frames, elapsed = [], 0
         try:
             for _ in range(2):
                 self._gvt_prepare_guard(identity, baseline, handles, context["dirty"])
-                value = self.accessible(action, self.variable_grid())
+                value = self.accessible(action, self.variable_grid(), **options)
                 self._gvt_prepare_guard(identity, baseline, handles, context["dirty"])
                 frames.append(self._gvt_hybrid_frame(value)); elapsed += value["elapsed_ms"]
                 record["completed_frames"] += 1
             if frames[0] != frames[1]:
                 raise BridgeError("Complete GVT hybrid observations changed between the two bounded frames.")
             frame = frames[1]
+            if frame["grid"] is not None:
+                alias = frame["grid"]["metadata"].get("removed_move_alias")
+                if alias is not None:
+                    if not options or alias != [removed[1], int(removed[0])]:
+                        raise BridgeError("GVT removed-root cache differs from the authenticated move source.")
+                    record["removed_move_alias"] = alias
             readbacks = self._verify_field_readbacks(frame, edits) if edits else {}
             if readbacks:
                 record["field_readbacks"] = readbacks
@@ -936,6 +975,7 @@ class WindowsTableSession(WindowsSession):
 
     def select_cell_for_edit(self, grid, variable, field, expected):
         """Select one GVT cell from a one-use complete UI frame checkpoint."""
+        self.last_cell_checkpoint_selection = None
         if self.kind != "gvt":
             return super().select_cell_for_edit(grid, variable, field, expected)
         if getattr(self, "_large_gvt_edit", None) is not None:
@@ -951,6 +991,39 @@ class WindowsTableSession(WindowsSession):
         return self._select_gvt_checkpoint(grid, cached["context"], "actual_complete_frame_cell_checkpoint",
                                            cached["frame_sha256"],
                                            lambda: self._gvt_cell_checkpoint(cached["frame"], variable, field, expected))
+
+    def commit_multiline_comment(self, grid, control, variable, value):
+        selection = getattr(self, 'last_cell_checkpoint_selection', None)
+        if self.kind != 'gvt' or selection is None:
+            return super().commit_multiline_comment(grid, control, variable, value)
+        checkpoint = selection['checkpoint']
+        if (selection['status'] != 'selection_verified' or checkpoint['variable'] != variable
+                or checkpoint['column_index'] != _GVT_PHYSICAL_COLUMNS.index(GLOBAL_COLUMNS['comment'])
+                or checkpoint['source_row'] != checkpoint['display_row'] or checkpoint['spare']):
+            raise BridgeError('GVT multiline comment has no verified declaration root.')
+
+        def check_editor():
+            if (self.variable_grid() != grid or self.window_pid(control) != self.pid
+                    or not self.user.IsChild(grid, control) or not self.user.IsWindowVisible(control)
+                    or self.control_text(control) != value
+                    or self.window_message(self.user.GetParent(self.program_window), 0x0229) != self.program_window):
+                raise BridgeError('GVT comment control or pending text changed before commit.')
+
+        for field in ('name', 'data_type', 'retention', 'network', 'device_address'):
+            column = _GVT_PHYSICAL_COLUMNS.index(GLOBAL_COLUMNS[field])
+            focus = dict(checkpoint, column_index=column, expected=checkpoint['expected_display_row'][column])
+            check_editor()
+            observed = self.accessible('grid_cell_step', grid, step='observe', **focus)
+            if observed['stop']:
+                raise BridgeError('GVT multiline comment lost its verified declaration root before commit.')
+            if not observed['visible_observed'] or observed['selection_verified']:
+                continue
+            check_editor()
+            clicked = self.accessible('grid_cell_step', grid, step='select_once', **focus)
+            if clicked['stop'] or not clicked['selection_dispatched_once']:
+                raise BridgeError('GVT multiline comment focus change did not dispatch once.')
+            return
+        raise BridgeError('GVT multiline comment has no visible focus target in the same declaration.')
 
     def _select_gvt_checkpoint(self, grid, context, source, frame_sha256, checkpoint_builder):
         identity, baseline, handles = context["identity"], context["baseline"], context["handles"]

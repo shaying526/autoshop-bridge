@@ -35,6 +35,12 @@ V4.12.0.3 的 `insert_network` 可在已识别的独立 LD 和梯形图 FB 中�
 
 删除连续空网或仅有标题注释的网络用 `delete`，按原编号给 `first` 和 `last`。V4.12.0.3 编辑器模式逐网核对缓冲，再显式保存。[删除网络](references/ladder-writing.md#删除空网络或注释网络)
 
+## 维护软元件注释
+
+工程保存并关闭后，用 `device-comments-read --project <HCP>` 读取软元件表，可用 `--address X10` 或 `--address D570` 精确筛选。V4.12.0.3 Easy522 的普通 D、M 地址和八进制 X、Y 地址可批量新增、改写或清空注释。按回读的旧值预检，再用计划 SHA-256 应用，回执给出唯一备份及完整磁盘核对结果。[软元件注释](references/data-editing.md#软元件注释)
+
+工程已打开时，可用 `device-comments-editor-read` 按地址核对原生软元件表。用同一 JSON 请求执行 `device-comments-editor-edit --dry-run` 预检，再显式 `--save`。编辑器需要同进程的登记基线和当前 `VarList.gdt` 哈希。[编辑器软元件注释](references/data-editing.md#在编辑器中维护软元件注释)
+
 ## 读取和导入 Modbus TCP 映射
 
 配置交接用 `modbus-tcp-review` 生成保留原行号和摘要的 CSV，并获取整份配置的绑定、范围与轮询审查结果。[审查清单](references/capabilities.md#导出配置审查清单)
@@ -45,6 +51,10 @@ V4.12.0.3 的 `insert_network` 可在已识别的独立 LD 和梯形图 FB 中�
 
 工程保存关闭后，用 `modbus-tcp-read` 或 `modbus-tcp-diff` 确认连接和本地地址。`modbus-tcp-import-plan` 可在源连接内用 `--local` 按唯一的本地操作数选行，重复命中时按回执中的原始 `--row` 明确选择。导入符号时核对目标工程的类型、完整宽度和分配地址。用 `modbus-tcp-connection-plan/apply` 维护连接，用 `modbus-tcp-edit-plan/apply` 维护现有映射。通过预检再应用，重开核对并离线编译。恢复时使用本次写入的唯一备份和当前配置摘要。[命令及支持范围](references/capabilities.md#modbus-tcp-配置)
 
+对已打开的 V4.12.0.3 工程，用 `modbus-tcp-editor-read` 读取指定连接的实际映射网格。按读回的整文件与行摘要，用 `modbus-tcp-editor-edit --dry-run` 预检，用 `--save` 显式保存并核对磁盘。已有行可修改 `function_code`，也可用 `trigger` 或 `cycle_ms` 切换轮询方式。需要同一进程的工程登记基线。[打开态映射](references/capabilities.md#在已打开工程中维护映射)
+
+打开态的 IPv4、端口、超时和使能控制元件用 `modbus-tcp-editor-connection-read/edit`。读取连接属性后，按整文件与连接摘要预检，显式保存前会备份并核对缓冲。[打开态连接属性](references/capabilities.md#在已打开工程中维护连接属性)
+
 评审两个版本时，查看 `parameter_changes` 和 `mapping_changes` 的前后值。行配对要求本地操作数在两边都唯一，重复候选由 `ambiguous_local_operands` 列出。
 
 选行导入时可用 `--target-local 源行号=目标操作数` 调整同一 D 或 M 区内的地址，或选择目标工程中类型相同的变量。用读取时的原始源行号，预检按目标完整范围检查冲突。
@@ -53,7 +63,7 @@ V4.12.0.3 的 `insert_network` 可在已识别的独立 LD 和梯形图 FB 中�
 
 V4.12.0.3 Easy522 若 HCP 已有 Modbus TCP 登记但配置文件缺失，在确认应从空配置开始后，可用 `modbus-tcp-connection-plan --initialize-missing` 预检创建首条连接。现有零连接配置用普通连接预检。若需要找回原有映射，应使用原配置备份。[首份配置用法](references/capabilities.md#初始化缺失配置)
 
-事件触发可用 M 位、显式 D 位、已识别的全局 BOOL、结构成员或一维全局 BOOL 数组单点。读取看 `polling.trigger_binding`，跨工程预检同时核对 `target_trigger_binding`。默认保留原条件，也可用 `--target-trigger 源行号=目标操作数` 指定目标事件触发。周期映射继续按毫秒维护。[数组触发与使能](references/capabilities.md#bool-数组单点触发和使能)
+事件触发可用 M 位、显式 D 位、已识别的全局 BOOL、结构成员或一维全局 BOOL 数组单点。读取看 `polling.trigger_binding`，用 `--target-trigger 源行号=目标操作数` 显式改接目标，预检同时核对 `target_trigger_binding`。V4.12.0.3 Easy522 的事件触发和连接使能均支持已编译的嵌套 BOOL 成员。[嵌套成员用法](references/capabilities.md#嵌套-bool-触发和连接使能)
 
 一层全局结构的标量成员使用完整名称，如 `Station.Command`。预检需读取登记 GVT、STRU 和正常编译生成的地址清单。成员回执含根地址、偏移和映射范围。[结构成员示例](references/capabilities.md#全局结构的标量成员)
 
@@ -114,7 +124,7 @@ V4.12.0.3 的命名全局变量表使用 `offline-gvt-plan/create` 或 `object-p
 
 需要编译时，在已打开且状态干净的 AutoShop V4.12.0.3 会话中用 `compile-run`。核对本次工程登记、PID 和源码基线。已识别的编译面板可返回完成时间和错误总数。变量地址分配提前停止时，回执返回失败阶段和错误数。已识别的 GVT 缺失类型错误可通过声明名定位。快速编译的派发和完成同秒时，需由稳定面板及同秒更新的编译产物共同确认。其他布局以原生诊断及截图为准。[编译用法和跳转](references/capabilities.md#全部编译与诊断取证)
 
-Easy522 首次编译回写 GVT 或 FBI 分配字段时，查看 `verified_gvt_allocation_changes`、`verified_fbi_allocation_changes` 和 `source_file_deltas`。MAIN、普通 LD 和 LD 型 FB 的已验证连接编号变化，以及独立 LD 活动行缓存重建，记录在 `verified_ladder_order_changes`。编译变量标识记录在 `verified_registered_compile_metadata`。这些都要求本次编译证据和工程复核通过。
+Easy522 编译回写分配字段时，查看 `verified_gvt_allocation_changes`、`verified_fbi_allocation_changes` 和 `source_file_deltas`。GVT 中符合已识别布局的标量、数组或结构体在保持区与非保持区之间重新分配时，逐条记录 `retention_area_reallocation: true`。MAIN、普通 LD 和 LD 型 FB 的已验证连接编号变化，以及独立 LD 活动行缓存重建，记录在 `verified_ladder_order_changes`。编译变量标识记录在 `verified_registered_compile_metadata`。这些都要求本次编译证据和工程复核通过。
 
 正文清单保存完成后，可在同一干净会话内凭原批准计划和成功回执执行编译。保留原闭态登记基线及保存备份。[保存回执接续编译](references/capabilities.md#从正文保存回执继续编译)
 
@@ -164,7 +174,7 @@ V4.12.0.3 的普通 LD 和梯形图 FB 已有空网可用 `insert_execute` 插�
 
 同一命令也支持 Easy522 的 `INT`、`DINT`、`REAL` 标量及一维数组绑定 D 区，`BOOL` 标量及一维数组绑定 M 区。两区各自核算占用及与已识别 Modbus 行的共享范围。[标量和数组绑定](references/data-editing.md#已有标量和一维数组绑定-d-或-m-区)
 
-已有 GVT 变量可用 `set name` 原位改名，保留顺序、分配地址及原字段。闭态使用 `offline-*`，可将明确指定的 LiteST 正文修改放在同一批。编辑器使用 `table-editor-edit` 和闭态登记基线，显式 `--save` 落盘。另核对 ST、LD、Modbus 等引用。[全局变量原位改名](references/data-editing.md#已有-gvt-全局变量原位改名)
+已有 GVT 变量可用 `set name` 原位改名，覆盖已验的标量、BOOL 一维数组、D 区绑定的扁平 INT 结构根及含 INT 数组成员的未绑定结构根。闭态使用 `offline-*`，可同批更新已登记正文与已有默认监视组。编辑器使用 `table-editor-edit` 和闭态登记基线，显式 `--save` 并核对分配地址。另核对 ST、LD、Modbus 等引用。[全局变量原位改名](references/data-editing.md#已有-gvt-全局变量原位改名)
 
 活动 GVT、结构体成员表、FB／FC 声明或全局 FBI 有未保存更改时，用 `table-editor-diff` 对照两次稳定读回的草稿和保存的原生声明，检查字段、增删行、顺序及未核对项。GVT 一维、二维 `INT` 数组的显式初值可按下标核对。[声明草稿对照](references/data-editing.md#对照变量表草稿和磁盘)
 
@@ -185,6 +195,10 @@ V4.12.0.3 Easy522 中，已有 D 区绑定的 `INT`、`DINT`、`REAL` 标量或�
 结构体内已有成员可用 `set data_type` 原位改型，保留成员名、注释和顺序。支持常用标量和同元素的一维数组长度修改。编辑器显式保存，文件直改按关闭工程流程执行，重开编译后核对引用和地址。[成员改型](references/data-editing.md#结构体成员原位改型)
 
 已打开 V4.12.0.3 的 GVT 时，可用 `table-editor-read` 完整读取，并通过 `table-editor-edit` 预检和显式保存已有变量的注释、受支持的标量初值及掉电保持。保持变化可使 AutoShop 清空目标的分配地址。定位、保存回执和重开回读见[全局变量表编辑器](references/data-editing.md#新版全局变量表的编辑器读取及注释)。
+
+GVT 的 `move` 可在展开监视区移动标量，也可移动符合条件的一维 `INT` 数组根和结构体根。Easy522 的扁平 `INT` 结构根可保留 D 区绑定及其掉电保持属性，预检回显首末地址、位长和保持状态。复杂根逐项预检，通过 AutoShop 类型控件保留默认空初值。保存时对比原生记录与同名 CSV 监视块。[换序用法](references/data-editing.md#指定位置插入或移动-gvt-声明)
+
+闭态 GVT 定点插入或换序遇到已有同名监视 CSV 时，重新导出工作区，并用 `offline-check` 的 `gvt_monitor_changes` 核对配对文件和计划哈希。正常配对的监视块随根声明保留。若已见空旧行可以按准确现名恢复，查看 `recovered_roots`。其他失配在预检停止。[闭态用法](references/offline-editing.md#gvt-指定位置插入和换序)
 
 V4.12.0.3 的全局 FB 实例可用 `instances-editor-initial-read` 读取直接成员，再用 `instances-editor-edit --dry-run` 预检。已验 BOOL 和 INT 当前值以及显式保存。需要写入时使准确的 AutoShop 窗口处于前台，并使用原生哈希和唯一备份目录。[FB 实例初值](references/data-editing.md#新版-fb-实例成员初值)
 
@@ -264,7 +278,7 @@ s26历史本地修订`2026-10-31.s26 / CLI1.03`补齐BYTE/IP四宿主两模式�
 
 s25历史本地修订`2026-10-31.s25 / CLI1.03`，ARRAY限定原生验收已完成；最终软件校验结果以本次包外交付回执为准，资源数量及完整性以实际manifest和check_bundle为准。实际安装/公开仍s24，本轮不安装或更新云端。沿既有offline、editor-variables与table-editor-edit使用准确`INT[3]`、`INT[3,2]`、`STRING<20>[2,3]`及已登记结构`TypeName[2]`等文本；默认初值为null，结构成员不带类别/初值。四宿主16组正常保存配对、42条新增记录已整文件exact，两模式空/非空保存及完整持久回读已有证据；限定新后台、正常界面及最终恢复分别编译0错误、关工程并通过45秒/事件审计，67原件/59源码已恢复核对。GVT原公共9项批超时与限定续作仍分开记录，历史vsflex/MFC故障不抹去，不宣称根因已修。调用及本机适用范围见[ARRAY开发调用](references/data-editing.md#array新增开发)与[分阶段证据](references/validation.md)。旧安装不能通过修改清单取得这些能力。
 
-结构成员正规改名按[改名工作流](references/structure-renaming.md)：table-check支持field=name；table-apply或structure-rename-plan/apply同步已知关联初始化成员键。正文引用由调用者另行修改，旧引用不阻断改名。
+结构成员用 `set name` 原位改名。已打开工程可用 `table-editor-edit` 预检并显式保存。若预检列出需同步的关联初始化键，关闭工程后用 `structure-rename-plan/apply` 一并写入。另行修改业务正文引用。[结构成员改名](references/structure-renaming.md)
 
 FBI已有实例的名称、注释和初值走[既有实例编辑](references/data-editing.md#fbi已有实例编辑)：文件模式修改完整原生字符串；编辑器初值明确指定工具箱成员路径，先读取真实成员旧值。文件模式不改引用，正常IDE改名可能自动保存引用，按结果清单核对。
 
@@ -298,12 +312,14 @@ python -B $bridge project-summary --project $project --limit 20
 
 1. 先有界工程摘要；需要定义/引用时用`code-context`，按需导出和读片段，避免把整工程或窗口整表倾倒到上下文。已保存内容优先文件读取，磁盘不包含未保存缓冲。
    梯形图程序/FB读取用[梯形图读取脚本](references/ladder-reading.md)。已知文件绝对路径可直接读，不依赖 HCP。先看摘要，再分页读取指定网络、引脚、连接和 FB 变量。已登记的梯形图 FB 可按[网络写入说明](references/ladder-writing.md)在末尾追加受支持的常开触点与 `MC_ResetFollowingError`。文件方式要求关闭整个工程，编辑器方式要求干净的活动标签和显式保存。
-2. 选择模式。工程已关闭，需要正文增删行、空FB首变量、内部/全局FB实例、GVT结构根声明或已有非空STRU命名结构成员时，读[离线开发](references/offline-editing.md)，使用独立offline系列；方法一库/LD示例另见[变量和表](references/data-editing.md)，先核对本包版本。不要沿用旧build/apply的同LF限制或放宽未知行字段。方法二通过编辑器修改，可自动打开/切换目标标签；默认只改缓冲，显式`--save`才保存。不要先文件写入再用旧窗口/旧基线同步。
+2. 选择模式。工程已关闭时，用 `offline-export/check/build/apply` 修改已登记的 ST、LiteST FB 或 FC，按程序需要增删正文行。新建 ST 子程序或 FC 可以直接提交 UTF-8 初始正文。具体命令及各原生布局资格见[离线开发](references/offline-editing.md)。工程打开时可通过编辑器操作，默认更新缓冲，显式 `--save` 才保存。保存或文件写入后重新读取当前基线。
 3. 正文任务按[正文编辑](references/source-editing.md)导出、核对基线、制作唯一原文补丁、预检并调用既有写入器。变量/表/实例新增修改改读[变量和表](references/data-editing.md)；明确删除改读[声明删除](references/declaration-editing.md)，使用独立declarations-read/editor-declarations-delete或offline入口，不向旧清单塞入delete。删除不查引用、不级联，语义交编译，完整性保护仍保留。不要把变量声明塞进正文或编辑只读快照。
 4. 逐条检查退出码及JSON状态后再继续。备份成功、当前原文/哈希和完整回读不能省。保存后重新导出用于后续修改；同一工程/会话串行执行。
 5. 分别报告缓冲更新、原生保存、回读、用户编译反馈和业务行为验证。只读或本地候选任务完成后，不额外写入/保存。
 
 离线开发先export冻结直接HCP和依赖，再check/build，使用返回的plan摘要apply；所有备份先于首写，完整回读后由用户重开并编译。不要自动关闭用户工程。HCP占用时，已有正文可沿原registration-capture及editor-read/sync的--registration-receipt路径；声明/创建等改读[独立项目登记基线](references/project-registration.md)，按已支持CLI显式绑定。两种凭据不混用、不默认信任旧HCPP，保存后旧文件基线失效，捕获命令本身不关开工程。
+
+变量及接口评审可用 `declarations-review` 导出 CSV，填写选定行的 `proposal` 后用 `declarations-review-check` 预检并生成标准离线变更清单。详见[变量与接口评审](references/offline-editing.md#导出及评审变量与接口清单)。
 
 常用只读调用：
 
@@ -319,7 +335,7 @@ python -B $bridge source-read "$artifacts/calc-work" --start 1 --limit 20
 ## 必须停止的情况
 
 - 退出非0、`blocked`、目标/PID歧义、未知格式/布局、未保存用户内容、磁盘与缓冲基线不同、备份失败、模态提示或结果不确定：停止依赖写入。先保存诊断摘要/备份路径、只读核对当前状态，再决定恢复或请求用户处理；不盲目重放写入、不保存旧窗口、不假定回滚。
-- 旧文件入口发现行数变化或FB/FC行记录滞后，不能手补元数据；关闭工程后的ST/FB按离线参考检查已实现profile。s22的offline FC仅接受正文/行表匹配且三个未知行字段全零的输入，写正文时保留完整旧行表，输出可能滞后，不能制造新LF行表或直接续写旧工作目录。未知值按具体行/字段/值报告，不清零绕过；详见[FC说明](references/data-editing.md)。嵌套/值初始化等范围另列，单程序上限1000行（LF数+1，含空行）。
+- 闭态正文预检遇到未知原生行表字段时，报告对象、字段和实际布局。按[离线正文说明](references/offline-editing.md)处理各宿主的行表。AutoShop 重开保存后重新采集磁盘基线。单程序上限为 1000 行，含空行。
 - 默认 `scan` 识别 LD。用独立读取入口查询图元和连线，按[梯形图写入](references/ladder-writing.md)选择已验操作。含内嵌 ST 的整图复制会被拒绝，磁盘正文及当前物化控件各有读取入口。系统变量保持只读。报告实际编译时间和证据来源。PLC 下载、启停和强制 IO 在工具范围之外。
 
 ## 结果交付

@@ -277,7 +277,7 @@ class NormalDeleteDriver:
             raise BridgeError("Cannot enumerate declaration context windows.")
         return found
 
-    def delete_row(self, name, before):
+    def delete_row(self, name, before, *, before_dispatch=None):
         self.validate(prepare=True)
         a = self.a
         if a.grid() != before:
@@ -293,6 +293,8 @@ class NormalDeleteDriver:
         if a.grid() != before:
             raise BridgeError("Selecting declaration altered the grid.")
         popup = open_declaration_row_menu(a, grid, self._owned_popups)
+        if before_dispatch:
+            before_dispatch()
         a.post(popup, 0x100, ord("L"))
         a.post(popup, 0x101, ord("L"))
         desired = _remaining(before, name)

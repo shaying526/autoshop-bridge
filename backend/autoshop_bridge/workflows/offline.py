@@ -1,9 +1,9 @@
 """Explicit disk-only project workspace workflow; no public service integration.
 
-Only existing registered targets are eligible. HCPP never establishes write
-authority. Every batch retains an exclusive HCP handle and backs up every
-baseline file before its first replacement. Multi-file writes are not atomic;
-partial progress and retained backups are returned for explicit recovery.
+Existing registered targets and their qualified GVT monitor companions are
+eligible. HCPP never establishes write authority. Every batch retains an
+exclusive HCP handle and backs up every baseline file before replacement.
+The receipt records multi-file progress and backups for explicit recovery.
 """
 
 import os
@@ -17,7 +17,7 @@ from pathlib import Path
 
 from autoshop_bridge.errors import BridgeError, ConflictError, FormatRejection
 from autoshop_bridge import storage
-from autoshop_bridge.formats import fb, fc, st, tables, instances, declaration_delete
+from autoshop_bridge.formats import fb, fc, st, tables, instances, declaration_delete, gvt_monitor
 from autoshop_bridge.formats.offline_source import (
     ST_FOLD_ROWS_V1, FB_PRESERVE_ROWS_V1, rebuild_fold_row_st, rebuild_preserved_row_fb,
     FC_ZERO_ROWS_V1, rebuild_zero_row_fc,
@@ -124,8 +124,25 @@ def _nonfile_registration(hcp_bytes):
             for node in inventory.registration(hcp_bytes).findall("file") if not node.findtext("FileName")]
 
 
-def _names(project, hcp_name, registered):
-    names = {name for name, row in registered.items() if row["state"] == "present"} | {hcp_name}
+def _gvt_monitor_files(project, registered):
+    companions = {}
+    registered_names = {name.casefold() for name in registered}
+    for name, row in registered.items():
+        if row["state"] != "present" or Path(name).suffix.lower() != ".gvt":
+            continue
+        companion = Path(name).with_suffix(".csv").as_posix()
+        if companion.casefold() in registered_names:
+            continue  # Separately registered files retain their own authority.
+        path = project / companion
+        _no_links(path)
+        if path.exists():
+            _member(project, companion)
+            companions[name] = companion
+    return companions
+
+
+def _names(project, hcp_name, registered, companions=()):
+    names = {name for name, row in registered.items() if row["state"] == "present"} | {hcp_name} | set(companions)
     # Also protect unregistered native files; none become write-authorized.
     for path in project.rglob("*"):
         _no_links(path)
@@ -147,7 +164,10 @@ def _assert_baseline(manifest, expected=None, locked_hcp=None):
             or sorted(name for name, row in registered.items() if row["state"] == "missing_config") != manifest["declared_missing"]):
         raise ConflictError("Nonfile registration or missing-config state changed.")
     expected = expected or manifest["hashes"]
-    if _names(project, hcp_name, registered) != sorted(expected):
+    companions = manifest.get("gvt_monitor_companions")
+    if companions is not None and _gvt_monitor_files(project, registered) != companions:
+        raise ConflictError("GVT monitor companion file set changed.")
+    if _names(project, hcp_name, registered, (companions or {}).values()) != sorted(expected):
         raise ConflictError("Protected native file set changed.")
     result = {}
     for name, digest in expected.items():
@@ -179,10 +199,12 @@ def export(project, workspace, system_definitions_dir=None):
             raise OfflineProjectUnavailable("requires_close_entire_project: HCP is shared/locked; close the entire selected project, not only its document tabs.", winerror=exc.winerror) from exc
         raise
     registered = _registered(directory, raw)
-    names = _names(directory, hcp.name, registered)
+    companions = _gvt_monitor_files(directory, registered)
+    names = _names(directory, hcp.name, registered, companions.values())
     blobs = {name: raw if name == hcp.name else inventory.bounded_read(_member(directory, name)) for name in names}
     manifest = dict(schema=1, project=str(directory), hcp=hcp.name,
                     registration_source="direct_hcp", registered=registered,
+                    gvt_monitor_companions=companions,
                     excluded_nonfile_registration=_nonfile_registration(raw),
                     declared_missing=sorted(name for name, row in registered.items() if row["state"] == "missing_config"),
                     hashes={name: storage.sha256(data) for name, data in blobs.items()}, originals={})
@@ -249,6 +271,16 @@ def _validate_manifest(manifest):
         if not isinstance(name, str) or not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             raise BridgeError("Invalid offline baseline identity/hash.")
         inventory.member_path(name)
+    if "gvt_monitor_companions" in manifest:
+        companions = manifest["gvt_monitor_companions"]
+        if (not isinstance(companions, dict)
+                or any(table not in manifest["registered"] or Path(table).suffix.lower() != ".gvt"
+                       or manifest["registered"][table]["state"] != "present"
+                       or companion != Path(table).with_suffix(".csv").as_posix()
+                       or companion not in manifest["hashes"]
+                       or companion in manifest["registered"]
+                       for table, companion in companions.items())):
+            raise BridgeError("Invalid GVT monitor companion baseline.")
     if "system_definitions" in manifest:
         item = manifest["system_definitions"]
         if (not isinstance(item, dict) or set(item) != {"directory", "hashes"}
@@ -357,6 +389,10 @@ def check(workspace, changes_file, *, candidate_builder=None):
     workspace, manifest = _load(workspace)
     blobs = _assert_baseline(manifest)
     entries = _changes(workspace, changes_file, manifest)
+    return _check_entries(manifest, blobs, entries, candidate_builder=candidate_builder)
+
+
+def _check_entries(manifest, blobs, entries, *, candidate_builder=None):
     candidates = _qualify(manifest, blobs, entries, candidate_builder)
     _assert_baseline(manifest)
     result = dict(status="checked", targets=[name for name, _ in candidates],
@@ -374,6 +410,7 @@ def check(workspace, changes_file, *, candidate_builder=None):
         result.update(gvt_type_changes=type_changes, compile_pending=True)
     result.update(_gvt_rename_summary(entries))
     result.update(_gvt_order_summary(blobs, candidates, entries))
+    result.update(_gvt_monitor_summary(manifest, blobs, candidates, entries))
     declaration_changes = _declaration_type_changes(blobs, candidates, entries)
     if declaration_changes:
         result.update(declaration_type_changes=declaration_changes, compile_pending=True)
@@ -407,15 +444,80 @@ def _gvt_rename_summary(entries):
                 explicit_source_targets=[entry['file'] for entry, source in entries if source is not None])
 
 
+def _gvt_placements(entry):
+    if Path(entry['file']).suffix.lower() != '.gvt':
+        return []
+    return [op for op in entry.get('variable_operations', [])
+            if op.get('op') in ('add', 'move') and isinstance(op.get('name'), str)
+            and ('before' in op or 'after' in op)]
+
+
+def _gvt_monitor_rename(entry):
+    operations = entry.get('variable_operations', [])
+    return (Path(entry['file']).suffix.lower() == '.gvt' and all(op.get('op') == 'set' for op in operations)
+            and any(op.get('field') == 'name' and op.get('expected') != op.get('value') for op in operations))
+
+
+def _gvt_monitor_summary(manifest, originals, candidates, entries):
+    output = dict(candidates)
+    renamed = {entry['file'] for entry, _ in entries if _gvt_monitor_rename(entry)}
+    changes = []
+    for table, companion in manifest.get('gvt_monitor_companions', {}).items():
+        if companion not in output:
+            continue
+        change = dict(table=table, companion=companion, before_sha256=storage.sha256(originals[companion]),
+                      planned_sha256=storage.sha256(output[companion]))
+        if table in renamed:
+            change['operation'] = 'rename_default_watch_groups'
+        else:
+            old = [row.name for row in tables.parse(originals[table], 'gvt').rows]
+            _, recovered = gvt_monitor.reconciled_blocks(originals[companion], old)
+            if recovered:
+                change['recovered_roots'] = recovered
+        changes.append(change)
+    return dict(gvt_monitor_changes=changes) if changes else {}
+
+
+def _gvt_monitor_candidates(manifest, originals, candidates, entries):
+    companions = manifest.get('gvt_monitor_companions')
+    registered_names = {name.casefold() for name in manifest['registered']}
+    output = dict(candidates)
+    for entry, _ in entries:
+        rename = _gvt_monitor_rename(entry)
+        if not rename and not _gvt_placements(entry):
+            continue
+        table = entry['file']
+        old = [row.name for row in tables.parse(originals[table], 'gvt').rows]
+        new = [row.name for row in tables.parse(output[table], 'gvt').rows]
+        if old == new:
+            continue
+        if companions is None:
+            live = _gvt_monitor_files(Path(manifest['project']), manifest['registered'])
+            if table in live:
+                raise ConflictError('Re-export this GVT workspace to capture its monitor companion: ' + live[table])
+            continue
+        companion = companions.get(table)
+        if companion is None:
+            registered_companion = Path(table).with_suffix(".csv").as_posix()
+            if not rename and registered_companion.casefold() in registered_names:
+                raise BridgeError('A separately registered CSV cannot be written as a GVT monitor companion: '
+                                  + registered_companion)
+            continue
+        try:
+            contents = (gvt_monitor.renamed if rename else gvt_monitor.positioned)(originals[companion], old, new)
+        except BridgeError as exc:
+            raise FormatRejection(str(exc), code='offline_gvt_monitor_layout',
+                                  context=dict(getattr(exc, 'context', {}), target=table, companion=companion)) from exc
+        if contents is not None:
+            output[companion] = contents
+    return list(output.items())
+
+
 def _gvt_order_summary(blobs, candidates, entries):
     output, changes = dict(candidates), []
     for entry, _ in entries:
         name = entry['file']
-        if Path(name).suffix.lower() != '.gvt':
-            continue
-        placements = [op for op in entry.get('variable_operations', [])
-                      if op.get('op') in ('add', 'move') and isinstance(op.get('name'), str)
-                      and ('before' in op or 'after' in op)]
+        placements = _gvt_placements(entry)
         if not placements:
             continue
         original = {row.name: i for i, row in enumerate(tables.parse(blobs[name], 'gvt').rows, 1)}
@@ -773,8 +875,8 @@ def _qualify(manifest, blobs, entries, candidate_builder=None):
     if renamed_targets:
         if candidate_builder is not None:
             raise BridgeError('FB declaration rename requires the default offline candidate builder.')
-        return _synchronize_port_initializers(manifest, blobs, dict(candidates), renamed_targets, ladder_targets)
-    return candidates
+        candidates = _synchronize_port_initializers(manifest, blobs, dict(candidates), renamed_targets, ladder_targets)
+    return _gvt_monitor_candidates(manifest, blobs, candidates, entries)
 
 
 def _synchronize_port_initializers(manifest, originals, candidates, targets, ladder_targets):
@@ -879,6 +981,7 @@ def build(workspace, changes_file, *, candidate_builder=None):
         result.update(gvt_type_changes=type_changes, compile_pending=True)
     result.update(_gvt_rename_summary(entries))
     result.update(_gvt_order_summary(blobs, candidates, entries))
+    result.update(_gvt_monitor_summary(manifest, blobs, candidates, entries))
     declaration_changes = _declaration_type_changes(blobs, candidates, entries)
     if declaration_changes:
         result.update(declaration_type_changes=declaration_changes, compile_pending=True)
@@ -888,9 +991,9 @@ def build(workspace, changes_file, *, candidate_builder=None):
     return result
 
 
-def _replace(target, expected, data, *, allow_ld=False):
+def _replace(target, expected, data, *, allow_ld=False, allow_gvt_monitor=False):
     """Already backed up by the batch; stage durably and read back completely."""
-    target = storage.writable_target(target, allow_ld=True) if allow_ld else storage.writable_target(target)
+    target = storage.writable_target(target, allow_ld=allow_ld, allow_gvt_monitor=allow_gvt_monitor)
     with storage.target_lock(target):
         storage.assert_hash(target, expected)
         fd, name = tempfile.mkstemp(prefix="." + target.name, suffix=".tmp", dir=str(target.parent))
@@ -924,6 +1027,12 @@ def _execute(manifest, candidates, backup_root, *, guard_factory, reason, expect
             blobs = _assert_baseline(manifest, expected, locked_hcp)
             if reason == "offline_apply":
                 _check_system_sources(manifest)
+            monitor_sources = {companion: table for table, companion in
+                               manifest.get("gvt_monitor_companions", {}).items()}
+            for name in candidates.keys() & monitor_sources.keys():
+                if monitor_sources[name] not in candidates:
+                    raise BridgeError("GVT monitor writes require the paired registered table.")
+                storage.writable_target(_member(project, name), allow_gvt_monitor=True)
             backup_root.mkdir(parents=True, exist_ok=True)
             run = backup_root / ("offline-" + uuid.uuid4().hex)
             run.mkdir()
@@ -936,7 +1045,8 @@ def _execute(manifest, candidates, backup_root, *, guard_factory, reason, expect
                 suffix = Path(name).suffix.lower()
                 is_ladder = suffix == ".ld" and registered and inventory.program_language(
                     suffix, registered["file_type_raw"], registered["program_type_raw"])[0] == "LD"
-                if (not registered or registered["state"] != "present"
+                is_monitor = name in monitor_sources
+                if not is_monitor and (not registered or registered["state"] != "present"
                         or (not is_ladder and suffix not in {".st", ".fb", ".fc", ".stru", ".gvt", ".fbi"})):
                     raise BridgeError("Candidate is not an authorized registered native target.")
                 if storage.sha256(data) == expected[name]:
@@ -948,6 +1058,8 @@ def _execute(manifest, candidates, backup_root, *, guard_factory, reason, expect
                 try:
                     if is_ladder:
                         _replace(_member(project, name), expected[name], data, allow_ld=True)
+                    elif is_monitor:
+                        _replace(_member(project, name), expected[name], data, allow_gvt_monitor=True)
                     else:
                         _replace(_member(project, name), expected[name], data)
                 except (OSError, BridgeError):
@@ -1051,6 +1163,7 @@ def apply(plan_file, backup_root, *, guard_factory=None, candidate_builder=None,
     result = _execute(manifest, candidates, backup_root, guard_factory=guard_factory or exclusive_hcp, reason="offline_apply")
     result.update(_gvt_rename_summary(entries))
     result.update(order_summary)
+    result.update(_gvt_monitor_summary(manifest, originals, candidates, entries))
     return result
 
 
@@ -1075,7 +1188,8 @@ def restore(receipt_file, backup_root, *, guard_factory=None, expected_receipt_s
     _outside(receipt_file, Path(manifest["project"]))
     if (not isinstance(receipt.get("written"), list)
             or len(set(receipt["written"])) != len(receipt["written"])
-            or not set(receipt["written"]) <= set(manifest["registered"])
+            or not set(receipt["written"]) <= (set(manifest["registered"])
+                                                | set(manifest.get("gvt_monitor_companions", {}).values()))
             or set(receipt.get("before_hashes", {})) != set(manifest["hashes"])
             or set(receipt.get("after_hashes", {})) != set(manifest["hashes"])):
         raise BridgeError("Invalid offline recovery receipt.")

@@ -467,7 +467,34 @@ def _easy522_allocator(hcp_raw):
         'AutoShop V4.12.0.3', 'H6UA16', '1')
 
 
-def verified_allocations(project, rows, deltas, backups, before, after, confirmed_run, *, kind):
+def _unchanged_structure_definitions(project, rows, deltas, source_hashes):
+    definitions = {}
+    ambiguous = set()
+    for row in rows:
+        if row['file_type'] != '31' or row['program_type'] != '3' or not row['file']:
+            continue
+        relative = '/'.join(inventory.member_path(row['file']))
+        name = row.get('caption')
+        if not name or Path(relative).suffix.casefold() != '.stru' or Path(relative).stem != name:
+            continue
+        key = name.casefold()
+        if key in definitions:
+            ambiguous.add(key)
+        definitions[key] = (name, relative)
+    verified = {}
+    for key, (name, relative) in definitions.items():
+        if key in ambiguous or relative in deltas or relative not in source_hashes:
+            continue
+        path = project / relative
+        _no_links(path)
+        raw = inventory.bounded_read(path)
+        if storage.sha256(raw) != source_hashes[relative]:
+            raise BridgeError('Structure definition changed during compile source comparison: ' + relative)
+        verified[name] = raw
+    return verified
+
+
+def verified_allocations(project, rows, deltas, backups, before, after, confirmed_run, *, kind, source_hashes=None):
     artifact = _fresh_artifact(compile_allocations.ADDRESS_LIST, before, after, confirmed_run)
     if artifact is None or artifact.get('data') is None:
         return {}
@@ -483,6 +510,9 @@ def verified_allocations(project, rows, deltas, backups, before, after, confirme
     if not candidates:
         return {}
     allocations = compile_allocations.address_rows(artifact['data'])
+    comparison = {}
+    if kind == 'gvt' and source_hashes:
+        comparison['structure_definitions'] = _unchanged_structure_definitions(project, rows, deltas, source_hashes)
     verified = {}
     for relative in sorted(candidates):
         hashes = deltas[relative]
@@ -490,7 +520,7 @@ def verified_allocations(project, rows, deltas, backups, before, after, confirme
             continue
         old, new = _source_pair(project, relative, hashes, backups[relative])
         try:
-            changes = compare(old, new, allocations)
+            changes = compare(old, new, allocations, **comparison)
         except BridgeError:
             continue
         if changes:
@@ -893,7 +923,8 @@ def run(project, pid, registration_file, output, timeout=60, experimental=False,
                         order_changes = verified_ladder_order_changes(hcp.parent, rows, deltas, backups,
                                                                        allow_compiler_connections=easy522)
                         allocations = {kind: verified_allocations(hcp.parent, rows, deltas, backups, before, after,
-                                                                 confirmed_run, kind=kind) for kind in ('gvt', 'fbi')} if easy522 else {}
+                                                                 confirmed_run, kind=kind, source_hashes=source_hashes)
+                                       for kind in ('gvt', 'fbi')} if easy522 else {}
                         if easy522:
                             allocations['fci'] = verified_fci_allocations(hcp.parent, rows, deltas, backups, before, after,
                                                                            confirmed_run)

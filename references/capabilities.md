@@ -60,6 +60,8 @@ python -B $bridge compile-run --project $project --pid $pidValue --registration-
 
 首次回写覆盖绑定 D 区的一维全局 `INT`／`DINT`／`REAL` 数组，以及绑定 M 区的一维全局 `BOOL` 数组。数组必须从待分配状态取得本次地址，GVT 原生数组长度、总位宽和设备区间必须与本次编译结果一致。可在 `verified_gvt_allocation_changes` 中核对四字节地址差异和完整数组位长。
 
+切换掉电保持属性后，已分配但未绑设备的变量可在首次 F7 时迁移到对应分配区。实测覆盖 `INT` 标量、`BOOL[9]`、`INT[5]`、`REAL[2,3]`、扁平 INT 结构，以及含 `INT[4]` 和 `BOOL` 成员的结构。数组位长来自原生维数和元素宽度。结构位长来自本次编译前后哈希相同的已登记 STRU。确认新旧区域、对齐、完整字节差异及本次地址清单后，回执使用 `retention_area_reallocation: true` 标记。
+
 Easy522 的组合编译还可报告 `verified_fbi_allocation_changes`。覆盖已观察的新增实例首次分配和既有实例在同一地址区内的重分配。旗标、原生地址和本次地址表须逐项一致，其他 FBI 字节须保持。`verified_ladder_order_changes` 可记录 MAIN、普通 LD 和 LD 型 FB 的连接编号映射。独立 LD 的新活动行缓存须与全部实际执行图元的行集合一致。回执用 `added_active_rows`、`removed_active_rows` 报告刷新前后的行差异。引脚、连接端点、声明、正文和其他原生字段仍逐项核对。
 
 `verified_fci_allocation_changes` 可报告空表首次生成的 FC 实例、已有表新增的实例以及已登记实例的地址重分配。新增时逐字节核对原记录及相对顺序，地址重分配时只允许地址字段变化。Bridge 逐条核对 HCP 登记、实际 FCI 和本次生成的 `VarNameAndAddr.csv`，在回执中列出地址和本次位长。未知记录变化继续返回 `compile_result_uncertain`。
@@ -271,7 +273,7 @@ s9已观察V4.11.0.5正常界面保存：扁平结构成员注释中的ASCII `=`
 | 工程摘要/扫描：project-summary、scan | 绝对工程目录或唯一HCP；有界摘要或完整JSON文件 | 读取磁盘/登记镜像，可能标记possibly_stale；不反映未保存缓冲 | 已实现，既有工程只读验收；完整编译器语义未实现 |
 | 检索：code-context、code-query | 符号、关系、limit/offset。定义、引用、调用、直接影响候选及变量读写 | 磁盘只读，`coverage=partial`。读写结果提供证据和未判定计数 | [读写位置及编辑器跳转](declaration-editing.md#查变量的读取和写入位置) |
 | 正文：export、source-read/patch/restore | 原生ST/FB/FC→工作目录source.st；唯一原文补丁/哈希→差异、片段、备份 | 导出/补丁写外部工件；variables.json只读 | 已实现；限定正文及增删行有原后台用户编译证据 |
-| 文件直改模式：check/build/apply、backup/restore | 工作目录/原生基线；候选、替换结果、唯一备份 | apply/restore写原生；覆盖前校验和备份；非工程事务 | 已实现；ST/FB/FC正文同LF及限定表操作有历史验收，未知元数据不生成 |
+| 闭态正文写入：offline-export/check/build/apply | 直接 HCP、完整 UTF-8 正文和计划摘要 | 已识别的 ST、LiteST FB、FC 可增删正文行，按原生布局处理行表 | [命令与验收范围](offline-editing.md) |
 | FC离线正文：offline系列 | 登记FC、source_file及整工程基线；保留旧行表的完整候选 | s22仅匹配/全零行字段输入，输出可滞后，之后须正常IDE重新取得匹配基线 | 2→4输出4/2、4→1输出1/4两整文件候选与IDE exact；最终组合及恢复均0错误，原14份根原生exact |
 | 项目登记：project-registration-capture及显式baseline参数 | 闭工程直接HCP、PID、外部新output；实时树/全部文件证明 | 捕获不关开；原正文凭据不扩权；保存后旧基线失效，创建后须刷新持久登记 | s22未知头尾保持，正式扫描/声明/FB初始化/结构创建/空FBI2项限定通过，详见[登记说明](project-registration.md) |
 | 正文编辑器：editor-open/read/sync/save/close | 工程、准确程序名、可选PID、工作目录/快照；缓冲/保存/回读状态 | Windows/已打开工程；可自动打开标签，sync默认不保存 | 已实现；ST/FB/FC正文限定场景保存及人工编译已验，其他版本/桌面未验 |
@@ -517,7 +519,7 @@ python -B $bridge modbus-tcp-connection-plan --project $targetHcp --changes "$ar
 python -B $bridge modbus-tcp-connection-apply --plan-file "$artifacts/connection-plan.json" --expect-plan-sha256 $planHash --backup-root "$artifacts/backups" --experimental
 ```
 
-创建使用已观察的连续连接内部编号，空连接出现在隐藏的端口 0 记录之前。计划校验重复名称和相同 IP／端口组合。修改连接属性保持其原生编号及映射。应用后可以从回执或新读取取得连接序号，再为该连接预检导入映射。`enable_control` 支持 M 位地址、唯一登记的全局 BOOL（如 `时间10`）、已编译的平面结构 BOOL 成员（如 `gOfflineIn.bEnable`）和已验的一维全局 BOOL 数组单点（如 `轴回原[19]`）。修改属性、创建连接和 `--new-connection` 导入均可指定该值。预检的 `enable_symbol` 回显解析结果。
+创建使用已观察的连续连接内部编号，空连接出现在隐藏的端口 0 记录之前。计划校验重复名称和相同 IP／端口组合。修改连接属性保持其原生编号及映射。应用后可以从回执或新读取取得连接序号，再为该连接预检导入映射。`enable_control` 支持 M 位地址、唯一登记的全局 BOOL（如 `时间10`）、已编译的 BOOL 结构成员和已验的一维全局 BOOL 数组单点（如 `轴回原[19]`）。修改属性、创建连接和 `--new-connection` 导入均可指定该值。预检的 `enable_symbol` 回显解析结果。[嵌套成员示例](#嵌套-bool-触发和连接使能)
 
 ### 初始化缺失配置
 
@@ -567,9 +569,58 @@ if ($LASTEXITCODE -eq 0) {
 
 ### 事件触发
 
-`modbus-tcp-read` 返回事件触发条件原文及 `polling.trigger_binding`。可用裸 M 位（如 `M199`）、带十进制 0～15 位号的 D 位（如 `D430.8`）、唯一登记的全局 BOOL（如 `时间10`）、已编译的平面结构 BOOL 成员（如 `gOfflineIn.bEnable`）或已验的一维全局 BOOL 数组单点（如 `轴回原[1]`）。用原行号和 `record_sha256` 提交 `{"set":{"trigger":"gOfflineIn.bEnable"}}`，或用 `{"set":{"cycle_ms":1000}}` 切回周期。无效的位号、未知符号和非 BOOL 符号返回 `modbus_tcp_trigger_unresolved`。编辑其他字段时保留原触发条件。
+`modbus-tcp-read` 返回事件触发条件原文及 `polling.trigger_binding`。可用裸 M 位（如 `M199`）、带十进制 0～15 位号的 D 位（如 `D430.8`）、唯一登记的全局 BOOL（如 `时间10`）、已编译的 BOOL 结构成员（如 `gOfflineIn.bEnable`）或已验的一维全局 BOOL 数组单点（如 `轴回原[1]`）。用原行号和 `record_sha256` 提交 `{"set":{"trigger":"gOfflineIn.bEnable"}}`，或用 `{"set":{"cycle_ms":1000}}` 切回周期。无效的位号、未知符号和非 BOOL 符号返回 `modbus_tcp_trigger_unresolved`。编辑其他字段时保留原触发条件。
 
 跨工程导入默认保留事件触发条件。`--target-trigger 5=gOfflineOut.bReady` 可把已是事件模式的第 5 源行接到目标的结构成员。目标也可选设备位或登记的全局 BOOL。对周期行指定该参数会返回 `requires_event_trigger`。预检分别输出源 `polling.trigger_binding` 和 `target_trigger_binding`。设备位回传 `device_address`，命名条件核对各自的 GVT 声明与类型，结构成员另外核对 STRU 和编译地址清单。来源或目标条件无法确认时报告 `source_trigger_unresolved` 或 `target_trigger_unresolved`，具体原因看绑定的 `status`。`modbus-tcp-diff` 在原生行相同而条件绑定发生变化时返回 `trigger_bindings_changed`。运行行为以项目验证为准。
+
+#### 嵌套 BOOL 触发和连接使能
+
+V4.12.0.3 Easy522 可使用 `根变量.内层成员.BOOL成员`。回执中的 `member_path`、`member_bit_offset` 和 `root_width_bits` 供核对，预检冻结两侧 GVT、沿路径的 STRU 和编译分配证据。整结构或数值成员会给出具体诊断。
+
+例如给目标新增连接时，在 `$newConnection` 对应的 JSON 中填写 `{"name":"StationLink","ip":"192.0.2.87","port":502,"enable_control":"Station.Command.Enable"}`。以下示例把第 5 行的事件改接到目标的 `Station.State.Ready`。
+
+```powershell
+python -B $bridge modbus-tcp-import-plan --source $sourceHcp --target $targetHcp --source-connection 1 --new-connection "$newConnection" --row 5 --target-local '5=D270' --target-trigger '5=Station.State.Ready' --output "$artifacts/mbtcp-nested-plan.json"
+```
+
+### 在已打开工程中维护映射
+
+适用 V4.12.0.3。先按[工程登记基线](project-registration.md)取得将打开该工程的同一 AutoShop 进程的登记。打开工程后，从干净的窗口状态执行。命令按配置连接序号定位工程树中的实际连接，打开它的映射对话框，读回所有行。`editor_before` 来自实际网格，`connection` 包含对应的磁盘行摘要及分配信息。
+
+请求沿用闭态 `schema:1` 的 `changes` 清单，只提交已有行的 `row`、`expect_record_sha256` 和 `set`。`$configSha` 取当前 `read` 回执的 `sha256`。改为事件触发时填 `trigger`，改为循环时填 `cycle_ms`，每行填写其中一项。下面同批把第 4 行切到事件触发，第 5 行切到 360 ms 循环。
+
+```json
+{"schema":1,"changes":[
+  {"row":4,"expect_record_sha256":"<ROW_4_SHA256>","set":{"trigger":"M213"}},
+  {"row":5,"expect_record_sha256":"<ROW_5_SHA256>","set":{"cycle_ms":360}}
+]}
+```
+
+```powershell
+python -B $bridge modbus-tcp-editor-read --project $project --pid $pidValue --project-registration-baseline $registration --connection 1
+python -B $bridge modbus-tcp-editor-edit --project $project --pid $pidValue --project-registration-baseline $registration --connection 1 --expect-sha256 $configSha --changes $request --dry-run
+python -B $bridge modbus-tcp-editor-edit --project $project --pid $pidValue --project-registration-baseline $registration --connection 1 --expect-sha256 $configSha --changes $request --save --experimental --backup-root "$artifacts/mbtcp-editor-backups"
+```
+
+预检打开后关闭本次独占的只读映射对话框，核对磁盘未变化。显式保存先备份完整配置。切换方式时先核对 AutoShop 写入缓冲的默认条件，再设置请求的最终条件。完整缓冲一致后才按原生「确定」保存并读回 `TcpModbusConfig.cfg`。出现 `partial` 时，按 `phase`、`save_dispatched`、`observed_sha256` 和 `dialog_left_open` 核对实际状态。增删行、换序或原生布局未知时，使用已支持相应布局的闭态计划。
+
+修改功能码同样填写该行的原生摘要，例如 `"set":{"function_code":6,"length":1}`。预检使用新功能的数量、远端范围及本地映射规则。若旧数量超过新功能的上限，先在缓冲缩短数量，再切换功能码；反向扩大数量时先切换到支持该数量的功能。
+
+### 在已打开工程中维护连接属性
+
+V4.12.0.3 用同进程的闭态登记基线定位既有连接。`editor_before` 读取实际的 IPv4、端口、超时和使能控件。修改一条已存在的连接时，`set` 可填写 `ip`、`port`、`timeout_ms` 和 `enable_control`，使能填空字符串可清除。`$configSha` 使用读取回执的 `sha256`，`expect_connection_sha256` 使用该回执的 `connection.connection_sha256`。重名、重复端点和无效使能按闭态计划规则预检。连接创建、删除和改名使用闭态入口。
+
+```json
+{"schema":1,"changes":[{"connection":1,"expect_connection_sha256":"<CONNECTION_SHA256>","set":{"ip":"192.0.2.224","port":1502,"timeout_ms":1750,"enable_control":"M199"}}]}
+```
+
+```powershell
+python -B $bridge modbus-tcp-editor-connection-read --project $project --pid $pidValue --project-registration-baseline $registration --connection 1
+python -B $bridge modbus-tcp-editor-connection-edit --project $project --pid $pidValue --project-registration-baseline $registration --connection 1 --expect-sha256 $configSha --changes $request --dry-run
+python -B $bridge modbus-tcp-editor-connection-edit --project $project --pid $pidValue --project-registration-baseline $registration --connection 1 --expect-sha256 $configSha --changes $request --save --experimental --backup-root "$artifacts/mbtcp-connection-backups"
+```
+
+保存后核对完整配置及映射。若 AutoShop 把原样的 `EIP.dat` 复制到 `EIP.datBAK`，该文件与哈希单列在 `generated_files`。
 
 ### BOOL 数组单点触发和使能
 

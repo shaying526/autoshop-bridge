@@ -8,7 +8,7 @@ from pathlib import Path
 
 from autoshop_bridge import storage
 from autoshop_bridge.errors import BridgeError, ConflictError, FormatRejection
-from autoshop_bridge.formats import compile_allocations, modbus_tcp as native_modbus, tables
+from autoshop_bridge.formats import compile_allocations, gvt_monitor, modbus_tcp as native_modbus, tables
 from autoshop_bridge.projects import inventory
 from autoshop_bridge.projects.offline_guard import exclusive_hcp
 from autoshop_bridge.workflows import modbus_tcp
@@ -445,33 +445,6 @@ def _guard(hcp, raw, hashes, table, target_hash, ignored=()):
         raise ConflictError('Project file set or hash changed at: {}.'.format(', '.join(paths)))
 
 
-_WATCH_CSV_HEADER = 'vertion\t1\ncheckposition\t1\nFullName\tVaule1\tvalue2\tvalue3\tvalue4\n'
-
-
-def _default_watch_groups(raw, *, allow_empty=False):
-    try:
-        text = raw[2:].decode('utf-16-le')
-    except UnicodeError:
-        return None
-    if not raw.startswith(b'\xff\xfe') or not text.startswith(_WATCH_CSV_HEADER):
-        return None
-    body = text[len(_WATCH_CSV_HEADER):]
-    groups = body.split('_var_begin\n')
-    if groups[0] or any(not group.endswith('\n') and not (allow_empty and not group) for group in groups[1:]):
-        return None
-    names = []
-    for group in groups[1:]:
-        if not group:
-            names.append([])
-            continue
-        rows = group[:-1].split('\n')
-        if any(not row.endswith('\t' * 4) or not row[:-4].isidentifier() for row in rows):
-            return None
-        names.append([row[:-4] for row in rows])
-    flat = [name for group in names for name in group]
-    return names if len(flat) == len(set(flat)) else None
-
-
 def _saved_watch_csv(hcp, table, hashes, rows, before):
     """Verify creation or an additive refresh of AutoShop's default watch rows."""
     name = Path(table).with_suffix('.csv').as_posix()
@@ -483,13 +456,13 @@ def _saved_watch_csv(hcp, table, hashes, rows, before):
     if digest == hashes.get(name):
         return None, hashes
     expected = [row.name for row in rows]
-    groups = _default_watch_groups(raw)
+    groups = gvt_monitor.default_groups(raw)
     if before is None:
         if groups != [[root] for root in expected]:
             raise BridgeError('AutoShop created an unrecognized GVT watch CSV: {}.'.format(name))
         status = 'created_default_watch_csv'
     else:
-        prior_groups = _default_watch_groups(before)
+        prior_groups = gvt_monitor.default_groups(before)
         if prior_groups is None or groups is None or any(len(group) != 1 for group in prior_groups):
             raise BridgeError('AutoShop changed a GVT watch CSV outside the default refresh profile: {}.'.format(name))
         prior = [group[0] for group in prior_groups]

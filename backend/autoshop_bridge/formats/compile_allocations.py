@@ -1,10 +1,12 @@
 """Verify compiler-owned allocation changes against the native address list."""
 
 import re
+from math import prod
 
 from autoshop_bridge.errors import BridgeError
-from autoshop_bridge.formats import empty_table, instances, tables
+from autoshop_bridge.formats import array_types, empty_table, instances, tables
 from autoshop_bridge.formats.fb import Reader
+from autoshop_bridge.formats.scalar_types import descriptor as scalar_descriptor
 
 
 ADDRESS_LIST = 'VarNameAndAddr.csv'
@@ -166,7 +168,56 @@ def _bound_gvt_allocation_matches(row, device, previous, address, width):
     return True
 
 
-def compare_gvt(before, after, allocations):
+def _primitive_array_bits(array):
+    element = scalar_descriptor(array.element_type) if array is not None else None
+    bits = EASY522_GVT_SCALAR_BITS.get(element.code) if element is not None else None
+    return bits * prod(array.dimensions) if bits is not None else None
+
+
+def _structure_bits(name, definitions):
+    if name not in definitions:
+        return None
+    definition = tables.registered_structure_definition(name, definitions)
+    offset = 0
+    for member in definition.rows:
+        if member.type_code == 128:
+            array = array_types.descriptor(member.type_text)
+            if array is None or len(array.dimensions) != 1 or array.element_type == 'BOOL':
+                return None
+            bits = _primitive_array_bits(array)
+        else:
+            bits = EASY522_GVT_SCALAR_BITS.get(member.type_code) if not member.type_text else None
+        if bits is None:
+            return None
+        if bits != 1:
+            offset = (offset + 15) // 16 * 16
+        offset += bits
+    return (offset + 15) // 16 * 16
+
+
+def _gvt_retention_area_move(row, previous, address, width, definitions):
+    """Verify a saved allocation in the other Easy522 retention area."""
+    flags = row.metadata['flags_raw']
+    if (flags not in _UNBOUND_AREAS or row.metadata['related_type_code'] != row.type_code
+            or row.metadata['trailing_fields_raw'] != [0, 0]):
+        return False
+    prior_area = _UNBOUND_AREAS.get(0x102 if flags == 0x101 else 0x101)
+    if not prior_area[0] <= previous <= prior_area[1] - width:
+        return False
+    try:
+        if row.type_code == 128:
+            expected = _primitive_array_bits(array_types.from_gvt_row(row))
+        elif row.type_code == 64:
+            expected = _structure_bits(row.type_text, definitions)
+        else:
+            expected = EASY522_GVT_SCALAR_BITS.get(row.type_code) if not row.type_text else None
+    except BridgeError:
+        return False
+    alignment = 1 if row.type_code == 1 else 16
+    return expected == width and previous % alignment == address % alignment == 0
+
+
+def compare_gvt(before, after, allocations, *, structure_definitions=None):
     """Only accept verified DWORD changes at independently parsed row offsets."""
     if len(before) != len(after):
         return None
@@ -191,6 +242,7 @@ def compare_gvt(before, after, allocations):
         if name != old.name or compiled_address != address or width <= 0:
             return None
         device = old.metadata['device_address_text']
+        retention_area_move = False
         if device:
             if not _bound_gvt_allocation_matches(old, device, previous, address, width):
                 return None
@@ -199,10 +251,15 @@ def compare_gvt(before, after, allocations):
             if area is None or not area[0] <= address <= area[1] - width:
                 return None
             if previous != tables.UNALLOCATED_ADDRESS and not area[0] <= previous < area[1]:
-                return None
+                retention_area_move = _gvt_retention_area_move(old, previous, address, width, structure_definitions or {})
+                if not retention_area_move:
+                    return None
         projected[first:last] = after[first:last]
-        changes.append(dict(name=name, before_address_raw=previous, after_address_raw=address,
-                            bit_length=width, device_address=device))
+        change = dict(name=name, before_address_raw=previous, after_address_raw=address,
+                      bit_length=width, device_address=device)
+        if retention_area_move:
+            change['retention_area_reallocation'] = True
+        changes.append(change)
     return changes if changes and projected == after else None
 
 

@@ -4,7 +4,7 @@
 
 结构成员正规改名支持单项及批量，保持成员顺序、类型、注释和其他属性。AI负责正文引用及业务语义；本工具不要求先证明旧名已无引用，也不自动替换正文、注释中的同名文字或其他业务对象。
 
-目前通过关闭整个工程后的文件工作流执行。工程级计划同时维护已解析ST FB中直接引用该结构的VAR/IN/OUT/INOUT初值成员键；只替换已观察完整成员注释模板中的键，原注释字节保持。s20新增混合空/非空注释模板，与平面结构变量新增共用序列化规则：只输出有注释成员，分隔符依据其在原定义中是否末项，末项无注释时保留尾随`, `。空注释成员改名不会凭空增加初始化键；完整旧串须匹配原定义，不解析或猜测值初始化。全空、全非空和`=`/`#`保持原行为。
+关闭工程的计划同时维护已解析 ST FB 中直接引用该结构的 VAR／IN／OUT／INOUT 初值成员键。计划只替换与已观察完整模板匹配的键，保留原注释字节。原生模板只输出有注释成员，末项无注释时保留尾随 `, `。空注释成员改名保持原有初始化键集合。
 
 空GVT/FBI初始化串保持；已知直接GVT结构初值按相同profile处理。未知非空嵌套FBI初值等尚未实现，不能伪造元数据。计划明确列出metadata_updates及未改写对象，不因无关LD或配置未解析阻断已支持目标。混合模板已完成正常IDE保存/方法一完整记录逐字节对照、正规rename关联键回读及组合/恢复0错误编译；各阶段仍分别记录。
 
@@ -50,7 +50,17 @@ python -B $bridge structure-rename-apply --plan-file $planFile --expect-plan-sha
 
 table-check返回table_ready，并以execution=project_rename_batch及associated_metadata_pending说明关联检查在工程计划执行。table-apply会转入同一工程级改名工作流，结果为applied/partial/stopped及完整receipt；不会只写.stru后留下已知旧初始化键。此路径使用独立的name操作清单，其他字段另次正常编辑。多结构及同时交换建议直接使用structure-rename-plan/apply。
 
-table-editor-edit尚未实现关联元数据同步；该新字段引导至上述文件模式。其他已交付编辑器能力继续使用原接口。支持范围与“禁止业务修改”不同：新增未支持的类型/字段应由后台实现，不能修改安装代码、清单或未知原生字节绕过。
+## 在编辑器中改名
+
+工程保存关闭时，先准备上面的表工作目录，并为将打开工程的同一 AutoShop 进程捕获[工程登记基线](project-registration.md)。打开工程后读取结构体标签，再预检和显式保存。
+
+```powershell
+python -B $bridge table-editor-read --project $project --table InputData --pid $pidValue --project-registration-baseline $registration --open
+python -B $bridge table-editor-edit $tableWork --project $project --table InputData --pid $pidValue --project-registration-baseline $registration --dry-run
+python -B $bridge table-editor-edit $tableWork --project $project --table InputData --pid $pidValue --project-registration-baseline $registration --save --experimental --backup-root "$artifacts/editor-backups"
+```
+
+预检列出 `renamed_members`、`metadata_updates` 和未解析的对象。`structure_editor_rename_requires_offline_metadata` 表示编辑器尚未写入，该错误列出需同步初始化键的文件和变量。此时关闭工程后应用闭态计划。编辑器保存会备份原结构，核对缓冲和完整原生文件，并复核非目标文件。遇到 `structure_editor_rename_partial` 时按 `phase`、`disk_state` 和 `backup` 核对后再继续。
 
 ## References and validation
 

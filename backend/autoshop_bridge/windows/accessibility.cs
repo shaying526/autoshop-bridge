@@ -434,6 +434,77 @@ public static class BridgeAccessibility {
   int sx=x+w/2,sy=y+h/2;
   return (state&2)!=0 && (state&0x18000)==0 && w>2 && h>2 && sx>=gx && sx<gx+gw && sy>=gy+20 && sy<gy+gh;
  }
+ static readonly string[] DeviceColumns = {"序号", "变量名", "数据类型", "初始值", "掉电保持", "当前值",
+                                             "", "数据值1", "数据值2", "数据值3", "数据值4", "注释"};
+
+ static Node DeviceCommentCell(Node root, string address, string ordinal, bool nameCell) {
+  int index;
+  if (String.IsNullOrEmpty(address) || !Int32.TryParse(ordinal, out index) || index < 0)
+   throw new Exception("Expected an exact device address and row ordinal");
+  int rows = address[0] == 'X' || address[0] == 'Y' ? 1024 : 8000;
+  int headerCount = DeviceColumns.Length;
+  if (index >= rows || root.ChildCount != headerCount + 1 + rows)
+   throw new Exception("Unexpected device area row count");
+  for (int column = 0; column < headerCount; column++) {
+   Node header = root.ChildAt(column);
+   if (header.Role != 25 || header.Name != DeviceColumns[column])
+    throw new Exception("Device table header identity changed");
+  }
+  Node row = root.ChildAt(headerCount + 1 + index);
+  if (row.Role != 28 || row.ChildCount != headerCount)
+   throw new Exception("Device table row shape changed");
+  Node number = row.ChildAt(0), name = row.ChildAt(1), comment = row.ChildAt(headerCount - 1);
+  if (number.Role != 29 || number.Name != DeviceColumns[0] || number.Value != (index + 1).ToString()
+      || name.Role != 29 || name.Name != DeviceColumns[1] || name.Value != address
+      || comment.Role != 29 || comment.Name != DeviceColumns[headerCount - 1])
+   throw new Exception("Exact visible device address or comment cell is unavailable: " + address);
+  return nameCell ? name : comment;
+ }
+
+ static bool ActiveDeviceCommentEditor(IntPtr grid) {
+  bool found = false;
+  EnumChildWindows(grid, delegate(IntPtr child, IntPtr unused) {
+   found = IsWindowVisible(child) && Class(child).StartsWith("ATL:", StringComparison.Ordinal);
+   return !found;
+  }, IntPtr.Zero);
+  return found;
+ }
+
+ static object DeviceComment(string action, IntPtr main, IntPtr grid, int pid, string project, string program,
+                             string address, string ordinal, string expected) {
+  if (program != "软元件表") throw new Exception("Expected the device table document");
+  bool finish = action == "device_comment_finish";
+  if (action != "device_comment_read") {
+   bool selected = false;
+   for (int attempt = 0; attempt < 64; attempt++) {
+    Validate(main, grid, pid, project, program, false);
+    Node root = Root(grid);
+    Node cell = DeviceCommentCell(root, address, ordinal, finish);
+    if (finish && !ActiveDeviceCommentEditor(grid)) { selected = true; break; }
+    if (cell.Value != expected) throw new Exception("Device cell changed before selection");
+    int x, y, width, height;
+    cell.Object.accLocation(out x, out y, out width, out height, cell.Id);
+    if (width <= 2 && attempt == 0) {
+     Message(grid, 0x114, new UIntPtr(finish ? 6u : 7u), IntPtr.Zero);
+     System.Threading.Thread.Sleep(30);
+     continue;
+    }
+    if (!RevealStep(grid, cell, root, true)) { System.Threading.Thread.Sleep(20); continue; }
+    Click(grid, cell, false);
+    WaitForSelection(delegate {
+     Validate(main, grid, pid, project, program, false);
+     Node current = DeviceCommentCell(Root(grid), address, ordinal, finish);
+     return current.Value == expected && (current.State & 2) != 0;
+    }, 4000);
+    selected = true;
+    break;
+   }
+   if (!selected) throw new Exception("Could not reveal the exact device cell");
+  }
+  Validate(main, grid, pid, project, program, false);
+  Node observed = DeviceCommentCell(Root(grid), address, ordinal, false);
+  return new Dictionary<string, object> { {"comment", observed.Value}, {"selected", (observed.State & 2) != 0} };
+ }
  static void WaitForSelection(Func<bool> check,int milliseconds){
   if(milliseconds<1 || milliseconds>4000)throw new ArgumentOutOfRangeException("milliseconds");
   Stopwatch selected=Stopwatch.StartNew();
@@ -1029,6 +1100,22 @@ public static class BridgeAccessibility {
   }
   throw new Exception("Bounded GVT root materialization did not complete: "+variable);
  }
+ public static object ReadGvtMoveFrame(long mainValue,long targetValue,int pid,string project,string program,
+                                      bool saved,bool editFields,string[] removedFields){
+  return InvokeOwned(delegate{
+   IntPtr main=new IntPtr(mainValue),target=new IntPtr(targetValue);
+   Validate(main,target,pid,project,program,false);
+   IntPtr document=GetParent(target);
+   while(document!=IntPtr.Zero && document!=main && Class(GetParent(document))!="MDIClient")document=GetParent(document);
+   string title=document==IntPtr.Zero?"":Text(document);
+   bool expected=saved?title==program:title==program+"*" || title==program+" *";
+   if(document==main || !expected)
+    throw new Exception("GVT move readback requires the exact table and expected save state");
+   AssertNoInitialEditor(target);
+   object result=BridgeGridReader.ReadHybridFrame(new GridSource(Root(target)),editFields,true,removedFields,!saved);
+   Validate(main,target,pid,project,program,false);return result;
+  });
+ }
  public static object Run(string action,long mainValue,long targetValue,int pid,string project,string program,string variable,string column,string expected){
   return InvokeOwned(delegate{return RunCore(action,mainValue,targetValue,pid,project,program,variable,column,expected);});
  }
@@ -1038,6 +1125,8 @@ public static class BridgeAccessibility {
   if(action=="instance_initial_read" || action=="instance_initial_select")return InitialRun(action,main,target,pid,project,variable,column,expected);
   bool tree=action=="open" || action=="tree_context" || keyboardContext || gvtContext || action=="tree_nodes" || action=="tree_inventory" || action=="tree_item_bounds";
   Validate(main,target,pid,project,program,tree);Node root=Root(target);
+  if(action=="device_comment_read" || action=="device_comment_select" || action=="device_comment_finish")
+   return DeviceComment(action,main,target,pid,project,program,variable,column,expected);
   if(action=="grid_columns"){
    var columns=new List<string>();
    if(root.ChildCount<2 || root.ChildCount>10000)throw new Exception("Unsupported grid size");
@@ -1052,14 +1141,9 @@ public static class BridgeAccessibility {
    object result=BridgeGridReader.ReadFlatDeclarations(new GridSource(root,32));
    Validate(main,target,pid,project,program,false);return result;
   }
-  if(action=="grid_after_gvt_move" || action=="grid_after_gvt_move_save"){
-   IntPtr document=GetParent(target);
-   while(document!=IntPtr.Zero && document!=main && Class(GetParent(document))!="MDIClient")document=GetParent(document);
-   string title=document==IntPtr.Zero?"":Text(document);
-   bool expectedTitleState=action=="grid_after_gvt_move_save"?title==program:title==program+"*" || title==program+" *";
-   if(document==main || !expectedTitleState)throw new Exception("GVT move readback requires the exact table and expected save state");
+  if(action=="grid_gvt_rename_roots"){
    AssertNoInitialEditor(target);
-   object result=BridgeGridReader.ReadHybridFrame(new GridSource(root),false,true);
+   object result=BridgeGridReader.ReadGvtRenameRoots(new GridSource(root,32));
    Validate(main,target,pid,project,program,false);return result;
   }
   if(action=="grid" || action=="grid_display" || action=="grid_root_inventory" || action=="grid_hybrid_frame" || action=="grid_after_field_edit"){

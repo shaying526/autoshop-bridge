@@ -39,7 +39,8 @@ class ProjectRegistrationScope:
     This is a registration source, not a replacement for a mutation's native,
     buffer, backup or concurrency checks. Baselines expire after saved edits.
     """
-    def __init__(self, receipt, project=None, pid=None, *, driver=None, adapter=None, allowed_targets=()):
+    def __init__(self, receipt, project=None, pid=None, *, driver=None, adapter=None, allowed_targets=(),
+                 registered_target_hashes=None):
         self.receipt = baselines.load(receipt)
         self.hcp = Path(self.receipt['project_file'])
         if project is not None and inventory.select_project(Path(project)) != self.hcp:
@@ -63,6 +64,8 @@ class ProjectRegistrationScope:
         self.allowed_targets = set(allowed_targets)
         if not self.allowed_targets <= set(self.receipt['native_hashes']):
             raise BridgeError('Registration mutation target is outside the captured native set.')
+        self.registered_target_hashes = dict(registered_target_hashes or {})
+        self.allowed_targets.update(self.registered_target_hashes)
 
     def _protected_files(self):
         """Own targets retain their operation guards; all other files stay frozen."""
@@ -309,6 +312,8 @@ class ProjectRegistrationScope:
         verification = {'continued_draft_saves': continued_draft_saves} if continued_draft_saves else {}
         if observed_draft_disks:
             verification['observed_draft_disks'] = observed_draft_disks
+        if self.registered_target_hashes:
+            verification['registered_target_hashes'] = self.registered_target_hashes
         self.batch_drafts = dict(batch_drafts or {})
         self.verified_draft_saves.update(continued_draft_saves or {})
         self.observed_draft_disks.update(observed_draft_disks or {})

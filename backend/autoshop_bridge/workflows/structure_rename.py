@@ -2,7 +2,7 @@
 from pathlib import Path
 import uuid
 
-from autoshop_bridge.errors import BridgeError, ConflictError
+from autoshop_bridge.errors import BridgeError, ConflictError, FormatRejection
 from autoshop_bridge.formats import fb, tables, instances
 from autoshop_bridge.formats import structure_rename as native
 from autoshop_bridge.projects import inventory
@@ -85,6 +85,65 @@ def candidates(manifest, blobs, changes):
     return output, dict(renamed_members=renamed, metadata_updates=metadata,
                        references_updated=False, reference_check="not_performed_by_design",
                        unchanged_unparsed_objects=skipped, compile_pending=True)
+
+
+def editor_preflight(project, target, original, candidate):
+    """Check the editor's one-file save against the complete rename plan."""
+    from autoshop_bridge.projects import registration_baseline
+    from autoshop_bridge.workflows.offline_fb_creation import _snapshot
+
+    hcp = inventory.select_project(project)
+    registration = registration_baseline.registration_for(hcp)
+    if registration is None:
+        raise BridgeError('Structure editor rename requires --project-registration-baseline from the closed project.')
+    if hcp.parent not in target.parents:
+        raise BridgeError('Structure editor workspace target is outside the selected project.')
+    name = target.relative_to(hcp.parent).as_posix()
+    raw = registration[0]
+    registered = offline._registered(hcp.parent, raw)
+    if name not in registered:
+        raise BridgeError('Structure editor rename requires the exact registered structure.')
+    locked = {hcp.name: raw}
+    baseline = _snapshot(hcp, locked)
+    if baseline.get(name) != sha256(original.raw):
+        raise ConflictError('Saved structure changed since the editor workspace was exported.')
+    # The editor can add members only at the tail. Match pre-existing rows by
+    # position to fold sequential renames through temporary names into one map.
+    renames = [dict(old=left.name, new=right.name) for left, right in zip(original.rows, candidate.rows)
+               if left.name != right.name]
+    blobs = {name: original.raw}
+    for file in registered:
+        if Path(file).suffix.casefold() in ('.fb', '.gvt', '.fbi'):
+            path = offline._member(hcp.parent, file)
+            blobs[file] = inventory.bounded_read(path)
+            if sha256(blobs[file]) != baseline.get(file):
+                raise ConflictError('Structure rename dependency changed during preflight: ' + file)
+    if renames:
+        request = dict(schema=1, structures=[dict(file=name, renames=renames)])
+        planned, details = candidates(dict(registered=registered), blobs, request)
+        dependencies = sorted(planned.keys() - {name})
+        if dependencies:
+            raise FormatRejection(
+                'AutoShop name-cell save leaves associated initializer keys unchanged. Use structure-rename-plan/apply with the project closed.',
+                code='structure_editor_rename_requires_offline_metadata',
+                context=dict(phase='preflight', structure=name, files=dependencies,
+                             metadata_updates=details['metadata_updates'], editor_mutated=False),
+            )
+    else:
+        details = dict(renamed_members=[], metadata_updates=[], references_updated=False,
+                       reference_check='not_performed_by_design', unchanged_unparsed_objects=[], compile_pending=True)
+
+    ignore = (target.with_name(target.name + '.autoshop_bridge.lock'),)
+
+    def guard(saved_digest=None):
+        expected = baseline if saved_digest is None else {**baseline, name: saved_digest}
+        actual = _snapshot(hcp, locked, ignored=ignore)
+        changed = sorted(key for key in actual.keys() | expected.keys() if actual.get(key) != expected.get(key))
+        if changed:
+            raise ConflictError('Project files changed during structure editor rename: ' + ', '.join(changed))
+
+    guard()
+    return guard, details
 
 
 def plan(project, changes_file, workspace):

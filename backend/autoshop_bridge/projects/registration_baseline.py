@@ -197,7 +197,7 @@ def read_folder_layouts(receipt, raw):
     return layouts
 
 
-def verify_files(receipt, *, continued_draft_saves=None, observed_draft_disks=None):
+def verify_files(receipt, *, continued_draft_saves=None, observed_draft_disks=None, registered_target_hashes=None):
     """Verify disk baselines; a locked direct HCP still needs independent live proof.
 
     This deliberately does not fall back to an HCPP or grant structural edits.
@@ -224,6 +224,11 @@ def verify_files(receipt, *, continued_draft_saves=None, observed_draft_disks=No
                    else 'Continued save must bind a registered program or named table and an exact hash.')
     expected_hashes = dict(receipt['native_hashes'])
     expected_states = dict(receipt['registered_file_states'])
+    for name, digest in (registered_target_hashes or {}).items():
+        _require(name not in expected_hashes and expected_states.get(name, {}).get('state') == 'present'
+                 and _hash(digest), 'registration_stale',
+                 'A registered configuration target requires a captured file and exact current hash.')
+        expected_states[name] = dict(state='present', sha256=digest)
     for name, digest in changes.items():
         _require(name in expected_hashes and name in expected_states and _hash(digest)
                  and Path(name).suffix.lower() in suffixes,

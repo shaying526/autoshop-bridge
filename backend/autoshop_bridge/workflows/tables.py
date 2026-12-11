@@ -130,7 +130,11 @@ def load(workspace, *, editor_project=None):
              and type_context.descriptor(op.get("data_type")) is None
              and type_context.builtin_array(op.get('data_type')) is None]
     if obj.kind == "gvt":
+        structure_roots = {row.name: row.type_text for row in obj.rows if row.type_code == 64}
         for op in operations:
+            name = op.get('name')
+            if op['op'] == 'move' and isinstance(name, str) and name in structure_roots:
+                named.append(structure_roots[name])
             if op["op"] == "set" and op.get("field") == "data_type":
                 old, new = op.get("expected"), op.get("value")
                 if all(isinstance(kind, str) and kind.isidentifier() and type_context.descriptor(kind) is None
@@ -181,9 +185,9 @@ def _instance_namespace(target):
 
 
 def _gvt_editor_rename_baseline(project, target, original, candidate, operations, instance_files):
+    from autoshop_bridge.formats import gvt_monitor
     from autoshop_bridge.projects import inventory, registration_baseline
     from autoshop_bridge.projects.identifiers import easy522_soft_element, require_new_identifier
-    from autoshop_bridge.workflows.gvt_device import _default_watch_groups
     from autoshop_bridge.workflows.offline import _member, _registered
     from autoshop_bridge.workflows.offline_fb_creation import _snapshot
 
@@ -211,17 +215,11 @@ def _gvt_editor_rename_baseline(project, target, original, candidate, operations
     watch_name = watch.relative_to(hcp.parent).as_posix()
     before = inventory.bounded_read(_member(hcp.parent, watch_name)) if watch_name in hashes else None
     prior_names = [row.name for row in original.rows]
-    groups = [] if before is None else _default_watch_groups(before, allow_empty=True)
+    groups = [] if before is None else gvt_monitor.default_groups(before, allow_empty=True)
     if groups is None or len(groups) > len(prior_names) or (
             before is not None and sha256(before) != hashes[watch_name]):
         raise BridgeError('Unobserved GVT watch CSV layout for editor rename: {}.'.format(watch_name))
-    expected = []
-    for index, row in enumerate(candidate.rows):
-        prior = prior_names[index:index + 1]
-        preserved = groups[index] if index < len(groups) else []
-        expected.append(list(dict.fromkeys([row.name, *prior, *preserved])))
-    if len({item for group in expected for item in group}) != sum(map(len, expected)):
-        raise BridgeError('New GVT name conflicts with a watched declaration name.')
+    expected = gvt_monitor.renamed_groups(groups, prior_names, [row.name for row in candidate.rows])
 
     lock_targets = [*table_context.global_files(target.parent), *instance_files]
     ignored = [Path(path).with_name(Path(path).name + '.autoshop_bridge.lock') for path in lock_targets]
@@ -236,7 +234,7 @@ def _gvt_editor_rename_baseline(project, target, original, candidate, operations
                 if watch_name not in actual:
                     raise BridgeError('AutoShop unexpectedly removed the GVT watch CSV.')
                 contents = inventory.bounded_read(_member(hcp.parent, watch_name))
-                if _default_watch_groups(contents) != expected or sha256(contents) != actual[watch_name]:
+                if gvt_monitor.default_groups(contents) != expected or sha256(contents) != actual[watch_name]:
                     raise BridgeError('AutoShop changed the watch CSV outside the observed GVT rename layout.')
                 allowed[watch_name] = actual[watch_name]
                 watch_update = dict(file=watch_name, sha256=actual[watch_name], status='verified_rename_watch_refresh')
@@ -519,17 +517,19 @@ def editor_edit(
             "--dry-run does not open tabs; open first with table-editor-read --open."
         )
     manifest, obj, ops, result = load(workspace, editor_project=project)
+    context = manifest.get("editor_type_context", dict(types={}, hashes={}))
     move_requested = obj.kind == 'gvt' and any(op['op'] == 'move' for op in ops)
-    effective_moves = gvt_move.effective_moves(obj, ops) if move_requested else []
-    move_bindings = gvt_move.device_bindings(obj, effective_moves) if effective_moves else []
+    move_definitions = _type_definitions(context, manifest) if move_requested else None
+    effective_moves = gvt_move.effective_moves(obj, ops, move_definitions) if move_requested else []
+    move_bindings = gvt_move.device_bindings(obj, effective_moves, move_definitions) if effective_moves else []
     move_allocations = gvt_move.allocation_resets(obj, effective_moves)
     move_names = {operation['name'] for operation in effective_moves}
     moved_booleans = {row.name for row in obj.rows if row.name in move_names and row.type_code == 1}
+    moved_arrays = {row.name for row in obj.rows if row.name in move_names and row.type_code == 128}
+    moved_structures = {row.name for row in obj.rows if row.name in move_names and row.type_code == 64}
+    default_roots = moved_arrays | moved_structures
     if move_allocations:
         result = _clear_editor_allocations(parse(result, 'gvt'), move_allocations).raw
-    if obj.kind == "stru" and any(op.get("op") == "set" and op.get("field") == "name" for op in ops):
-        raise BridgeError("Structure member rename is implemented by table-apply or structure-rename-plan/apply with the project closed, including associated native metadata. Editor rename has not implemented that synchronization yet.")
-    context = manifest.get("editor_type_context", dict(types={}, hashes={}))
     named_structure_names = {op["name"] for op in ops if op["op"] == "add"
                      and op["data_type"] in context["types"] and context['types'][op['data_type']]['code']==64}
     # STRU named members have no independent initializer/address columns. Their
@@ -545,11 +545,21 @@ def editor_edit(
     member_changes = structure_type_changes(obj, parse(result, obj.kind), ops) if obj.kind == "stru" else []
     retype_names = {change["name"] for change in type_changes}
     resized_arrays = {change["name"] for change in type_changes if change["after"]["type_code"] == 128}
-    strict_retentions = retention_names | retype_names | {entry['name'] for entry in move_bindings}
+    checked_array_initials = resized_arrays | moved_arrays
+    strict_retentions = retention_names | retype_names | move_names
     edited = obj.raw != result
     if edited and not experimental and not dry_run:
         raise BridgeError("Table editor modifications require --experimental.")
     target = target_for(manifest)
+    structure_guard = None
+    if obj.kind == 'stru' and any(op['op'] == 'set' and op['field'] == 'name' and op['expected'] != op['value']
+                                  for op in ops):
+        from autoshop_bridge.projects.inventory import select_project
+        from autoshop_bridge.workflows.offline import _outside
+        from autoshop_bridge.workflows.structure_rename import editor_preflight
+
+        backup_root = _outside(backup_root or workspace / 'backups', select_project(project).parent)
+        structure_guard, rename_info = editor_preflight(project, target, obj, parse(result, 'stru'))
     position_info = {}
     if obj.kind == 'gvt' and any('before' in op or 'after' in op for op in ops):
         from autoshop_bridge.windows.declaration_edit import _read_gvt_companion
@@ -624,6 +634,8 @@ def editor_edit(
         locks.enter_context(table_context.lock_others(manifest, ops, target))
         if move_requested and backend is None:
             locks.enter_context(adapter.gvt_move_readback())
+        if renames and backend is None:
+            locks.enter_context(adapter.gvt_rename_readback())
         for path in sorted(bound_dependencies):
             dependency = Path(path)
             if dependency.suffix.casefold() == ".stru" or (
@@ -640,10 +652,12 @@ def editor_edit(
         if adapter.dirty():
             raise BridgeError("Table editor has unsaved changes.")
         array_verification=assert_native_table(obj, before, strict_retention_names=strict_retentions,
-                                              exact_array_initials=resized_arrays)
+                                              exact_array_initials=checked_array_initials)
         dependencies()
         if rename_guard:
             rename_guard()
+        if structure_guard:
+            structure_guard()
         prepare_rows=getattr(adapter,'prepare_edit_rows',None)
         if edited and (not dry_run or move_requested) and callable(prepare_rows):
             large_prepare = getattr(adapter, "prepare_large_field_edit_rows", None)
@@ -659,7 +673,7 @@ def editor_edit(
             if adapter.dirty():raise BridgeError('Table editor became dirty while preparing actual declaration metadata.')
             assert_hash(target,manifest['native_sha256'])
             array_verification=assert_native_table(obj, before, strict_retention_names=strict_retentions,
-                                                  exact_array_initials=resized_arrays)
+                                                  exact_array_initials=checked_array_initials)
             dependencies()
         requested_types = {op["data_type"] for op in ops if op["op"] == "add" and op["name"] in named_structure_names}
         for op in ops:
@@ -678,7 +692,7 @@ def editor_edit(
             if adapter.grid() != before or adapter.dirty():
                 raise BridgeError("Table changed during type selector preflight.")
         if move_requested and edited:
-            gvt_move.preflight(before, effective_moves, companion_before)
+            gvt_move.preflight(before, effective_moves, companion_before, default_roots, move_bindings)
         move_preview = [dict(name=name, before=address, after=UNALLOCATED_ADDRESS)
                         for name, address in move_allocations.items()]
         if dry_run:
@@ -737,15 +751,22 @@ def editor_edit(
         current = copy.deepcopy(before)
         cleared_allocations = dict(move_allocations)
         move_evidence = []
+        if default_roots and backend is None:
+            source = next(row for row in before if row['name'] in default_roots)
+            locks.enter_context(adapter.gvt_move_removal(source))
         stage = 'buffer_edit'
-        candidate_digest = sha256(result) if rename_guard or position_info else None
+        candidate_digest = sha256(result) if rename_guard or structure_guard or position_info else None
         try:
             for op in effective_moves if move_requested else ops:
                 desired = copy.deepcopy(current)
                 if op["op"] == "move":
                     movement = {}
                     move_evidence.append(movement)
-                    desired = gvt_move.move_row(adapter, current, op, before_insert, movement)
+                    if op['name'] in default_roots:
+                        desired = gvt_move.move_default_root(adapter, current, op, before_insert, movement,
+                                                            structure=op['name'] in moved_structures)
+                    else:
+                        desired = gvt_move.move_row(adapter, current, op, before_insert, movement)
                 elif op["op"] == "set":
                     index, row = next((i, r) for i, r in enumerate(desired) if r["name"] == op["name"])
                     field = op["field"]
@@ -775,7 +796,7 @@ def editor_edit(
                     if expected == value:
                         continue
                     row[field] = value
-                    if field == 'name':
+                    if field == 'name' and obj.kind == 'gvt':
                         row['full_name'] = value
                     if field == "initial_value":
                         row["initial_raw"] = value
@@ -835,6 +856,8 @@ def editor_edit(
                 dependencies()
                 if rename_guard:
                     rename_guard()
+                if structure_guard:
+                    structure_guard()
             if adapter.grid() != current or not adapter.dirty():
                 raise BridgeError("Table final readback/dirty state differs.")
             if companion_receipt is not None:
@@ -845,7 +868,8 @@ def editor_edit(
             if rename_guard or position_info:
                 candidate_digest = sha256(candidate.raw)
             array_verification=assert_native_table(candidate, current,strict_array_names=array_names,
-                                                   strict_retention_names=strict_retentions)
+                                                   strict_retention_names=strict_retentions,
+                                                   exact_array_initials=moved_arrays)
             write_json_new(
                 saved / "table_editor_expected.json",
                 dict(rows=current, native=candidate.document(),array_type_verification=array_verification),
@@ -877,6 +901,8 @@ def editor_edit(
                                                  changed=False)
             if watch_backup:
                 response['watch_backup'] = watch_backup
+            if renames and getattr(adapter, 'last_gvt_rename_readback', None):
+                response['gvt_rename_readback'] = adapter.last_gvt_rename_readback
             for field, proof in getattr(adapter, "last_field_readbacks", {}).items():
                 response[field + "_readback"] = dict(before_save=proof)
             if array_verification is not None:response['array_type_verification']=array_verification
@@ -887,6 +913,8 @@ def editor_edit(
                 stage = 'save'
                 if rename_guard:
                     adapter.save(before_dispatch=rename_guard)
+                elif structure_guard:
+                    adapter.save(before_dispatch=structure_guard)
                 elif position_info:
                     adapter.save(before_dispatch=before_insert)
                 else:
@@ -896,6 +924,8 @@ def editor_edit(
                 after = parse(after_raw, obj.kind)
                 if move_requested and after.raw != candidate.raw:
                     raise BridgeError('Saved GVT bytes differ from the approved declaration move and allocation reset.')
+                if structure_guard and after_raw != candidate.raw:
+                    raise BridgeError('Saved structure bytes differ from the approved member edits.')
                 if adapter.dirty():
                     raise BridgeError("Table is still dirty after save.")
                 if move_requested and backend is None:
@@ -907,7 +937,7 @@ def editor_edit(
                     raise BridgeError("Table view changed during save.")
                 array_verification=assert_native_table(after, current, strict_array_names=array_names,
                                                        strict_retention_names=strict_retentions,
-                                                       exact_array_initials=resized_arrays)
+                                                       exact_array_initials=checked_array_initials)
                 _assert_editor_saved(candidate, after, complex_names)
                 if obj.kind=='gvt' and any(row.name in builtin_array_names and row.initial_raw!='' for row in after.rows):
                     raise BridgeError('Saved ARRAY default native initializer differs from the observed empty record.')
@@ -916,6 +946,9 @@ def editor_edit(
                 if rename_guard:
                     update = rename_guard(sha256(after_raw))
                     response['editor_generated_files'] = [update] if update else []
+                if structure_guard:
+                    structure_guard(sha256(after_raw))
+                    response['non_target_unchanged'] = True
                 response.update(
                     status="table_editor_saved",
                     requires_manual_save=False,
@@ -934,6 +967,8 @@ def editor_edit(
                     if rename_guard:
                         update = rename_guard(sha256(after_raw))
                         response['editor_generated_files'] = [update] if update else []
+                    if structure_guard:
+                        structure_guard(sha256(after_raw))
                     response["status"] = "table_editor_saved_closed"
                 if companion_receipt is not None:
                     companion_after = _read_gvt_companion(companion)
@@ -946,7 +981,7 @@ def editor_edit(
             write_json_new(saved / "table_editor_result.json", response)
             return response
         except (BridgeError, OSError) as exc:
-            if rename_guard or position_info:
+            if rename_guard or structure_guard or position_info:
                 try:
                     actual = sha256(target.read_bytes())
                 except OSError:
@@ -955,7 +990,8 @@ def editor_edit(
                 state = ('unavailable' if actual is None else 'baseline_bytes' if actual == old_digest
                          else 'candidate_bytes' if actual == candidate_digest else 'different_bytes')
                 error_code = ('gvt_editor_move_partial' if move_requested
-                              else 'gvt_editor_rename_partial' if rename_guard else 'gvt_editor_insert_partial')
+                              else 'gvt_editor_rename_partial' if rename_guard
+                              else 'structure_editor_rename_partial' if structure_guard else 'gvt_editor_insert_partial')
                 raise FormatRejection(str(exc), code=error_code, context=dict(
                     phase=stage, backup=str(saved), watch_backup=watch_backup, disk_state=state, native_sha256=actual,
                     original_sha256=old_digest, candidate_sha256=candidate_digest,

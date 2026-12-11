@@ -521,8 +521,6 @@ def _control_symbol(control, symbols):
                 declaration['status'] = 'type_mismatch'
         return dict(declaration, kind='array_element', root_name=declaration['name'], name=control)
     declaration = symbols.lookup(control)
-    if declaration.get('complex_structure'):
-        return dict(declaration, status='unobserved_structure_control')
     if declaration['status'] == 'resolved' and declaration['data_type'] != 'BOOL':
         return dict(declaration, status='type_mismatch')
     return declaration

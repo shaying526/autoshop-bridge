@@ -244,7 +244,7 @@ python -B "$skill/examples/offline_smoke.py" --output $outLegacy
 python -B "$skill/examples/offline_development_smoke.py" --output $outOffline
 ```
 
-- 旧入口：A为ST同LF注释替换，B为另一目录的FC及局部变量，验证旧命令、唯一备份、回读、未知字节保护和恢复。
+- 历史兼容性测试：A 为 ST 注释替换，B 为另一目录的 FC 及局部变量。核对唯一备份、回读、原生字节保护和恢复。
 - 新offline：A/B均为一行零变量FB、ST、两个扁平结构和非空GVT，验证三个内部VAR BOOL/INT/DINT、两个结构INOUT、多行正文和两结构全局变量的export/check/build/apply/restore。检查plan/receipt外部摘要、未分配地址、旧记录、非目标及恢复字节。Windows用真实临时文件执行独占HCP守卫；其他平台明确skipped，不把模拟守卫当作通过。
 - B包含不同目录、中文/空格和完整搬包，从无关cwd调用，检查原包及搬移包保持。合成容器不证明AutoShop可加载或编译。
 - s11的offline冒烟另覆盖已有/空FC标量新增、旧记录/完整正文保持及完整恢复；仍不连接IDE或编译。

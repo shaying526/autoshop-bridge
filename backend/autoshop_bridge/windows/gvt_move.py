@@ -1,17 +1,18 @@
 """Move an existing GVT declaration through the observed AutoShop row menu."""
 
 from collections import Counter
-from codecs import BOM_UTF16_LE
 from uuid import uuid4
 
 from autoshop_bridge.errors import BridgeError
+from autoshop_bridge.formats.array_types import from_gvt_row
 from autoshop_bridge.formats.compile_allocations import (
     EASY522_DEVICE_ADDRESS, EASY522_DEVICE_AREAS, EASY522_GVT_SCALAR_BITS, EASY522_RETAINED_START,
 )
-from autoshop_bridge.formats.offline_globals import RETYPE_SCALARS, move_gvt_names
-from autoshop_bridge.formats.tables import UNALLOCATED_ADDRESS
+from autoshop_bridge.formats.gvt_monitor import blocks as _watch_blocks
+from autoshop_bridge.formats.offline_globals import RETYPE_SCALARS, flat_int_words, move_gvt_names
+from autoshop_bridge.formats.tables import UNALLOCATED_ADDRESS, registered_structure_definition
 from autoshop_bridge.windows.declaration_edit import NormalDeleteDriver, open_declaration_row_menu, _remaining
-from autoshop_bridge.windows.table_session import add_row
+from autoshop_bridge.windows.table_session import GVT_RETENTION_DISPLAY, add_row
 from tools.diagnostics.inspect_autoshop_ladder_editor import WinClipboard
 from tools.diagnostics.ladder_clipboard_snapshot import check_hglobal_formats, restore_hglobal, snapshot_hglobal
 
@@ -19,16 +20,15 @@ from tools.diagnostics.ladder_clipboard_snapshot import check_hglobal_formats, r
 _UDV_CLIPBOARD = 'H530 UDV Clip Format'
 _COPY_FIELDS = ('name', 'data_type', 'initial_raw', 'initial_value', 'retention', 'network',
                 'comment', 'device_address', 'id')
-_WATCH_HEADER = 'vertion\t1\ncheckposition\t1\nFullName\tVaule1\tvalue2\tvalue3\tvalue4\n'
-_WATCH_BLOCK = '_var_begin\n'
 _EMPTY_BOOL_WATCH = 'var_1\t\t\t\t\n'
 
 
-def effective_moves(table, operations):
+def effective_moves(table, operations, definitions=None):
     """Verify eligible native records and omit per-step no-ops."""
     by_name = {row.name: row for row in table.rows}
     names = [row.name for row in table.rows]
     result = []
+    complex_moves = []
     for operation in operations:
         name = operation['name']
         position = {side: operation[side] for side in ('before', 'after') if side in operation}
@@ -36,24 +36,49 @@ def effective_moves(table, operations):
         if expected != names:
             row = by_name[name]
             metadata = row.metadata
-            if (row.document()['data_type'] not in RETYPE_SCALARS
-                    or row.gvt_retention() is None or metadata['trailing_fields_raw'] != [0, 0]
+            if (row.gvt_retention() is None or metadata['trailing_fields_raw'] != [0, 0]
                     or metadata['related_type_code'] != row.type_code):
-                raise BridgeError(f'GVT editor move requires a supported scalar and observed record fields: {name}.')
+                raise BridgeError(f'GVT editor move has unobserved native record fields: {name}.')
+            if row.type_code == 128:
+                array = from_gvt_row(row)
+                if array.element_type != 'INT' or len(array.dimensions) != 1 or row.initial_raw:
+                    raise BridgeError(f'GVT editor move requires a one-dimensional INT array with default initialization: {name}.')
+                complex_moves.append(name)
+            elif row.type_code == 64:
+                registered_structure_definition(row.type_text, definitions)
+                if row.initial_raw:
+                    raise BridgeError(f'GVT editor move requires a structure with default initialization: {name}.')
+                complex_moves.append(name)
+            elif row.document()['data_type'] not in RETYPE_SCALARS:
+                raise BridgeError(f'GVT editor move requires a supported native declaration type: {name}.')
             result.append(operation)
         names = expected
+    if complex_moves and len(result) > 1:
+        raise BridgeError('Apply one GVT array or structure move at a time with an independent readback.')
     return result
 
 
-def device_bindings(table, moves):
-    """Qualify the unchanged device extent of each bound scalar being moved."""
+def device_bindings(table, moves, definitions=None):
+    """Qualify the unchanged device extent of each supported bound declaration moved."""
     names = {operation['name'] for operation in moves}
     bindings = []
     for row in table.rows:
         device = row.metadata['device_address_text']
         if row.name not in names or not device:
             continue
-        bits, _ = RETYPE_SCALARS[row.document()['data_type']]
+        code, count = row.type_code, 1
+        if code == 64:
+            code = 4
+            count = flat_int_words(row, definitions)
+        elif code == 128:
+            array = from_gvt_row(row)
+            _, code, count = row.metadata['array_descriptor_raw']
+            if array.element_type != 'INT' or array.dimensions != (count,):
+                raise BridgeError(f'GVT move cannot verify the bound array extent for {row.name}: {device}.')
+        width = EASY522_GVT_SCALAR_BITS.get(code)
+        if width is None:
+            raise BridgeError(f'GVT move cannot verify the bound element width for {row.name}: {device}.')
+        bits = width * count
         area = 'M' if bits == 1 else 'D'
         match = EASY522_DEVICE_ADDRESS.fullmatch(device)
         if match is None or match[1] != area:
@@ -63,8 +88,7 @@ def device_bindings(table, moves):
         last = first + bits // unit - 1
         allocation = row.metadata['address_raw']
         retained = first >= EASY522_RETAINED_START
-        if (EASY522_GVT_SCALAR_BITS.get(row.type_code) != bits
-                or last >= capacity or first < EASY522_RETAINED_START <= last
+        if (last >= capacity or first < EASY522_RETAINED_START <= last
                 or row.gvt_retention() is not retained
                 or allocation not in (UNALLOCATED_ADDRESS, base + first * unit)):
             raise BridgeError(f'GVT move cannot verify the saved extent, retention or allocation for {row.name}: {device}.')
@@ -77,22 +101,6 @@ def allocation_resets(table, moves):
     source_names = {operation['name'] for operation in moves}
     return {row.name: row.metadata['address_raw'] for row in table.rows
             if row.name in source_names and row.metadata['address_raw'] != UNALLOCATED_ADDRESS}
-
-
-def _watch_blocks(raw):
-    if raw is None:
-        return []
-    if not raw.startswith(BOM_UTF16_LE):
-        raise BridgeError('Unknown GVT monitor CSV encoding for editor move.')
-    try:
-        header, *blocks = raw[len(BOM_UTF16_LE):].decode('utf-16-le').split(_WATCH_BLOCK)
-    except UnicodeError as exc:
-        raise BridgeError('Cannot decode the GVT monitor CSV for editor move.') from exc
-    if (header != _WATCH_HEADER
-            or any(not block.endswith('\n') or not block.partition('\t')[0]
-                   or any(line.count('\t') != 4 for line in block[:-1].split('\n')) for block in blocks)):
-        raise BridgeError('Unknown GVT monitor CSV records for editor move.')
-    return blocks
 
 
 def verify_watch_order(before, after, declaration_names, moved_bool_names=()):
@@ -136,12 +144,29 @@ def _copy_prefix(row):
     return '\t'.join(values) + '\t'
 
 
-def preflight(rows, moves, companion):
+def preflight(rows, moves, companion, default_roots=(), bindings=()):
     source_names = {operation['name'] for operation in moves}
+    by_name = {binding['name']: binding for binding in bindings}
+    watch = _watch_blocks(companion)
     for row in rows:
-        if row['name'] in source_names:
+        name = row['name']
+        if name in default_roots:
+            if row['initial_raw'] or row['initial_value'] != '...' or row['network'] != '私有':
+                raise BridgeError(f'GVT complex move requires the observed private default root: {name}.')
+            binding = by_name.get(name)
+            retained = binding['retention'] if binding is not None else False
+            if row['retention'] != GVT_RETENTION_DISPLAY[retained]:
+                raise BridgeError(f'GVT complex move could not verify retention for {name}.')
+            if binding is not None and (row['device_address'] != binding['device_address']
+                                        or row['bit_length'] != f"nBitLen:{binding['bit_length']}"):
+                raise BridgeError(f'GVT complex move could not verify the displayed device extent for {name}.')
+            blocks = [block for block in watch if block.partition('\t')[0] == name]
+            if blocks and blocks != [name + '\t\t\t\t\n']:
+                raise BridgeError(f'GVT complex move cannot preserve the current monitor block: {name}.')
+        elif name in source_names:
             _copy_prefix(row)
-    _watch_blocks(companion)
+    if source_names <= set(default_roots):
+        return
     clipboard = WinClipboard()
     try:
         check_hglobal_formats(clipboard)
@@ -248,3 +273,33 @@ def move_row(adapter, rows, operation, before_dispatch, evidence):
                     clipboard, original, expected_current_sequence=generated, expected_owner_pid=adapter.pid)
         finally:
             clipboard.close()
+
+
+def move_default_root(adapter, rows, operation, before_dispatch, evidence, *, structure):
+    """Use the IDE type selector so a complex default stays a native default."""
+    name = operation['name']
+    side = 'before' if 'before' in operation else 'after'
+    position = {side: operation[side]}
+    source = next(row for row in rows if row['name'] == name)
+    expected_names = move_gvt_names([row['name'] for row in rows], name, position)
+    ordinal = expected_names.index(name)
+    evidence.update(name=name, phase='remove_default_root', position=position, route='native_default_fields')
+    request = dict(position, op='add', name=name, data_type=source['data_type'], initial_value=None,
+                   comment=source['comment'])
+    remaining = NormalDeleteDriver(adapter, 'gvt').delete_row(name, rows, before_dispatch=before_dispatch)
+    if remaining != _remaining(rows, name) or not adapter.dirty():
+        raise BridgeError(f'GVT complex move changed surrounding rows while removing {name}.')
+    evidence['phase'] = 'insert_default_root'
+    before_dispatch()
+    actual = add_row(adapter, remaining, request, 'gvt', complex_type=structure, before_insert=before_dispatch)
+    if source['device_address']:
+        evidence['phase'] = 'restore_device_address'
+        before_dispatch()
+        actual = adapter.set_cell(name, 'device_address', '', source['device_address'])
+    target = actual[ordinal]
+    desired = dict(source, row=target['row'], id=target['id'], allocated_address='')
+    if ([row['name'] for row in actual] != expected_names or target != desired
+            or _remaining(actual, name) != remaining or not adapter.dirty()):
+        raise BridgeError(f'GVT complex move did not reproduce the full declaration and surrounding rows: {name}.')
+    evidence.update(phase='buffer_verified', before_ui_id=source['id'], after_ui_id=target['id'])
+    return actual

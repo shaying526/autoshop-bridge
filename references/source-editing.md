@@ -1,6 +1,6 @@
 # 正文、补丁、保存与恢复
 
-CLI 1.03补充：[关闭工程离线开发](offline-editing.md)处理已登记ST/FB增删行、FB空表首次标量/结构端口及GVT结构新增，必须采用独立offline工作目录/命令。下文旧正文或table入口的限制仍适用，不给旧build/apply添加不存在的参数，也不编辑只读variables.json。
+已关闭工程时，使用[离线开发](offline-editing.md)写入 ST、LiteST FB 或 FC 的完整正文。可按程序逻辑增删行，并在同批提交需要的声明操作。新建子程序和 FC 可直接提交初始正文。
 
 整理方式：AI 根据现有CLI和正文工作流程整理  
 当前状态：后台1.03的真实调用；示例名称为合成，不是默认目标  
@@ -246,15 +246,20 @@ python -B $bridge editor-position-return "$artifacts/symbol-origin.json" --pid $
 
 ## 文件直改模式（方法一）：关闭工程期间写原生
 
-用户已确认目标工程关闭且选择离线写入后，使用同一export/补丁流程，但不调用editor命令。
+关闭整个工程后，从当前直接 HCP 建立离线工作区。将 UTF-8 无 BOM 的完整正文保存为 `modified.st`，将下面的请求保存为同目录的 `changes.json`。把目标名替换为 HCP 中实际登记的相对文件名。
 
-```powershell
-python -B $bridge check $work --method file
-python -B $bridge build $work --output "$artifacts/program.candidate.ST" --experimental
-python -B $bridge apply $work --experimental
+```json
+{"schema":1,"targets":[{"file":"SBR_Demo.ST","source_file":"modified.st"}]}
 ```
 
-候选扩展名应匹配真实原生类型；FC用.FC、FB用.FB。`build`输出必须不存在；它不改目标。`apply`备份成功后覆盖manifest绑定的原生目标，返回`replaced`/`backup`/`sha256`。同LF、行记录匹配及外部基线检查不可省。FB/FC重开工程加载后再人工编译，旧会话通过不算验收。
+```powershell
+python -B $bridge offline-export --project $project --workspace "$artifacts/file-work"
+python -B $bridge offline-check --workspace "$artifacts/file-work" --changes "$artifacts/changes.json"
+$plan = python -B $bridge offline-build --workspace "$artifacts/file-work" --changes "$artifacts/changes.json" | ConvertFrom-Json
+python -B $bridge offline-apply --plan-file $plan.plan --expect-plan-sha256 $plan.plan_sha256 --backup-root "$artifacts/backups" --experimental
+```
+
+正文可以增删行。预检按各宿主已识别的原生布局处理行表。应用前核对计划摘要和备份，应用后重新打开工程，回读新正文并执行本轮编译。各宿主的布局和验收范围见[离线开发](offline-editing.md)。
 
 ## 恢复、编译反馈及多对象
 

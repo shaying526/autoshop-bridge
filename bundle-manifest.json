@@ -2,13 +2,13 @@
   "schema": 1,
   "name": "autoshop-bridge",
   "mode": "portable-bundled-runtime",
-  "skill_revision": "2026-12-08.s246",
+  "skill_revision": "2026-12-11.s266",
   "backend_version": "1.03",
   "license": "MIT",
   "generated_references": {
     "references/offline-editing.md": {
       "source": "docs/OFFLINE_DEVELOPMENT.md",
-      "source_sha256": "f1b886c99959da6e7400b6bec1d77585e32bf5a489fac2453645ce1cc96aefb2",
+      "source_sha256": "a17ba8a6de9adda9fe2640be039f236f7f7c5431bf4edcff503d95e6ca1ea16e",
       "transformation": "relocate_local_reference_links_only"
     }
   },
@@ -25,26 +25,28 @@
   "source_files": {
     "autoshop_bridge/__init__.py": "9f445bf71df6766c22bb56efd031085d116192620a19d8abe6e1010cc4494592",
     "autoshop_bridge/__main__.py": "ee08e47f3903fbb958e72b15f2e7e51d3545eb0ea1516a8c85f45cb094d83e0d",
-    "autoshop_bridge/cli.py": "d101619dc030f183071f73de32faa073b8a957e74cf45a6561b9afa5df7f6a4a",
+    "autoshop_bridge/cli.py": "7cde16e5d00c7e053e80eb18ab0af67b97ffc909408cfe30337dafe60e8596e6",
     "autoshop_bridge/errors.py": "81b9f490e3659b880969d627d1b76170b71f07f202202800eb1e1271b5367fc0",
     "autoshop_bridge/formats/__init__.py": "7779be9b94e403d403ddcb38acb5e1411a70e72a68f2a664a78abc10e9c01e3e",
     "autoshop_bridge/formats/array_types.py": "95b96ed4a9d365fd44b4983c2759d8176749ee7ef29234396ece79538fb6c979",
-    "autoshop_bridge/formats/compile_allocations.py": "8ad5643a1124607726ed60053100f8e26403bd5770824d0c8b9792bc0f8e8289",
+    "autoshop_bridge/formats/compile_allocations.py": "a24c486ca691f1da96b5ad7d29df62026f8484a93a8416aad4f1b54ddb6d03a7",
     "autoshop_bridge/formats/compile_locations.py": "ad37668d796cdfdd17298d21327f176b9d2555102c0c6956eb2f08adacd865e1",
     "autoshop_bridge/formats/compile_panel.py": "4ec98329876446c45832a699d761fe9a2b46fdefc4032570057d5e369ed6e14b",
     "autoshop_bridge/formats/declaration_delete.py": "5a14a4a5bf2b463d871bf5aeb3044b1ae3a993889362cce782cca069bee5174f",
     "autoshop_bridge/formats/declaration_types.py": "7649470104bd924ea8069e79aed1f8c5e77ff1c68dd583063c53f40f0f073915",
+    "autoshop_bridge/formats/device_comments.py": "ea35ffebf5335a301d6b25addbdcca28d973fa3794625da2c4b19391244b0e7a",
     "autoshop_bridge/formats/empty_table.py": "fd53cc575a51a26ec149c7d66ad73b431dfff47f139b782c38cbb15621c4de18",
     "autoshop_bridge/formats/fb.py": "df0b7412a6d206318042deab1474cb8fea695337fa1cc5f5f2f4fc7bec8f9428",
     "autoshop_bridge/formats/fc.py": "a9048571457a70bf14c93cd39fdc0e4182c0b68e3cbd71da0f2f8fe9efbbc741",
+    "autoshop_bridge/formats/gvt_monitor.py": "827e9b241276da98cecd4eaa9f2dac84f983255019643bc4e6d1d6ac332069b8",
     "autoshop_bridge/formats/instances.py": "3e215ee1a33593be875b267b0ad2dac7b0fadde7c05fcb8bc7018732f74edc14",
     "autoshop_bridge/formats/ladder_network.py": "86ed78cd54dc640054a920bb8a55878348bd5f1725c220069dfc2968e01d1976",
     "autoshop_bridge/formats/ladder_position.py": "aefef784c456973689bb87b8c41b1a4dad7e58c51c0e58b6cb96d5e145360156",
-    "autoshop_bridge/formats/modbus_tcp.py": "e35c84ad9eb0220db2d5ffc0f5ea814496084a9266b78c707de08e791732f91e",
+    "autoshop_bridge/formats/modbus_tcp.py": "f29762b50f9079f175209cc93613cddf09dc88aa31b1be662fa3fa350b1cc276",
     "autoshop_bridge/formats/native.py": "80a0000b7c7f60da40f9965fcf673c367f47fed1f2775ad290bc39961cd26c09",
     "autoshop_bridge/formats/object_copy.py": "449a2f9295b445912bae6a378798fa2e3cf58b7f8cc385d5dcde6ed54e6692b9",
     "autoshop_bridge/formats/offline_fc.py": "11633f6be11066e1aa3ac129d07c8baf17084e1b22412e4cc59f55007c643272",
-    "autoshop_bridge/formats/offline_globals.py": "41f03382a4e0ef4c2efe58ff6bc2a5ed6a97745a2f89a441aafcae9543309eaf",
+    "autoshop_bridge/formats/offline_globals.py": "0d5ebe9facd61c06bcf4e533600216396422f82862e94931a0ea76bcf2add786",
     "autoshop_bridge/formats/offline_instances.py": "b649583def95b1c3d774b0e9ba50fd8a5088de4c64d344d82bcbde2a28b24206",
     "autoshop_bridge/formats/offline_source.py": "6185884d269e3335e5dbafa8b6cfdbab3bf6afab6e5f283984c6bba40f74bbc4",
     "autoshop_bridge/formats/offline_variables.py": "7823e79c585cf33d3c382b40931497f9760af3d2a4ae3913ee206370e0dac0a7",
@@ -64,49 +66,54 @@
     "autoshop_bridge/projects/offline_guard.py": "b233a87f483a2317696acdad42ed502d750e913de78a30689fbf75a73dcbf50f",
     "autoshop_bridge/projects/program_folders.py": "b4c48c8153e9a83e7dd319e963e45ae5710120f21815d6ac1028d65c18164bcd",
     "autoshop_bridge/projects/query.py": "9d2403aa95699b36c2b90b1f867e477920098c995e4ab9d19e2cc18c2cd94822",
-    "autoshop_bridge/projects/registration_baseline.py": "13be3450fced002f59a02e5db05475fe3f0ab29dc48deed177f6595d026493ad",
+    "autoshop_bridge/projects/registration_baseline.py": "f9b76216067e00b2ce2aaf791b30e9c3e704bb7d99cd72b19df6a92ee0880f92",
     "autoshop_bridge/projects/registration_evidence.py": "887911fadff3933b5f1e510c511c9573c55a0c6cc8b923d7ebd68d869315b78a",
     "autoshop_bridge/projects/system_variables.py": "c06f0de735057fd3d1bf71917cbcd1f59a45bf64c3fed32ba30c323a4fcf0eae",
     "autoshop_bridge/projects/tables.py": "3a05c7954b8103c15beb8f19f1060628b4a12447c9d6cb51185880794c15d5c6",
     "autoshop_bridge/projects/types.py": "7bcad493b99b1a1273762bbd8535c099aacfeb04b1958e0a5f293792ac81bf32",
     "autoshop_bridge/service.py": "a9d2988fa33ede0183d0a44500f8f644d98c605ac5b738dbb52917a2b156f1f6",
-    "autoshop_bridge/storage.py": "a23d401741ae47b39e62144458796a9ec4f1fe0983df751352487880f15942ff",
+    "autoshop_bridge/storage.py": "c857865713039cedede754e5c4209af48b6ed6a57b9d7de98d707ba38d0c1419",
     "autoshop_bridge/windows/__init__.py": "ca0a80b6803a7b2b72a2c162bfb502b8165ffe02ce622d837c154a15c6261311",
-    "autoshop_bridge/windows/accessibility.cs": "e619587d5c04b7a5b3874d493b0155faa199077c049b90e5c54e9c576ef0543d",
-    "autoshop_bridge/windows/accessibility.ps1": "02aad9c1d6bd04ea01b8e25e20245e47c5d55d80c2e2d10eac82743a97e7cd52",
+    "autoshop_bridge/windows/accessibility.cs": "81e98bff8b8610e13a04bf75422f1cf2b8081a4915cbac2be69eee797ac5eb4f",
+    "autoshop_bridge/windows/accessibility.ps1": "0c6672499565fef55254c62b66150a922ecb1015b7ebca2f8053df1d61dfcb2c",
     "autoshop_bridge/windows/array_dialog.py": "50e32b45245a220ab81b0a2b8344fc676740293c84af24243e416b9964bd9ccc",
     "autoshop_bridge/windows/compile_font.py": "69676835750744aec44ff25ccc0f94b5fe6e37b1d1b499cc5261e4cdbf418b67",
     "autoshop_bridge/windows/creation.py": "dd9352e70d023364c7da2d0c96c267913035093e664c05a7e97bdb24ef376f1a",
     "autoshop_bridge/windows/creation_context.ps1": "b49eba7df7afa628ae3f7605310b6521da8ab9627dfa184956f6c7f8cf9f7388",
-    "autoshop_bridge/windows/declaration_edit.py": "85cfb966841ccdc785972c807e3cf39e48f309fed14524b0cad9e782fc3b73bd",
+    "autoshop_bridge/windows/declaration_edit.py": "4d26da59e7c837dee237cc723f2fb065b3780c3b5c0d878600caaaac2d9d8f3b",
+    "autoshop_bridge/windows/device_comment_table.py": "975f969721906756f48bf3709b779d1778a613034f6bec75264ff258034d3730",
     "autoshop_bridge/windows/editor.py": "17bbdde65d42f0ffdc1e262d0aa94ee8cad865b0a695f4f03978cfb1d044af62",
     "autoshop_bridge/windows/folder_tree.py": "89a928a495934e6d874491391ae08333ac72a114398f517bd639ea12fea3d9ca",
     "autoshop_bridge/windows/function_variables.py": "e292fdc42e9eb180b7a8efd0b791c621596ea6e63ba2a4f0b1c2daccb6dad909",
     "autoshop_bridge/windows/grid_host.cs": "e114cfb84aa9576c7a93d8fe93b851bc6bdc4bd0d328b48b028cafd3d57c1243",
     "autoshop_bridge/windows/grid_host.py": "ff1f3711dbf7b9faefe8eefc52df77b1704b183576f9d2db9247cb95378bd3b1",
     "autoshop_bridge/windows/grid_protocol.py": "d267b8b6c60a7eabc4e1eb37c6ebc6c34f964ac37c30c13e8d390b9939763a3b",
-    "autoshop_bridge/windows/grid_reader.cs": "5420e6e7538f03f5073aca9bfd2e3ab58e8658de4630dd5c36af543747b68167",
-    "autoshop_bridge/windows/gvt_move.py": "e9e0f02a5e24d2cd8962f9899d3dfc05e59f0456fd5733d6d41a82e1ed9c7f53",
+    "autoshop_bridge/windows/grid_reader.cs": "f5cfff4c047465c4d5997d9c949f034604ab7ae3a0c926364208662331d26e9b",
+    "autoshop_bridge/windows/gvt_move.py": "8a43020b5f3d0fba2ca46d2e0c818cdca1e2ce2bf6e7160f8b20e720721c4d25",
     "autoshop_bridge/windows/instance_edit.py": "33456ec349147c9fbb735a05e108353d4dc78a803b2c1f1669d362913592c484",
     "autoshop_bridge/windows/instance_session.py": "0286bbc39663230b7db9c87157735096bbd325e77286b2803b38ddb03373b4db",
     "autoshop_bridge/windows/ladder_controls.py": "ae03a6106286e20ab0869ecc6b2a462bcdb31644843893959912118a6ed5d763",
     "autoshop_bridge/windows/ladder_network.py": "5a2f11b6301d1bd0b26059e1d14cd44330192d35a9328d560f7e6b49b66e0c13",
+    "autoshop_bridge/windows/modbus_mapping.py": "a8ec87c85a4110b1526ac618e379bbf3d4d0a28fcee76c014689bcad1323ee7f",
     "autoshop_bridge/windows/new_objects.py": "37922cf0991c61a9529ee75316d013d24ebba1a8c2cfd6b6d3bb2db4b8fa836e",
     "autoshop_bridge/windows/program_tree.py": "17432e609f20f9399d85005f9837d58912a45c1eccf2d2eb47a15172b5ea6029",
     "autoshop_bridge/windows/project_identity.py": "0a92b4079d768258e7587da8a451f34bc36d56de64f8d4bf87b11e2b975f8597",
     "autoshop_bridge/windows/project_lifecycle.py": "cf3d00181d422523a84dc7bcc7a5413e9e557051ccf3444682900c451da20e2e",
-    "autoshop_bridge/windows/project_registration.py": "51e92c2a48147fa05fb2c69faf33b153b9a6b5318bd84a326f3295afba8de174",
+    "autoshop_bridge/windows/project_registration.py": "d71c3264018265f605ebebd67ad5b43bc8f5c020c5b8de860583d18ae4ff5033",
     "autoshop_bridge/windows/registration_observer.py": "99e362ddc40d095a7154e9dc173c8534d66886b960fef7672d747066a265c3a1",
-    "autoshop_bridge/windows/session.py": "f1cc81eb7b723776d0620d2e440f79bb9cf7aa6cfc0052501c6108e673a20b6b",
+    "autoshop_bridge/windows/session.py": "820d0f65c00304f0ee5ba013482b35c216b2a325bc0c065944260602ecf45265",
     "autoshop_bridge/windows/session_observation.py": "3d42798c55c1bd5ae7bf96764d351b6056add3c916effa7cd41c6f1f1083d488",
-    "autoshop_bridge/windows/table_session.py": "1afbbd0c8ad33214dadeb81103832e873e37ea5063a80785ee7b913c9cce33a3",
+    "autoshop_bridge/windows/table_session.py": "ddcd68ee21c5c696190124d7aeffc0880d06252e9c3c3991edbb16254d165cd0",
     "autoshop_bridge/windows/tree_drag.py": "f48cbc642cb36c3540b13f9a63ff4ecc7682de4af1d14520bc2357f5746a4193",
     "autoshop_bridge/windows/variables.py": "5dc74d1d632a8ca5cc68418751bb0742fb1c07267162ad07d33cde11e0e59d8a",
     "autoshop_bridge/workflows/__init__.py": "791153a5eed3a9e773b6d93e081fd9b48ce54e0a2e7928d2fdec72311a68bd72",
     "autoshop_bridge/workflows/builds.py": "86c1eca53583707f33ebd6207c0b33f0a887bc4f0008ebf8bba76dd5c9d22e37",
     "autoshop_bridge/workflows/changes.py": "c5b06683429ded1dafb876f301c5be85caf7867003ab13912a92538adad837d8",
-    "autoshop_bridge/workflows/compile_run.py": "7d507e1934e3a7442d5ebf4f346f9b7479fd50de17c1cb7e4d4890de6aff7923",
-    "autoshop_bridge/workflows/declarations.py": "656df2cc52716b8492bcb0083ae3d4089ac477142ac0ec348d53f8c8ec407a64",
+    "autoshop_bridge/workflows/compile_run.py": "c93c746abe149ad892e3ff5ffd9c5f25495f8bf5434aa2deedabb18bdaebcf28",
+    "autoshop_bridge/workflows/declaration_review.py": "ffd297157d91797923d99965ec2f86fb00e5bbfea1fcb70187bbf7734e42388e",
+    "autoshop_bridge/workflows/declarations.py": "eb72494eecc34fe723bdc69b4cf21680b54362e1b7f2701f3dcd7bcd856a51d4",
+    "autoshop_bridge/workflows/device_comment_editor.py": "b80734dda8b368194f2838a9a3eef03ff6bb0e00471af8d1411959ff02293d19",
+    "autoshop_bridge/workflows/device_comments.py": "a65895dc88cc7a0554e2f252a3cf2a4adfac10a70b2730929c338c53649ca477",
     "autoshop_bridge/workflows/editor_draft.py": "54d963e75c380aec58bdea6b57b4cc80112c4228fe04144275ac56f3a7a29d91",
     "autoshop_bridge/workflows/editor_navigation.py": "2efcbeba1e085aef528214354e26dbd0cccd07cd10de5d7c863a81ee947d6f94",
     "autoshop_bridge/workflows/editor_positions.py": "c448c5c98f16c500c75fe397106c10eab866bcaacbbc1109be806369d6bce06f",
@@ -114,15 +121,16 @@
     "autoshop_bridge/workflows/editor_program_folder.py": "b6c53141e3196eb2db2652ebc76050fc6e8167fdd643a89d9a16f26de0b2f9ff",
     "autoshop_bridge/workflows/editor_replace_list.py": "be0ffac0ef124e1d01646cee36811ff3128d76b9326e7b762093cdbd220324bb",
     "autoshop_bridge/workflows/editor_save_list.py": "41f957228aea5723550e84198f745cac9deea28c24e1edaf354da9fb9c121590",
-    "autoshop_bridge/workflows/gvt_device.py": "0823e51daaefb06c5dee7ee6c868ddd1a5148f9ebd0018c7bf314dd135f97bbd",
+    "autoshop_bridge/workflows/gvt_device.py": "e815ae764729799c7569aa14be45cffca90aaa5d3e66011933e03f53b85cfd0f",
     "autoshop_bridge/workflows/instance_draft_save.py": "215837f437ab8d7a6fb2bbfb7d799dc7412e9ef56fa355f1b15329b25eb9889c",
     "autoshop_bridge/workflows/ladder_draft_save.py": "e6346731ecc2610a37f6ed752bafaf67687892941a79ca95960530bde9e3a1c1",
     "autoshop_bridge/workflows/ladder_network.py": "1124a5241868b7a3efb5550787ee8b3a6cc14e10953195185d0e46fd37db0629",
-    "autoshop_bridge/workflows/modbus_tcp.py": "f82b0781ed6ab70b92b71a6a124ce16ceba233877d8dd224405033f359188889",
+    "autoshop_bridge/workflows/modbus_editor.py": "ca30974a416bfb30291ecf00c184651d159fa685a2a7f0f9abd064e273ef1227",
+    "autoshop_bridge/workflows/modbus_tcp.py": "36c532c3ceb4c97a0bb38d55e646b5510c275b4a458fdf41c9b04252b156fc6d",
     "autoshop_bridge/workflows/object_copy.py": "40559638821e6d54f896890a020597624021689bf5c9668fc5a8a24836013c11",
     "autoshop_bridge/workflows/object_creation.py": "7bb1091ae0b481c9cb8fb0b87561734d4cc640d6c6f4d145057c1692a4ecd29e",
     "autoshop_bridge/workflows/object_import.py": "b43313a3e0fcd8f8701458da957228507be892ae11d1784aa0ea54e790f912e6",
-    "autoshop_bridge/workflows/offline.py": "06f0581a27afb2ea9dd85bb06777c4b72f5f4c073ed63f5e107d564d37c0cba4",
+    "autoshop_bridge/workflows/offline.py": "d9a97fe07507df24417d53deead05703bd53a66612f9743737efd7cabef9c503",
     "autoshop_bridge/workflows/offline_fb_creation.py": "d432f907dccc04fd733d9c3b118ec7d8493d057d06204b0ff6d1246c8ec231f1",
     "autoshop_bridge/workflows/program_draft_save.py": "4bd901a7120ee5fc1341e9cc693664e4414d49b86bc40338248247ec4a48db4f",
     "autoshop_bridge/workflows/program_folder.py": "b78667789847388ecabfab725d8bb112628a7a19058a8b1d7eb916075ca8cbca",
@@ -131,17 +139,19 @@
     "autoshop_bridge/workflows/project_editor_diff.py": "f8a1c2693f252b32e91576d2ed28210dc9f04c8c0a8686fdcb5794c67b07948f",
     "autoshop_bridge/workflows/project_lifecycle.py": "acaaf9b0404f4b9bf3ba160baacc43d6459d4ca500880a84a92d59b977991edb",
     "autoshop_bridge/workflows/source.py": "d9df7fb929597785e906daddc88f2374ce3c6091656b38640ff1755e85c1cdc8",
-    "autoshop_bridge/workflows/structure_rename.py": "3dca2f0df0959a5641a7e5b86f3defaf826a4f7a4ac47b623b30d9937645aa72",
+    "autoshop_bridge/workflows/structure_rename.py": "d2a5814afb6aa594ceb6eca2683ca32a1fed49c04c3aa8b8cf339201d99c12f6",
     "autoshop_bridge/workflows/table_diff.py": "4f0655e769d2d130718036eb1a74161f6013597a79b33cf6082051c81bede5d6",
     "autoshop_bridge/workflows/table_draft_save.py": "9d5e2e25275bca10e11eb493e8014179d4cc5eedcbc66f120934b810b802e6ad",
-    "autoshop_bridge/workflows/tables.py": "88c1ef6e982f5f741c1718c4a889aa5f6bc259f687b1672c1164edd61b1c3982",
+    "autoshop_bridge/workflows/tables.py": "0df419b9a0e82d303886e989a54e400780cfbf942e78d051580d72d84614c115",
     "autoshop_bridge_cli.py": "6dee6e756f1838c4e77e407196ed8cd3d892d44bae1cc3ac2028f8a8db8f7fa9",
     "tools/diagnostics/inspect_autoshop_ladder.py": "9f7d83122739bd2a69cb4fecd9506e8d1d697aab13f082ad7fb2a5adfd47c5e9",
     "tools/diagnostics/inspect_autoshop_ladder_editor.py": "7a6d116337b6452bf0f6df0b2ebae97bb86870fa6fdb16748b4ea10e8aca8013",
     "tools/diagnostics/ladder_clipboard.py": "187e8e5a416d4b8055498b3d3a29460291c047f0fdf20db2bc936213d66a7b07",
     "tools/diagnostics/ladder_clipboard_snapshot.py": "63b58e2d0da5b873b727e1a3f01befd4933959f4dc598e56e2cfafccab5948db",
     "tools/diagnostics/ladder_viewport.py": "dc50d5e4bee2e940309cd407b0b8c373d225c6c18faec52a3790500fb114344e",
-    "tools/diagnostics/inspect_autoshop_compile.py": "0115d29d1fb94308074cab3b619cffb2591a7212d5acc0533fc3ced3fbb139f2"
+    "tools/diagnostics/inspect_autoshop_compile.py": "0115d29d1fb94308074cab3b619cffb2591a7212d5acc0533fc3ced3fbb139f2",
+    "tools/diagnostics/modal_grid.py": "d143370975a0c50685f0a55b5a966df216364932de3b9a5fbce3a12cd22cf44f",
+    "tools/diagnostics/inspect_autoshop_modal_grid.ps1": "55b650c56a809b994b27256c0dd82a59512654a80ee70f5e41210bf88b011fa6"
   },
   "files": {
     "LICENSE": {
@@ -149,12 +159,12 @@
       "bytes": 1067
     },
     "README.md": {
-      "sha256": "6afc2d735da3d9cf004bf53bcbb25db925be211199ca0d83a9712c935514ea17",
-      "bytes": 16643
+      "sha256": "17d9ded6ec6651177cdfb7c74233e94c23b9262fb7a6ea5b75a0a4493d3d3fe9",
+      "bytes": 16626
     },
     "SKILL.md": {
-      "sha256": "5218f4ea53278c0d94bb1fde61a0fa8fff69c50ff9af5ab7c27b820987debef2",
-      "bytes": 54702
+      "sha256": "ace955417520436c28ce955e7a0ed287e75629bd42537b25cbb074e3efabb59d",
+      "bytes": 57298
     },
     "backend/autoshop_bridge/__init__.py": {
       "sha256": "9f445bf71df6766c22bb56efd031085d116192620a19d8abe6e1010cc4494592",
@@ -165,8 +175,8 @@
       "bytes": 63
     },
     "backend/autoshop_bridge/cli.py": {
-      "sha256": "d101619dc030f183071f73de32faa073b8a957e74cf45a6561b9afa5df7f6a4a",
-      "bytes": 81724
+      "sha256": "7cde16e5d00c7e053e80eb18ab0af67b97ffc909408cfe30337dafe60e8596e6",
+      "bytes": 87914
     },
     "backend/autoshop_bridge/errors.py": {
       "sha256": "81b9f490e3659b880969d627d1b76170b71f07f202202800eb1e1271b5367fc0",
@@ -181,8 +191,8 @@
       "bytes": 8698
     },
     "backend/autoshop_bridge/formats/compile_allocations.py": {
-      "sha256": "8ad5643a1124607726ed60053100f8e26403bd5770824d0c8b9792bc0f8e8289",
-      "bytes": 11133
+      "sha256": "a24c486ca691f1da96b5ad7d29df62026f8484a93a8416aad4f1b54ddb6d03a7",
+      "bytes": 13665
     },
     "backend/autoshop_bridge/formats/compile_locations.py": {
       "sha256": "ad37668d796cdfdd17298d21327f176b9d2555102c0c6956eb2f08adacd865e1",
@@ -200,6 +210,10 @@
       "sha256": "7649470104bd924ea8069e79aed1f8c5e77ff1c68dd583063c53f40f0f073915",
       "bytes": 2404
     },
+    "backend/autoshop_bridge/formats/device_comments.py": {
+      "sha256": "ea35ffebf5335a301d6b25addbdcca28d973fa3794625da2c4b19391244b0e7a",
+      "bytes": 3650
+    },
     "backend/autoshop_bridge/formats/empty_table.py": {
       "sha256": "fd53cc575a51a26ec149c7d66ad73b431dfff47f139b782c38cbb15621c4de18",
       "bytes": 1428
@@ -211,6 +225,10 @@
     "backend/autoshop_bridge/formats/fc.py": {
       "sha256": "a9048571457a70bf14c93cd39fdc0e4182c0b68e3cbd71da0f2f8fe9efbbc741",
       "bytes": 9039
+    },
+    "backend/autoshop_bridge/formats/gvt_monitor.py": {
+      "sha256": "827e9b241276da98cecd4eaa9f2dac84f983255019643bc4e6d1d6ac332069b8",
+      "bytes": 4775
     },
     "backend/autoshop_bridge/formats/instances.py": {
       "sha256": "3e215ee1a33593be875b267b0ad2dac7b0fadde7c05fcb8bc7018732f74edc14",
@@ -225,8 +243,8 @@
       "bytes": 4434
     },
     "backend/autoshop_bridge/formats/modbus_tcp.py": {
-      "sha256": "e35c84ad9eb0220db2d5ffc0f5ea814496084a9266b78c707de08e791732f91e",
-      "bytes": 9760
+      "sha256": "f29762b50f9079f175209cc93613cddf09dc88aa31b1be662fa3fa350b1cc276",
+      "bytes": 9746
     },
     "backend/autoshop_bridge/formats/native.py": {
       "sha256": "80a0000b7c7f60da40f9965fcf673c367f47fed1f2775ad290bc39961cd26c09",
@@ -241,8 +259,8 @@
       "bytes": 10994
     },
     "backend/autoshop_bridge/formats/offline_globals.py": {
-      "sha256": "41f03382a4e0ef4c2efe58ff6bc2a5ed6a97745a2f89a441aafcae9543309eaf",
-      "bytes": 25098
+      "sha256": "0d5ebe9facd61c06bcf4e533600216396422f82862e94931a0ea76bcf2add786",
+      "bytes": 25178
     },
     "backend/autoshop_bridge/formats/offline_instances.py": {
       "sha256": "b649583def95b1c3d774b0e9ba50fd8a5088de4c64d344d82bcbde2a28b24206",
@@ -321,8 +339,8 @@
       "bytes": 23133
     },
     "backend/autoshop_bridge/projects/registration_baseline.py": {
-      "sha256": "13be3450fced002f59a02e5db05475fe3f0ab29dc48deed177f6595d026493ad",
-      "bytes": 13755
+      "sha256": "f9b76216067e00b2ce2aaf791b30e9c3e704bb7d99cd72b19df6a92ee0880f92",
+      "bytes": 14187
     },
     "backend/autoshop_bridge/projects/registration_evidence.py": {
       "sha256": "887911fadff3933b5f1e510c511c9573c55a0c6cc8b923d7ebd68d869315b78a",
@@ -345,20 +363,20 @@
       "bytes": 23414
     },
     "backend/autoshop_bridge/storage.py": {
-      "sha256": "a23d401741ae47b39e62144458796a9ec4f1fe0983df751352487880f15942ff",
-      "bytes": 7073
+      "sha256": "c857865713039cedede754e5c4209af48b6ed6a57b9d7de98d707ba38d0c1419",
+      "bytes": 7436
     },
     "backend/autoshop_bridge/windows/__init__.py": {
       "sha256": "ca0a80b6803a7b2b72a2c162bfb502b8165ffe02ce622d837c154a15c6261311",
       "bytes": 59
     },
     "backend/autoshop_bridge/windows/accessibility.cs": {
-      "sha256": "e619587d5c04b7a5b3874d493b0155faa199077c049b90e5c54e9c576ef0543d",
-      "bytes": 86479
+      "sha256": "81e98bff8b8610e13a04bf75422f1cf2b8081a4915cbac2be69eee797ac5eb4f",
+      "bytes": 90890
     },
     "backend/autoshop_bridge/windows/accessibility.ps1": {
-      "sha256": "02aad9c1d6bd04ea01b8e25e20245e47c5d55d80c2e2d10eac82743a97e7cd52",
-      "bytes": 4481
+      "sha256": "0c6672499565fef55254c62b66150a922ecb1015b7ebca2f8053df1d61dfcb2c",
+      "bytes": 4886
     },
     "backend/autoshop_bridge/windows/array_dialog.py": {
       "sha256": "50e32b45245a220ab81b0a2b8344fc676740293c84af24243e416b9964bd9ccc",
@@ -377,8 +395,12 @@
       "bytes": 2401
     },
     "backend/autoshop_bridge/windows/declaration_edit.py": {
-      "sha256": "85cfb966841ccdc785972c807e3cf39e48f309fed14524b0cad9e782fc3b73bd",
-      "bytes": 24294
+      "sha256": "4d26da59e7c837dee237cc723f2fb065b3780c3b5c0d878600caaaac2d9d8f3b",
+      "bytes": 24377
+    },
+    "backend/autoshop_bridge/windows/device_comment_table.py": {
+      "sha256": "975f969721906756f48bf3709b779d1778a613034f6bec75264ff258034d3730",
+      "bytes": 6362
     },
     "backend/autoshop_bridge/windows/editor.py": {
       "sha256": "17bbdde65d42f0ffdc1e262d0aa94ee8cad865b0a695f4f03978cfb1d044af62",
@@ -405,12 +427,12 @@
       "bytes": 1763
     },
     "backend/autoshop_bridge/windows/grid_reader.cs": {
-      "sha256": "5420e6e7538f03f5073aca9bfd2e3ab58e8658de4630dd5c36af543747b68167",
-      "bytes": 57901
+      "sha256": "f5cfff4c047465c4d5997d9c949f034604ab7ae3a0c926364208662331d26e9b",
+      "bytes": 61787
     },
     "backend/autoshop_bridge/windows/gvt_move.py": {
-      "sha256": "e9e0f02a5e24d2cd8962f9899d3dfc05e59f0456fd5733d6d41a82e1ed9c7f53",
-      "bytes": 12198
+      "sha256": "8a43020b5f3d0fba2ca46d2e0c818cdca1e2ce2bf6e7160f8b20e720721c4d25",
+      "bytes": 16178
     },
     "backend/autoshop_bridge/windows/instance_edit.py": {
       "sha256": "33456ec349147c9fbb735a05e108353d4dc78a803b2c1f1669d362913592c484",
@@ -427,6 +449,10 @@
     "backend/autoshop_bridge/windows/ladder_network.py": {
       "sha256": "5a2f11b6301d1bd0b26059e1d14cd44330192d35a9328d560f7e6b49b66e0c13",
       "bytes": 38132
+    },
+    "backend/autoshop_bridge/windows/modbus_mapping.py": {
+      "sha256": "a8ec87c85a4110b1526ac618e379bbf3d4d0a28fcee76c014689bcad1323ee7f",
+      "bytes": 21909
     },
     "backend/autoshop_bridge/windows/new_objects.py": {
       "sha256": "37922cf0991c61a9529ee75316d013d24ebba1a8c2cfd6b6d3bb2db4b8fa836e",
@@ -445,24 +471,24 @@
       "bytes": 31985
     },
     "backend/autoshop_bridge/windows/project_registration.py": {
-      "sha256": "51e92c2a48147fa05fb2c69faf33b153b9a6b5318bd84a326f3295afba8de174",
-      "bytes": 23950
+      "sha256": "d71c3264018265f605ebebd67ad5b43bc8f5c020c5b8de860583d18ae4ff5033",
+      "bytes": 24269
     },
     "backend/autoshop_bridge/windows/registration_observer.py": {
       "sha256": "99e362ddc40d095a7154e9dc173c8534d66886b960fef7672d747066a265c3a1",
       "bytes": 16696
     },
     "backend/autoshop_bridge/windows/session.py": {
-      "sha256": "f1cc81eb7b723776d0620d2e440f79bb9cf7aa6cfc0052501c6108e673a20b6b",
-      "bytes": 51758
+      "sha256": "820d0f65c00304f0ee5ba013482b35c216b2a325bc0c065944260602ecf45265",
+      "bytes": 51916
     },
     "backend/autoshop_bridge/windows/session_observation.py": {
       "sha256": "3d42798c55c1bd5ae7bf96764d351b6056add3c916effa7cd41c6f1f1083d488",
       "bytes": 7997
     },
     "backend/autoshop_bridge/windows/table_session.py": {
-      "sha256": "1afbbd0c8ad33214dadeb81103832e873e37ea5063a80785ee7b913c9cce33a3",
-      "bytes": 91523
+      "sha256": "ddcd68ee21c5c696190124d7aeffc0880d06252e9c3c3991edbb16254d165cd0",
+      "bytes": 95875
     },
     "backend/autoshop_bridge/windows/tree_drag.py": {
       "sha256": "f48cbc642cb36c3540b13f9a63ff4ecc7682de4af1d14520bc2357f5746a4193",
@@ -485,12 +511,24 @@
       "bytes": 9430
     },
     "backend/autoshop_bridge/workflows/compile_run.py": {
-      "sha256": "7d507e1934e3a7442d5ebf4f346f9b7479fd50de17c1cb7e4d4890de6aff7923",
-      "bytes": 54062
+      "sha256": "c93c746abe149ad892e3ff5ffd9c5f25495f8bf5434aa2deedabb18bdaebcf28",
+      "bytes": 55438
+    },
+    "backend/autoshop_bridge/workflows/declaration_review.py": {
+      "sha256": "ffd297157d91797923d99965ec2f86fb00e5bbfea1fcb70187bbf7734e42388e",
+      "bytes": 10499
     },
     "backend/autoshop_bridge/workflows/declarations.py": {
-      "sha256": "656df2cc52716b8492bcb0083ae3d4089ac477142ac0ec348d53f8c8ec407a64",
-      "bytes": 6132
+      "sha256": "eb72494eecc34fe723bdc69b4cf21680b54362e1b7f2701f3dcd7bcd856a51d4",
+      "bytes": 6643
+    },
+    "backend/autoshop_bridge/workflows/device_comment_editor.py": {
+      "sha256": "b80734dda8b368194f2838a9a3eef03ff6bb0e00471af8d1411959ff02293d19",
+      "bytes": 8679
+    },
+    "backend/autoshop_bridge/workflows/device_comments.py": {
+      "sha256": "a65895dc88cc7a0554e2f252a3cf2a4adfac10a70b2730929c338c53649ca477",
+      "bytes": 10660
     },
     "backend/autoshop_bridge/workflows/editor_draft.py": {
       "sha256": "54d963e75c380aec58bdea6b57b4cc80112c4228fe04144275ac56f3a7a29d91",
@@ -521,8 +559,8 @@
       "bytes": 39245
     },
     "backend/autoshop_bridge/workflows/gvt_device.py": {
-      "sha256": "0823e51daaefb06c5dee7ee6c868ddd1a5148f9ebd0018c7bf314dd135f97bbd",
-      "bytes": 32249
+      "sha256": "e815ae764729799c7569aa14be45cffca90aaa5d3e66011933e03f53b85cfd0f",
+      "bytes": 31277
     },
     "backend/autoshop_bridge/workflows/instance_draft_save.py": {
       "sha256": "215837f437ab8d7a6fb2bbfb7d799dc7412e9ef56fa355f1b15329b25eb9889c",
@@ -536,9 +574,13 @@
       "sha256": "1124a5241868b7a3efb5550787ee8b3a6cc14e10953195185d0e46fd37db0629",
       "bytes": 136798
     },
+    "backend/autoshop_bridge/workflows/modbus_editor.py": {
+      "sha256": "ca30974a416bfb30291ecf00c184651d159fa685a2a7f0f9abd064e273ef1227",
+      "bytes": 14477
+    },
     "backend/autoshop_bridge/workflows/modbus_tcp.py": {
-      "sha256": "f82b0781ed6ab70b92b71a6a124ce16ceba233877d8dd224405033f359188889",
-      "bytes": 104824
+      "sha256": "36c532c3ceb4c97a0bb38d55e646b5510c275b4a458fdf41c9b04252b156fc6d",
+      "bytes": 104707
     },
     "backend/autoshop_bridge/workflows/object_copy.py": {
       "sha256": "40559638821e6d54f896890a020597624021689bf5c9668fc5a8a24836013c11",
@@ -553,8 +595,8 @@
       "bytes": 34658
     },
     "backend/autoshop_bridge/workflows/offline.py": {
-      "sha256": "06f0581a27afb2ea9dd85bb06777c4b72f5f4c073ed63f5e107d564d37c0cba4",
-      "bytes": 63072
+      "sha256": "d9a97fe07507df24417d53deead05703bd53a66612f9743737efd7cabef9c503",
+      "bytes": 69195
     },
     "backend/autoshop_bridge/workflows/offline_fb_creation.py": {
       "sha256": "d432f907dccc04fd733d9c3b118ec7d8493d057d06204b0ff6d1246c8ec231f1",
@@ -589,8 +631,8 @@
       "bytes": 17729
     },
     "backend/autoshop_bridge/workflows/structure_rename.py": {
-      "sha256": "3dca2f0df0959a5641a7e5b86f3defaf826a4f7a4ac47b623b30d9937645aa72",
-      "bytes": 9711
+      "sha256": "d2a5814afb6aa594ceb6eca2683ca32a1fed49c04c3aa8b8cf339201d99c12f6",
+      "bytes": 13035
     },
     "backend/autoshop_bridge/workflows/table_diff.py": {
       "sha256": "4f0655e769d2d130718036eb1a74161f6013597a79b33cf6082051c81bede5d6",
@@ -601,8 +643,8 @@
       "bytes": 10921
     },
     "backend/autoshop_bridge/workflows/tables.py": {
-      "sha256": "88c1ef6e982f5f741c1718c4a889aa5f6bc259f687b1672c1164edd61b1c3982",
-      "bytes": 52882
+      "sha256": "0df419b9a0e82d303886e989a54e400780cfbf942e78d051580d72d84614c115",
+      "bytes": 55181
     },
     "backend/autoshop_bridge_cli.py": {
       "sha256": "6dee6e756f1838c4e77e407196ed8cd3d892d44bae1cc3ac2028f8a8db8f7fa9",
@@ -620,6 +662,10 @@
       "sha256": "7a6d116337b6452bf0f6df0b2ebae97bb86870fa6fdb16748b4ea10e8aca8013",
       "bytes": 34426
     },
+    "backend/tools/diagnostics/inspect_autoshop_modal_grid.ps1": {
+      "sha256": "55b650c56a809b994b27256c0dd82a59512654a80ee70f5e41210bf88b011fa6",
+      "bytes": 8204
+    },
     "backend/tools/diagnostics/ladder_clipboard.py": {
       "sha256": "187e8e5a416d4b8055498b3d3a29460291c047f0fdf20db2bc936213d66a7b07",
       "bytes": 7329
@@ -632,6 +678,10 @@
       "sha256": "dc50d5e4bee2e940309cd407b0b8c373d225c6c18faec52a3790500fb114344e",
       "bytes": 5339
     },
+    "backend/tools/diagnostics/modal_grid.py": {
+      "sha256": "d143370975a0c50685f0a55b5a966df216364932de3b9a5fbce3a12cd22cf44f",
+      "bytes": 7781
+    },
     "examples/offline_development_smoke.py": {
       "sha256": "c48824ede070df58bfcd53150a214ff92daabb5c5aa5a6f159822ed1740dd94d",
       "bytes": 33762
@@ -641,12 +691,12 @@
       "bytes": 8541
     },
     "references/capabilities.md": {
-      "sha256": "c426e0078e507628f6315207db9e26790763b78bd9ac312e46ed735915a37168",
-      "bytes": 97307
+      "sha256": "747ce5687ae76d4a1401ad55e99da9ca6287c65846cf8efe61e52ca778b94e6c",
+      "bytes": 102533
     },
     "references/data-editing.md": {
-      "sha256": "96131880b132c6634dc3a7a9a35d9128e0eea349246045997877caa41f02b48d",
-      "bytes": 108036
+      "sha256": "c4f67646a98d1b15116e2fbf3fb768c33f7d860289b83d92d12931857975ec5a",
+      "bytes": 113156
     },
     "references/declaration-editing.md": {
       "sha256": "6763b9c32495396f7dae7732144c0abe64638bdda2d41085171a797ae80a2ebe",
@@ -665,24 +715,24 @@
       "bytes": 51358
     },
     "references/offline-editing.md": {
-      "sha256": "f1d7f6e9cb63b1cc828d02235e5311814cc65f034ac58803bfe755eee72c7327",
-      "bytes": 83279
+      "sha256": "ce19a51b4bf480ed4e8defe2142333b77ad39714645e662136d95ded547e0b05",
+      "bytes": 86341
     },
     "references/project-registration.md": {
       "sha256": "a2436f5c1e8dbc71b121739be3b65cd09cd7734dbdb4d66dcb396bfad4700bb2",
       "bytes": 14285
     },
     "references/source-editing.md": {
-      "sha256": "9c3fec365e214007239c63dc7d073e0bcfd2472d1ca355146a27232703da269e",
-      "bytes": 26823
+      "sha256": "a1dd6471b8164bd53fea824358a20e9b6573a2a0616e6a81031bb1b9feef42c8",
+      "bytes": 27147
     },
     "references/structure-renaming.md": {
-      "sha256": "9f5f7876b1a9904d02b50e8b857a4017b69119e22aa54e30a8eaed5f41afbb5c",
-      "bytes": 6545
+      "sha256": "7d85359032c92846556afc85efec3c30bb03058abf6e292f08db297126663612",
+      "bytes": 7193
     },
     "references/validation.md": {
-      "sha256": "693c8f486930db52153aa9cfec71b3b43bb7adaaf1f42c62b32786113040168b",
-      "bytes": 54488
+      "sha256": "de15dbb936d6a567726536fb7c594ac22767334f5623a29036060c3af521ed77",
+      "bytes": 54489
     },
     "scripts/check_bundle.py": {
       "sha256": "22ac32dd9ea5bd867234fb7aa7353277bb32922fdde3e4d77bd9880ffc0949af",

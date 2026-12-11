@@ -563,6 +563,10 @@ class WindowsSession(Win32Editor):
         self.write_cell(variable, field, expected, value)
         return self.grid()
 
+    def commit_multiline_comment(self, grid, control, variable, value):
+        self.accessible("select_cell", grid, variable=variable,
+                        column=getattr(self, "columns", COLUMNS)["name"], expected=variable)
+
     def write_cell(self, variable, field, expected, value):
         """Commit one verified cell; the caller must verify the full batch table.
 
@@ -637,9 +641,8 @@ class WindowsSession(Win32Editor):
             multiline_comment = bool(style(control, -16) & 0x0004)  # GWL_STYLE, ES_MULTILINE
         if multiline_comment:
             # Enter inserts a line break in these controls. Commit with focus loss
-            # on the verified name cell in the same declaration row.
-            self.accessible("select_cell", grid, variable=variable,
-                            column=columns["name"], expected=variable)
+            # on a verified cell in the same declaration row.
+            self.commit_multiline_comment(grid, control, variable, value)
         else:
             self.post(control, 0x100, 13)
             self.post(control, 0x101, 13)

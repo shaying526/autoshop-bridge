@@ -112,6 +112,9 @@ public static class BridgeGridReader {
   public bool Watch;public List<string> Columns=new List<string>();
   public bool Hybrid;
   public bool RequireHybridFrame, AllowMoveCacheSequence;
+  public string[] RemovedMoveFields;
+  public bool AllowAbsentRemovedMoveRoot;
+  int removedMoveAliasRow;
   public bool SystemReadOnly;
   public List<int> DeclarationRows=new List<int>();
   int compactCount;
@@ -248,7 +251,18 @@ public static class BridgeGridReader {
    return position<=names.Count && row[1]==names[position-1] && row[0]==position.ToString()
     && row[2]!="" && row[5]!="" && row[6]!="" && row[10]=="" && row[11]=="";
   }
-  HybridInfo InspectHybrid(){
+  bool IsShiftedTailMoveDuplicate(HybridInfo info,int row,int rank,string[] values){
+   int tail=info.Roots.Count-1;
+   if(RemovedMoveFields==null || tail<1 || rank<0 || rank>=tail || info.Names[tail]!=RemovedMoveFields[1]
+      || row<=info.Roots[tail-1] || row>=info.Roots[tail] || info.Roots[rank]>=row
+      || values[0]!=(row+1).ToString() || !HybridMember(values[17],info.Names[tail-1]))return false;
+   var root=info.Records[info.Roots[rank]];
+   if(MissingRootFields(root).Count!=0)return false;
+   for(int c=1;c<12;c++)if(values[c]!=root[c])return false;
+   for(int c=12;c<17;c++)if(values[c]!="")return false;
+   return true;
+  }
+  HybridInfo InspectHybrid(bool inspectCompact=true){
    if(!Watch)throw new Exception("Hybrid inventory requires the observed GVT columns");
    for(int c=0;c<Columns.Count;c++)Observed(0,c);
    var info=new HybridInfo();var unique=new HashSet<string>(StringComparer.OrdinalIgnoreCase);string current=null;
@@ -273,12 +287,23 @@ public static class BridgeGridReader {
     if(values[11]!="" && (!Int32.TryParse(values[11],out id) || id<=0 || !ids.Add(id)))throw new Exception("Hybrid physical root ID is invalid or duplicated: "+name);
     if(values[10]!="" && !Regex.IsMatch(values[10],@"\AnBitLen:[1-9][0-9]*\z"))throw new Exception("Hybrid physical root bit length differs: "+name);
    }
+   if(!inspectCompact)return info;
    var rootSet=new HashSet<int>(info.Roots);int previousRank=-1;
    for(int row=1;row<=info.Names.Count;row++){
     if(rootSet.Contains(row))continue;
     var values=ObservedRow(row);info.Records.Add(row,values);
     if(BlankLeft(values))continue;
     string name=values[1];int rank=info.Names.IndexOf(name);
+    if(rank!=row-1 && (rank>=0 || AllowAbsentRemovedMoveRoot) &&
+       RemovedMoveFields!=null && removedMoveAliasRow==0 &&
+       RemovedMoveFields[0]==row.ToString()){
+     bool same=true;
+     for(int c=0;c<17;c++)if(values[c]!=(c<8?RemovedMoveFields[c]:""))same=false;
+     if(same){removedMoveAliasRow=row;continue;}
+    }
+    // A tail move can leave a shifted copy of a complete earlier root on a member row.
+    // Keep the physical observation, but do not use the duplicate as a declaration or an edit address.
+    if(IsShiftedTailMoveDuplicate(info,row,rank,values))continue;
     // Cut and temporary insertion can each shift a compact cache row by one before its ordinal repaints.
     bool previousMoveOrdinal=AllowMoveCacheSequence && rank==row-1 &&
      (values[0]==(row+1).ToString() || values[0]==(row-1).ToString());
@@ -338,7 +363,8 @@ public static class BridgeGridReader {
   List<int> HybridRoots(List<string> names){
    return ApplyHybrid(InspectHybrid(),names);
   }
-  List<int> ApplyHybrid(HybridInfo info,List<string> names,List<object[]> observedEditDifferences=null){
+  List<int> ApplyHybrid(HybridInfo info,List<string> names,List<object[]> observedEditDifferences=null,
+                        List<object[]> moveInitializerAliases=null){
    for(int i=0;i<info.Roots.Count;i++){
     int physical=info.Roots[i];var missing=MissingRootFields(info.Records[physical]);
     if(missing.Count>0)throw new Exception("HYBRID_ROOT_FIELDS_MISSING: physical_rows="+Rows+"; physical_row="+physical+"; full_name="+info.Names[i]+"; missing="+String.Join(",",missing.ToArray()));
@@ -349,13 +375,23 @@ public static class BridgeGridReader {
     bool numeric=PlainScalar(values[2]);
     if(info.Cache.TryGetValue(name,out sources))foreach(int source in sources){
      var cached=info.Records[source];
+     // After pasting an expanded root, an unchanged scalar can expose its
+     // initializer only in its full-identity alias on a preceding member row.
+     bool moveInitial=moveInitializerAliases!=null && numeric && sources.Count==1 &&
+      source==i+1 && source<root && values[3]=="" && values[4]=="" &&
+      cached[3]!="" && cached[4]!="" &&
+      cached[8]==values[8] && cached[9]==values[9] && cached[10]==values[10] && cached[11]==values[11];
      int[] columns=numeric?new int[]{1,2,3,4,5,6,7}:new int[]{1,2,5,6,7};
      foreach(int c in columns){
       if(cached[c]==values[c])continue;
+      if(moveInitial && (c==3 || c==4))continue;
       if(observedEditDifferences!=null && (c==2 || c==3 || c==4 || c==5 || c==7)){
        observedEditDifferences.Add(new object[]{name,c,source,root,cached[c],values[c]});
       }else if(c==3 || c==4)throw new Exception("Hybrid numeric cache/root initializer differs: "+name);
       else throw new Exception("Hybrid cache/root declaration field differs: "+name+" column "+c);
+     }
+     if(moveInitial){
+      hidden=source;moveInitializerAliases.Add(new object[]{name,source,root});
      }
      if(!numeric){
       // A newly opened GVT can omit the initializer from its compact cache
@@ -395,16 +431,33 @@ public static class BridgeGridReader {
     {"root_preorder_complete",true},{"stable_two_pass",verified},{"atomic_snapshot",false},{"native_values_used",false}};
   }
   public object RootInventory(){HybridInfo info=InspectHybrid();object inventory=InventoryFrom(info,true);StableHybrid();return inventory;}
+  public object RenameReadback(){
+   HybridInfo info=InspectHybrid(false);
+   var rows=new List<Dictionary<string,string>>();
+   foreach(int physical in info.Roots){
+    string[] values=info.Records[physical];
+    if(MissingRootFields(values).Count!=0)throw new Exception("Incomplete physical GVT rename row: "+values[17]);
+    var row=new Dictionary<string,string>();
+    for(int c=0;c<Columns.Count;c++)row[Columns[c]]=c==0?(rows.Count+1).ToString():values[c];
+    rows.Add(row);
+   }
+   StableHybrid();
+   return new Dictionary<string,object>{{"rows",rows},{"stable_two_pass",true},{"physical_rows",Rows},
+    {"expanded_rows",Rows-rows.Count-2},{"scope","physical_gvt_rename_roots"}};
+  }
   public object SingleHybridFrame(bool observeEditDifferences){
    HybridInfo info=InspectHybrid();object inventory=InventoryFrom(info,false);bool missing=false;
    foreach(int row in info.Roots)if(MissingRootFields(info.Records[row]).Count!=0)missing=true;
    object grid=null;
    if(!missing){
     var differences=observeEditDifferences?new List<object[]>():null;
-    var names=new List<string>();ApplyHybrid(info,names,differences);var rows=new List<Dictionary<string,string>>();
+    var moveAliases=AllowMoveCacheSequence?new List<object[]>():null;
+    var names=new List<string>();ApplyHybrid(info,names,differences,moveAliases);var rows=new List<Dictionary<string,string>>();
     for(int i=0;i<names.Count;i++){
      var row=new Dictionary<string,string>();var physical=info.Records[info.Roots[i]];
-     for(int c=0;c<Columns.Count;c++)row[Columns[c]]=c==0?(i+1).ToString():c==3?info.Records[DeclarationRows[i]][3]:physical[c];
+     bool moveInitial=moveAliases!=null && PlainScalar(physical[2]) && DeclarationRows[i]!=info.Roots[i];
+     for(int c=0;c<Columns.Count;c++)
+      row[Columns[c]]=c==0?(i+1).ToString():c==3 || (c==4 && moveInitial)?info.Records[DeclarationRows[i]][c]:physical[c];
      rows.Add(row);
     }
     var meta=new Dictionary<string,object>{{"read_scope","declarations"},{"declaration_rows",names.Count},
@@ -415,6 +468,8 @@ public static class BridgeGridReader {
      {"declaration_layout","hybrid_compact_and_physical_roots"},{"physical_root_rows",info.Roots},{"hidden_initializer_rows",DeclarationRows},
      {"stable_two_pass",false},{"atomic_snapshot",false}};
     if(differences!=null)meta["observed_edit_cache_differences"]=differences;
+    if(moveAliases!=null && moveAliases.Count>0)meta["move_scalar_initializer_aliases"]=moveAliases;
+    if(removedMoveAliasRow!=0)meta["removed_move_alias"]=new object[]{RemovedMoveFields[1],removedMoveAliasRow};
     grid=new Dictionary<string,object>{{"schema",2},{"rows",rows},{"metadata",meta}};
    }
    var keys=new List<int>(hybridCells.Keys);keys.Sort();var cells=new List<object>();var shapes=new List<object>();var seen=new HashSet<int>();
@@ -543,8 +598,14 @@ public static class BridgeGridReader {
  public static object ReadHybridFrame(IBridgeGridSource source){
   return ReadHybridFrame(source,false);
  }
- public static object ReadHybridFrame(IBridgeGridSource source,bool observeEditDifferences,bool allowMoveCacheSequence=false){
+ public static object ReadHybridFrame(IBridgeGridSource source,bool observeEditDifferences,bool allowMoveCacheSequence=false,
+                                     string[] removedMoveFields=null,bool allowAbsentRemovedMoveRoot=true){
   Stopwatch timer=Stopwatch.StartNew();var layout=new Layout(source);
+  if(removedMoveFields!=null && removedMoveFields.Length!=0){
+   if(!allowMoveCacheSequence || removedMoveFields.Length!=8)throw new Exception("Invalid GVT move cache checkpoint");
+   layout.RemovedMoveFields=removedMoveFields;
+   layout.AllowAbsentRemovedMoveRoot=allowAbsentRemovedMoveRoot;
+  }
   layout.AllowMoveCacheSequence=allowMoveCacheSequence;
   object frame=layout.SingleHybridFrame(observeEditDifferences);
   return new Dictionary<string,object>{{"schema",1},{"profile","autoshop-gvt-hybrid-frame-v1"},
@@ -564,6 +625,7 @@ public static class BridgeGridReader {
   }
   return count;
  }
+ public static object ReadGvtRenameRoots(IBridgeGridSource source){return new Layout(source).RenameReadback();}
  public static object ReadDiagnostic(IBridgeGridSource source){
   return DiagnosticRange(source,0,Int32.MaxValue,false);
  }
@@ -785,7 +847,9 @@ public static class BridgeGridReader {
 
  public static CellAddress CellCheckpoint(IBridgeGridSource source,int physicalRows,int sourceRow,int displayRow,int column,string[] sourceExpected,string[] displayExpected,string beforeFull,string afterFull,string variable,string expected,bool spare,out string[] sourceObserved,out string[] displayObserved){
   Layout layout=new Layout(source);
-  if(!layout.Watch || physicalRows!=layout.Rows || sourceExpected==null || displayExpected==null || sourceExpected.Length!=18 || displayExpected.Length!=18 || column<1 || column>=layout.Left || sourceRow<1 || sourceRow>=layout.Rows || displayRow<1 || displayRow>=layout.Rows)
+  // The first column after the compact declarations is the editable device
+  // address; allocation and live monitor fields remain outside this path.
+  if(!layout.Watch || physicalRows!=layout.Rows || sourceExpected==null || displayExpected==null || sourceExpected.Length!=18 || displayExpected.Length!=18 || column<1 || column>layout.Left || sourceRow<1 || sourceRow>=layout.Rows || displayRow<1 || displayRow>=layout.Rows)
    throw new Exception("Cell checkpoint columns/count/physical bounds differ");
   sourceObserved=new string[18];displayObserved=new string[18];
   for(int c=0;c<18;c++){
@@ -797,7 +861,7 @@ public static class BridgeGridReader {
   if(sourceObserved[column]!=expected)throw new Exception("Cell checkpoint requested baseline value differs");
   if(spare){
    int logical;
-   if(sourceRow!=displayRow || displayRow!=layout.Rows-1 || !variable.StartsWith("#row:",StringComparison.Ordinal) || !Int32.TryParse(variable.Substring(5),out logical) || logical<1)
+   if(column!=layout.Key || sourceRow!=displayRow || displayRow!=layout.Rows-1 || !variable.StartsWith("#row:",StringComparison.Ordinal) || !Int32.TryParse(variable.Substring(5),out logical) || logical<1)
     throw new Exception("Cell checkpoint spare identity differs");
    if(displayObserved[0]!="" && displayObserved[0]!=displayRow.ToString())throw new Exception("Cell checkpoint spare sequence differs");
    for(int c=1;c<18;c++)if(displayObserved[c]!="")throw new Exception("Cell checkpoint spare is not completely blank");

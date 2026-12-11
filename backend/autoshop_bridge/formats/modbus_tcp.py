@@ -43,8 +43,8 @@ def event_device(condition):
 
 
 def structure_member_operand(condition):
-    root, dot, member = condition.partition('.')
-    return bool(dot and root.isidentifier() and member.isidentifier())
+    parts = condition.split('.')
+    return len(parts) > 1 and all(part.isidentifier() for part in parts)
 
 
 def array_element_operand(condition):

@@ -48,6 +48,11 @@ try {
    [string]$r.project,[string]$r.program,[int]$r.physical_rows,[int]$r.source_row,[int]$r.display_row,[int]$r.column_index,
    [string[]]$r.expected_source_row,[string[]]$r.expected_display_row,[string]$r.before_full_name,[string]$r.after_full_name,
    [string]$r.variable,[string]$r.expected,[bool]$r.spare,[string]$r.step)
+ } elseif($r.action -in @('grid_after_gvt_move','grid_after_gvt_move_field_edit',
+                          'grid_after_gvt_move_save','grid_after_gvt_move_save_field_edit')) {
+  $value=[BridgeAccessibility]::ReadGvtMoveFrame([long]$r.main,[long]$r.target,[int]$r.pid,
+   [string]$r.project,[string]$r.program,$r.action.Contains('_save'),
+   $r.action.EndsWith('_field_edit'),[string[]]$r.removed_fields)
  } else {
   $value=[BridgeAccessibility]::Run([string]$r.action,[long]$r.main,[long]$r.target,[int]$r.pid,
    [string]$r.project,[string]$r.program,[string]$r.variable,[string]$r.column,[string]$r.expected)

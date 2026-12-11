@@ -33,7 +33,8 @@ def require_d_retype_allocator(registration):
         raise BridgeError("D-bound GVT retype requires the observed AutoShop V4.12.0.3 Easy522 allocator.")
 
 
-def _flat_int_words(row, definitions):
+def flat_int_words(row, definitions):
+    """Resolve the number of D words in an exact registered flat INT structure."""
     structure = tables.registered_structure_definition(row.type_text, definitions)
     if not all(member.type_code == tables.ADD_TYPES["INT"] and member.type_text in ("", "INT")
                for member in structure.rows):
@@ -50,7 +51,7 @@ def _d_retype_range(row, definitions):
     elif dtype and len(dtype.dimensions) == 1 and dtype.element_type in _D_NUMERIC:
         words = dtype.dimensions[0] * RETYPE_ARRAY_BITS[dtype.element_type] // 16
     elif row.type_code == 64:
-        words = _flat_int_words(row, definitions)
+        words = flat_int_words(row, definitions)
     else:
         raise BridgeError("Unsupported D-bound retype layout: " + row.name)
     address = row.metadata["device_address_text"]
@@ -72,7 +73,7 @@ def _existing_d_end(row, first, definitions):
         if dtype.element_type in RETYPE_ARRAY_BITS:
             return first + (prod(dtype.dimensions) * RETYPE_ARRAY_BITS[dtype.element_type] + 15) // 16
     if row.type_code == 64 and isinstance(definitions.get(kind), bytes):
-        return first + _flat_int_words(row, definitions)
+        return first + flat_int_words(row, definitions)
     raise BridgeError("Cannot verify D occupancy of {} ({}, {}).".format(row.name, kind, row.metadata["device_address_text"]))
 
 

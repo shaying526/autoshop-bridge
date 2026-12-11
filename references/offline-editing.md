@@ -19,6 +19,10 @@
 
 从 `gvt_order_changes` 核对每个目标的原始和最终序号，序号从 1 开始，新行的原始序号为 `null`。预检继续检查准确登记、同名冲突和工程文件哈希。移位保留每条已有声明的完整记录，包括初值、掉电保持和已经保存的地址。插入复用已有 GVT 新增类型，分配地址由 AutoShop 编译决定。应用后核对备份、完整原生记录、重开顺序，再执行全部编译。
 
+若表已有同名监视 CSV，使用新版 CLI 重新导出离线工作区。定点编辑要求监视根块与原声明一一对应，原有块随声明换序，新声明生成 AutoShop 观察到的空监视块。用 `gvt_monitor_changes` 核对 GVT 与 CSV 的配对和计划哈希。应用分别备份并回读两份文件。若返回部分完成，按回执核对实际已写文件，使用 `offline-restore --receipt-file … --expect-receipt-sha256 … --experimental` 恢复。遇到重复、错位或未知分组时预检会停止。缺少同名 CSV 时沿用原文件流程。定点操作涉及改名或删除时单独执行相应请求。
+
+主 GVT 的已见旧分组中，一个空的旧名称会出现在同一块的当前声明之前。若旧名称已不在表中，整个文件中旧名称和当前名称各出现一次，且该块只包含这两行，定点编辑会移除空旧行，并按准确的当前名称保留原监视值。`gvt_monitor_changes[].recovered_roots` 列出原序号、旧名称和保留的当前名称。旧行含监视值、存在重复归属或无法比对当前名称时，仍返回 `offline_gvt_monitor_layout`。
+
 ## 已有 GVT 声明调整长度
 
 保存并关闭工程，通过 `offline-export/check/build/apply` 修改已登记 GVT 的 `variable_operations`。适用未绑定软元件的显式 `STRING<n>`，以及 `BOOL`、`INT`、`DINT`、`REAL`、`BYTE`、`IP` 的一维和二维数组。保留注释和保持属性，清空该行的分配地址，由 AutoShop 重新分配。更换数组元素类型或维数会清空显式成员初值。同元素同维数的缩小保留边界内的已识别初值，二维按原坐标保留。
@@ -668,7 +672,7 @@ FB add字段如上。VAR/IN/OUT的BOOL/INT/DINT初值为OFF/ON或规范十进制
 
 GVT add精确字段为op/name/data_type/initial_value/comment。结构必须initial_value:null，新记录使用真实保存profile的未分配地址FFFFFFFF，交由IDE分配，不估算地址或复制旧地址。s16严格已识别空GVT也支持BOOL/INT/DINT和上述结构首项/后续追加，完整空容器前缀保持，未分配地址不复制。跨GVT/FBI及工程对象重名拒绝。同批修改结构再新增其引用暂不支持，分批刷新基线。结构表标量add/set复用原table逻辑，add没有category/initial_value。
 
-ST增删行支持原全零profile及s15已识别的词法折叠缓存profile（depth/header/expanded）。按相同逻辑行迁移原记录，删除行移除记录，新增/替换行用正常IDE已观察的中性记录；重建UTF8字节长度、LF+1计数及顺序索引，前缀保持。AutoShop加载/保存自行刷新词法缓存，不证明业务语法。未知值返回offline_unsupported_st_row_metadata，error_context有target、line（1起）、row_index、field、value、byte_offset、profile和reason；不清零未知字段或压成单行。滞后ST行表仍拒绝。FB沿真实IDE保存行为保留完整旧行元数据，更新正文长度和字节、重定位变量造成的嵌入边界，不伪称滞后行表已刷新。FC正文增删行另按本页s22独立profile保留完整旧行表，不能套ST迁移规则；LD写入不属于本入口，稳定旧build/apply限制保持。
+ST 增删行支持原全零布局及已识别的词法折叠缓存。按相同逻辑行迁移原记录，删除行移除记录，新增或替换行使用正常 IDE 保存中已观察的中性记录。重建 UTF-8 字节长度、行计数及顺序索引，保留前缀。未知值返回 `offline_unsupported_st_row_metadata` 以及对象、行号、字段、原值、偏移和原因。FB 按正常保存样本保留原行记录，更新正文和嵌入边界。FC 增删行按本页的原生条件保留完整旧行表。再次编辑前按实际 AutoShop 保存结果重新取得基线。
 
 s15实际37→28行的MAIN候选已在独立副本check/build/apply、恢复全115哈希、重放、重开完整回读及编译0错误；增行至30、删至27及回到原28行候选也已正式离线写入/重开回读。原结构/FB不重写，正文/引用及多文件安排由调用者负责。见[专项报告](validation.md)。请求仍为`{"schema":1,"targets":[{"file":"MAIN.ST","source_file":"MAIN-candidate.st"}]}`，source_file是相对changes.json的路径，不更换命令或额外传profile；用户需从实际工程重新export取得本轮基线。
 
@@ -727,3 +731,17 @@ STRU add只有`op/name/data_type/comment`，没有`category`或`initial_value`�
 先export冻结当前工程，再check/build核候选，显式apply后重新打开工程完整回读；只看到文件写入成功不能当成IDE加载或编译通过。同批先修改结构定义再新增其引用仍不自动取得新的资格，需按既有依赖基线规则分批刷新。方法二使用同样单表operations沿既有`table_editor_edit`，不改变关开工程、编译或PLC权限。
 
 s30[验收与交付证据](validation.md)记录实际完成结果，并导航至其规格与计划；本节是已完成批次的历史范围说明，不能代替当前工程的IDE加载或编译验证。
+## 导出及评审变量与接口清单
+
+使用 `offline-export` 建立关闭工程的工作区，再运行 `declarations-review` 导出 UTF-8 CSV。默认读取工作区中的已登记 FB、FC、STRU、GVT 和 FBI。若只需几张表或接口，重复传 `--file` 指定完整登记文件名。CSV 包含声明名、类型、类别、已有初值、已识别保持状态、软元件地址、已分配地址和注释。原生布局没有对应字段或取值未识别时，该列留空。回执的 `unavailable` 列出无法解析的文件。CSV 可在表格软件查看，前导单引号用于按文本显示疑似公式的原值。
+
+对已有声明，只编辑所选行的 `proposal`。例如填写 `{"set":{"comment":"评审确认","retention":true}}`。保留其余导出列。对新增声明，使用相应文件末尾的空模板，填写 `name` 和 `proposal`，例如 `{"add":{"data_type":"INT","initial_value":"21","comment":"新增计数"}}`。FB 或 FC 的新增字段沿该宿主原有离线格式填写。只选填过提案的行，表格顺序可调整。初值、类别等字段是否可写由原生离线预检决定。需要改型并设置旧类型没有的字段时，先完成改型并重新导出。
+
+```powershell
+python -B $bridge offline-export --project $hcp --workspace "$stage/review-work"
+python -B $bridge declarations-review --workspace "$stage/review-work" --file $gvt --file $fb --output "$stage/review.csv"
+python -B $bridge declarations-review-check --workspace "$stage/review-work" --csv "$stage/review.csv" --output "$stage/review-changes.json"
+python -B $bridge offline-build --workspace "$stage/review-work" --changes "$stage/review-changes.json"
+```
+
+预检回执的 `new`、`updates`、`unchanged`、`conflicts` 和 `missing` 分别记录新增、更新、无变化、冲突和无法定位。遇到选中行冲突、缺失或整批原生校验失败时，修正提案再重新检查。预检通过会生成标准离线变更 JSON，操作中带有每个字段的原值。确认计划摘要后，使用相同的 `offline-apply`、唯一备份与写后回读流程。该入口针对已保存的文件和关闭工程的工作区。打开标签的未保存缓冲需要单独审阅。

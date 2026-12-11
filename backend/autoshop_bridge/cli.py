@@ -113,6 +113,14 @@ def parser() -> argparse.ArgumentParser:
     cmd = commands.add_parser("declarations-read", help="Read declaration identities and definitions without ST source")
     cmd.add_argument("native", type=Path)
     cmd.add_argument("--output", type=Path)
+    cmd = commands.add_parser("declarations-review", help="Export a declaration review CSV from an offline workspace")
+    cmd.add_argument("--workspace", required=True, type=Path)
+    cmd.add_argument("--file", dest="files", action="append", default=[], help="Exact registered filename, repeatable")
+    cmd.add_argument("--output", required=True, type=Path)
+    cmd = commands.add_parser("declarations-review-check", help="Qualify selected CSV proposals and export offline changes")
+    cmd.add_argument("--workspace", required=True, type=Path)
+    cmd.add_argument("--csv", dest="csv_file", required=True, type=Path)
+    cmd.add_argument("--output", required=True, type=Path)
     cmd = commands.add_parser("instances-editor-initial-read", help="Read actual displayed instance member initial values")
     cmd.add_argument("--project", required=True, type=Path)
     cmd.add_argument("--table", required=True)
@@ -312,6 +320,59 @@ def parser() -> argparse.ArgumentParser:
     cmd.add_argument("--right-connection", type=int)
     cmd.add_argument("--local", action="append", default=[],
                      help="Exact local operand, e.g. D33, MyRealArray[0] or Station.Command (repeatable)")
+    for name, description in (
+        ("read", "Read the native mapping grid of a selected connection in an opened project"),
+        ("edit", "Preview or explicitly save existing Modbus mapping rows in AutoShop"),
+        ("connection-read", "Read a selected connection's IPv4, port, timeout and enable control in AutoShop"),
+        ("connection-edit", "Preview or explicitly save an existing Modbus connection's properties in AutoShop"),
+    ):
+        cmd = commands.add_parser("modbus-tcp-editor-" + name, help=description)
+        cmd.add_argument("--project", type=Path, required=True)
+        cmd.add_argument("--pid", type=int, required=True)
+        cmd.add_argument("--project-registration-baseline", dest="registration_file", type=Path, required=True)
+        cmd.add_argument("--connection", type=int, required=True)
+        if name.endswith("edit"):
+            changes_help = ("JSON row edits; set function_code, trigger or cycle_ms as needed"
+                            if name == "edit" else "JSON connection property edits")
+            cmd.add_argument("--changes", type=Path, required=True, help=changes_help)
+            cmd.add_argument("--expect-sha256", dest="expected_sha256", required=True)
+            mode = cmd.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--dry-run", action="store_true")
+            mode.add_argument("--save", action="store_true")
+            cmd.add_argument("--experimental", action="store_true")
+            cmd.add_argument("--backup-root", type=Path)
+
+    cmd = commands.add_parser("device-comments-read", help="Read saved direct device comments from a closed project")
+    cmd.add_argument("--project", required=True, type=Path)
+    cmd.add_argument("--address", dest="addresses", action="append", default=[], help="Exact device address (repeatable)")
+    cmd = commands.add_parser("device-comments-plan", help="Preview adding, replacing or clearing device comments")
+    cmd.add_argument("--project", required=True, type=Path)
+    cmd.add_argument("--changes", required=True, type=Path, help="UTF-8 JSON with address, expected comment and replacement")
+    cmd.add_argument("--output", required=True, type=Path, help="New plan file outside the project")
+    cmd = commands.add_parser("device-comments-apply", help="Apply a verified device comment plan to a closed project")
+    cmd.add_argument("--plan-file", required=True, type=Path)
+    cmd.add_argument("--expect-plan-sha256", required=True)
+    cmd.add_argument("--backup-root", required=True, type=Path, help="Backup directory outside the project")
+    cmd.add_argument("--experimental", action="store_true")
+    for name, description in (
+        ("read", "Read specified addresses in an opened AutoShop device table"),
+        ("edit", "Preview or explicitly save device comment edits in an opened AutoShop project"),
+    ):
+        cmd = commands.add_parser("device-comments-editor-" + name, help=description)
+        cmd.add_argument("--project", required=True, type=Path)
+        cmd.add_argument("--pid", required=True, type=int)
+        cmd.add_argument("--project-registration-baseline", dest="registration_file", type=Path, required=True)
+        cmd.add_argument("--open", dest="open_if_missing", action="store_true", help="Open the device table tab")
+        if name == "read":
+            cmd.add_argument("--address", dest="addresses", action="append", required=True, help="Exact address, repeatable")
+        else:
+            cmd.add_argument("--changes", type=Path, required=True, help="Same JSON operations as device-comments-plan")
+            cmd.add_argument("--expect-sha256", dest="expected_sha256", required=True, help="Saved table hash from editor read")
+            mode = cmd.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--dry-run", action="store_true")
+            mode.add_argument("--save", action="store_true", help="Edit the native buffer and explicitly save after verification")
+            cmd.add_argument("--backup-root", type=Path, help="Required for --save, outside the project")
+            cmd.add_argument("--experimental", action="store_true")
     cmd = commands.add_parser("modbus-tcp-import-plan", help="Preview selected mapping rows for an existing or new target connection")
     cmd.add_argument("--source", required=True, type=Path)
     cmd.add_argument("--target", required=True, type=Path)
@@ -569,7 +630,10 @@ def parser() -> argparse.ArgumentParser:
     cmd.add_argument("--limit", type=int, default=50)
     cmd.add_argument("--output", type=Path, help="New complete JSON difference report outside the project")
     cmd = commands.add_parser(
-        "table-editor-edit", help="Apply table workspace changes through AutoShop"
+        "table-editor-edit", help="Apply table workspace changes through AutoShop",
+        description="Preview or edit registered table declarations through AutoShop. Structure member renames "
+                    "require a project registration baseline. Use the closed-project rename plan when "
+                    "preflight identifies associated initializer keys to update.",
     )
     cmd.add_argument("workspace", type=Path)
     cmd.add_argument("--project", required=True, type=Path)
@@ -864,7 +928,7 @@ def _offline_command(command, args):
         "excluded_nonfile_registration_count", "declared_missing_count",
         "plan", "plan_sha256", "receipt", "receipt_sha256", "backup_run", "validation", "qualification", "error", "error_code", "error_context",
         "deletion_preflight_scope", "reference_check", "compile_pending", "cascade", "instance_type_choices",
-        "system_type_samples", "gvt_type_changes", "gvt_order_changes", "declaration_type_changes",
+        "system_type_samples", "gvt_type_changes", "gvt_order_changes", "gvt_monitor_changes", "declaration_type_changes",
         "gvt_renames", "automatic_reference_updates", "explicit_source_targets",
     ) if key in result}
     if isinstance(summary.get("manifest"), dict):
@@ -1090,12 +1154,25 @@ def _dispatch(args):
                 result = {key: result[key] for key in (
                     "status", "kind", "declcount", "native_sha256", "read_only")}
                 result["output"] = str(args["output"].resolve())
+        elif command in ("declarations-review", "declarations-review-check"):
+            from autoshop_bridge.workflows import declaration_review
+            handler = declaration_review.export if command == "declarations-review" else declaration_review.check
+            result = handler(**args)
         elif command == "gvt-retention-read":
             from autoshop_bridge.workflows import declarations
             result = declarations.read_gvt_retention(**args)
         elif command == "ethercat-pdo-read":
             from autoshop_bridge.projects import ethercat_pdo
             result = ethercat_pdo.read(**args)
+        elif command.startswith("device-comments-editor-"):
+            from autoshop_bridge.workflows import device_comment_editor
+            result = getattr(device_comment_editor, command.removeprefix("device-comments-editor-"))(**args)
+        elif command.startswith("device-comments-"):
+            from autoshop_bridge.workflows import device_comments
+            result = getattr(device_comments, command.removeprefix("device-comments-"))(**args)
+        elif command.startswith("modbus-tcp-editor-"):
+            from autoshop_bridge.workflows import modbus_editor
+            result = getattr(modbus_editor, command.removeprefix("modbus-tcp-editor-").replace("-", "_"))(**args)
         elif command.startswith("modbus-tcp-"):
             from autoshop_bridge.workflows import modbus_tcp
             operation = {"modbus-tcp-read": modbus_tcp.read, "modbus-tcp-review": modbus_tcp.review,
@@ -1144,7 +1221,7 @@ def _dispatch(args):
                       else getattr(service, command.replace("-", "_"))(**args))
     except (BridgeError, OSError) as exc:
         failure = {"status": "error", "error": str(exc)}
-        if command.startswith(("offline-", "modbus-tcp-", "gvt-device-")):
+        if command.startswith(("offline-", "modbus-tcp-", "gvt-device-", "declarations-review", "device-comments-")):
             from autoshop_bridge.projects.offline_guard import error_code
             failure["error_code"] = error_code(exc)
             if getattr(exc, "context", None) is not None:

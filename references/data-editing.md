@@ -88,7 +88,7 @@ python -B $bridge editor-declarations-delete --project $project --object $struct
 python -B $bridge editor-declarations-delete --project $project --object $structure --kind stru --pid $pidValue --project-registration-baseline "$artifacts/registration.json" --changes "$artifacts/delete.json" --expect-sha256 $nativeHash --experimental --save --backup-root $backups
 ```
 
-`--save` 明确请求落盘。已验删除后保留其他成员及原顺序，关闭再重开后与原生一致。成员改名及关联初始化字段使用[关闭工程的改名流程](structure-renaming.md)。
+`--save` 明确请求落盘。已验删除后保留其他成员及原顺序，关闭再重开后与原生一致。成员改名支持编辑器预检，需同步关联初始化键时用闭态计划。[结构成员改名](structure-renaming.md)
 
 ### 结构体成员原位改型
 
@@ -665,7 +665,7 @@ s16支持严格空GVT首项/第二项：标量使用下文普通add清单，结�
 
 已有结构成员改名支持field=name，使用[工程级改名与关联元数据](structure-renaming.md)。正文引用由AI另改并编译；table-apply不会只写结构后留下已知旧初值成员键。
 
-CLI 1.03补充：[关闭工程离线开发](offline-editing.md)处理已登记ST/FB增删行、FB空表首次标量/结构端口及GVT结构新增，必须采用独立offline工作目录/命令。下文旧正文或table入口的限制仍适用，不给旧build/apply添加不存在的参数，也不编辑只读variables.json。
+[关闭工程离线开发](offline-editing.md)支持已识别的 ST、LiteST FB 和 FC 正文增删行，以及 FB 接口和 GVT 声明新增。正文与声明可以在同一离线请求中提交。用 `variable_operations` 指定声明操作。
 
 s8明确删除走[声明删除](declaration-editing.md)的declarations-read/editor-declarations-delete或offline入口；不向本页旧编辑接口的清单添加delete。两模式不检查引用、不级联，完整性检查保留。窗口GVT读取已覆盖已观察的声明缓存/展开监视重叠布局，仍以实际窗口完整回读为准。
 
@@ -807,11 +807,23 @@ AutoShop V4.12.0.3 打开时，`table-editor-edit` 的 GVT `add` 也接受 `befo
 
 打开的 GVT 可以保持数组和结构的监视分支展开。标量换序按声明根名和逻辑序位预检，保存时核对原生声明和各监视块。展开的子项没有独立的声明序位。
 
+同一入口也可移动私有、默认空初值的一维 `INT[n]` 数组和已登记的结构体根。未绑定复杂根覆盖不保持的声明。Easy522 上的一维 `INT` 数组和扁平全 `INT` 结构可以保留已核对的 D 区绑定。结构根覆盖保持区和不保持区。12 个 `INT` 成员的根绑定 `D1670` 时，`gvt_preserved_device_bindings` 回显 `D1670`～`D1681`、192 位及 `retention: true`。每次移动一个复杂根。预检核对原生初值和当前监视条目，应用通过 AutoShop 类型控件保留空原生初值。此路径无需剪贴板，回执的 `route` 为 `native_default_fields`。
+
+将一维 INT 数组移到表尾的展开结构之后时，回读会核对实际声明根、成员全名称及原始物理行。成员行上行号偏移一位的声明副本，只有全部声明字段与前面的实际根一致才可识别。使用 `after` 指定最后一个声明根，保存后仍核对原生 GVT 和同名监视 CSV。
+
 ```json
 {"schema":1,"operations":[{"op":"move","name":"iStationStep","after":"iStationMode"}]}
 ```
 
-先检查 `--dry-run` 的 `gvt_order_changes` 和 `native_allocation_updates`。若目标行的显示 ID 或位长还未加载，预检会先滚动并读回实际字段，阶段信息见 `gvt_move_viewport_preparation`。原生剪切与粘贴会为被移动的行重建界面 ID，并清除已有编译分配地址，下一次 F7 由 AutoShop 重新分配。操作需要 Bridge 能完整保护的剪贴板格式。直接持久化用 `--experimental --save`，核对实际原生字节及同名 CSV 监视块。未传 `--save` 时先用 `table-editor-diff` 审查草稿。若回执为 `gvt_editor_move_partial`，检查阶段、备份、草稿和磁盘状态，再决定后续操作。
+```json
+{"schema":1,"operations":[{"op":"move","name":"arStationSamples","before":"gStationState"}]}
+```
+
+```json
+{"schema":1,"operations":[{"op":"move","name":"gCncYTx","before":"gCncYRx"}]}
+```
+
+先检查 `--dry-run` 的 `gvt_order_changes` 和 `native_allocation_updates`。若目标行的显示 ID 或位长还未加载，预检会先滚动并读回实际字段，阶段信息见 `gvt_move_viewport_preparation`。被移动行会获得新的界面 ID，已有编译分配地址会清除，下一次 F7 由 AutoShop 重新分配。标量的剪切与粘贴需要 Bridge 能完整保护的剪贴板格式。直接持久化用 `--experimental --save`，核对实际原生字节及同名 CSV 监视块。未传 `--save` 时先用 `table-editor-diff` 审查草稿。若回执为 `gvt_editor_move_partial`，检查阶段、备份、草稿和磁盘状态，再决定后续操作。
 
 ### 对照变量表草稿和磁盘
 
@@ -836,13 +848,15 @@ FB 和 FC 比较类别、类型、注释。FB 另比较已识别的同类型标�
 
 ### 已有 GVT 全局变量原位改名
 
-AutoShop V4.12.0.3 Easy522 已验 INT 标量和 BOOL 一维数组。改名保持声明行、初值、注释、保持属性、软元件映射和已存的原生分配值。操作使用准确旧名，并检查全局声明及已知软元件名称冲突。需要同时改型时，对同一声明分两批预检，分别核对原名和地址。
+AutoShop V4.12.0.3 Easy522 已验 INT 标量、BOOL 一维数组、D 区绑定的扁平 INT 结构根，以及带 INT 数组成员的未绑定保持结构根。改名保持声明行、初值、注释、保持属性、软元件映射和已存的原生分配值。操作使用准确旧名，并检查全局声明及已知软元件名称冲突。需要同时改型时，对同一声明分两批预检，分别核对原名和地址。
 
 ```json
 {"op":"set","field":"name","name":"OldCount","expected":"OldCount","value":"NewCount"}
 ```
 
 **文件直改。** 关闭整个工程。用 `offline-export`、`offline-check`、`offline-build`、`offline-apply`，将操作放在目标 GVT 的 `variable_operations` 中。要一起更新正文，把实际变更后的全文保存为项目外变更目录中的 `new-body.st`，将精确登记的程序文件和 `source_file` 加入同一 `targets`。核对预检 `gvt_renames` 和 `explicit_source_targets`。
+
+已有可识别的默认空值监视 CSV 时，`gvt_monitor_changes` 回显同一计划中的伴随文件。默认分组放入新名、保留旧名及其他监视项。有值或其他未识别的监视布局沿用原文件。
 
 ```json
 {
@@ -854,7 +868,7 @@ AutoShop V4.12.0.3 Easy522 已验 INT 标量和 BOOL 一维数组。改名保持
 }
 ```
 
-**编辑器。** 用 `table-export` 创建 GVT 工作区，将操作写到 `changes.json` 的 `operations`。捕获闭态工程基线，在同一 AutoShop 进程打开 GVT。先用 `--dry-run`，再显式保存。回执中的 `editor_generated_files` 可单列 AutoShop 的监视 CSV 刷新，已有监视文件在写前备份。
+**编辑器。** 用 `table-export` 创建 GVT 工作区，将操作写到 `changes.json` 的 `operations`。捕获闭态工程基线，在同一 AutoShop 进程打开 GVT。先用 `--dry-run`，再显式保存。展开分支导致紧凑名称滞后时，`gvt_rename_readback` 记录如何从实际监视根完整回读。回执中的 `editor_generated_files` 可单列 AutoShop 的监视 CSV 刷新，已有监视文件在写前备份。
 
 ```powershell
 python -B $bridge table-editor-edit "$stage/table" --project $hcp --table 变量表 --pid $pidValue --project-registration-baseline "$stage/registration.json" --dry-run
@@ -1021,3 +1035,40 @@ FBI新增逐格操作读取新行完整11列，并核对全部声明名称、计
 系统表只读：`system-variables-read --project PROJECT --definitions-dir USER_INSTALL_XML_DIR --table TABLE --limit 20`；或用`--type-name TYPE`/`--search TEXT`/`--offset N`有界查询。需要用户实际安装XML和工程型号，SVT占位不是空GVT，结果不是PLC在线值，不推算未知地址单位。
 
 新建LiteST需用户已从“程序块”打开正常对话框。`object-dialog --project PROJECT`读dialog_sha256，再`object-create-st --project PROJECT --name ExampleTask --source-file INITIAL_SOURCE --expect-dialog-sha256 HASH --experimental`。初始源码UTF8非空，最多1000行，名称ASCII字母开头、字母数字下划线1..59字符；软件可能自动加SBR_，以actual_name/target为准。创建和首次保存前分别备份，`st_created_saved`或`st_created_pending_registration`不等于编译；后者须处理真实工程保存，不重复创建。完整CLI现场另建尚待验证，不作为首次冒烟默认任务。
+## 软元件注释
+
+`device-comments-*` 读取并维护已登记 `VarList.gdt` 中的设备地址注释。工程保存关闭后执行。读取返回全部已保存注释，也可重复指定 `--address`；没有保存条目的地址列在 `missing_addresses`。梯形图网络标题和 GVT 变量注释各有独立入口。
+
+V4.12.0.3 Easy522 的写入覆盖 `D0`～`D7999`、`M0`～`M7999`，以及八进制 `X0`～`X1777`、`Y0`～`Y1777`。按 AutoShop 显示的地址填 `address`，例如 `X10`，写入会保留原地址文本。`expected` 使用读出的原注释，新增时用 `null`。`comment` 设为空字符串可清空。多行输入中的 LF 按 AutoShop 原生 CRLF 保存，每条注释上限 254 个 UTF-8 字节。系统地址注释由 AutoShop 提供。
+
+把下列请求保存为 UTF-8 的 `comments.json`。计划和备份放在工程目录外。
+
+```json
+{
+  "schema": 1,
+  "operations": [
+    {"address": "X10", "expected": null, "comment": "CNC 就绪输入"},
+    {"address": "M12", "expected": "旧说明", "comment": ""}
+  ]
+}
+```
+
+```powershell
+python backend/autoshop_bridge_cli.py device-comments-read --project .\Test\Test.hcp --address X10 --address M12
+python backend/autoshop_bridge_cli.py device-comments-plan --project .\Test\Test.hcp --changes comments.json --output comment-plan.json
+python backend/autoshop_bridge_cli.py device-comments-apply --plan-file comment-plan.json --expect-plan-sha256 <PLAN_SHA256> --backup-root .\backups --experimental
+```
+
+核对 `preview` 的旧值、新值、动作及 `plan_sha256`。应用会复核工程和计划基线，写后返回全部 `items`、`disk_readback_verified`、`non_target_unchanged` 及备份目录。备份中的 `original.native` 是替换前完整的 `VarList.gdt`。`partial` 回执记录失败阶段，先按实际落盘及备份核对。
+
+### 在编辑器中维护软元件注释
+
+适用于 V4.12.0.3 Easy522。先按[工程登记基线](project-registration.md)在闭态采集同进程的登记，再打开工程。`--open` 打开工程内的软元件表标签。命令需要干净的编辑状态，按表中实际显示的设备地址读取和选择注释列。读取工作可重复指定 `--address`；空注释返回 `null`。
+
+```powershell
+python backend/autoshop_bridge_cli.py device-comments-editor-read --project .\Test\Test.hcp --pid $AutoShopPid --project-registration-baseline project-baseline.json --address X10 --address D570 --open
+python backend/autoshop_bridge_cli.py device-comments-editor-edit --project .\Test\Test.hcp --pid $AutoShopPid --project-registration-baseline project-baseline.json --changes comments.json --expect-sha256 $DeviceTableSha256 --dry-run
+python backend/autoshop_bridge_cli.py device-comments-editor-edit --project .\Test\Test.hcp --pid $AutoShopPid --project-registration-baseline project-baseline.json --changes comments.json --expect-sha256 $DeviceTableSha256 --save --experimental --backup-root .\backups
+```
+
+`$DeviceTableSha256` 取自编辑器读取回执。显式保存时，先备份完整表，再核对写入的缓冲与尚未变化的磁盘基线，最后派发保存并完整回读 `VarList.gdt`。首次保存可能由 AutoShop 生成默认的 `ElemMemoryMgr.gdtx`，回执在 `generated_files` 单列。成功后可继续用同一登记基线读取当前注释，后续编辑使用新的表哈希。其他要求对全部登记文件执行旧哈希校验的命令继续使用新采集的登记基线。遇到 `partial` 时先核对 `phase`、`save_dispatched`、`observed_sha256` 及备份，再决定是否另起操作。

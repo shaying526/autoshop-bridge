@@ -36,16 +36,10 @@ def _bounded_regular_read(path):
     return path, raw
 
 
-def read(native, output=None):
-    """Read supported FB/FC/STRU/GVT/FBI definitions without returning ST source.
-
-    No Windows/AutoShop connection, reference approval or write authority is
-    implied. Optional JSON output is created exclusively and never overwritten.
-    """
-    kind = Path(native).suffix.lower().lstrip(".")
+def native_definitions(raw, kind):
+    """Read framed native declarations with their exact record hashes."""
     if kind not in ("fb", "fc", "stru", "gvt", "fbi"):
         raise BridgeError("Declarations read supports only .FB/.FC/.STRU/.GVT/.FBI files.")
-    path, raw = _bounded_regular_read(native)
     layout = kind
     if kind == "fb":
         try:
@@ -64,12 +58,27 @@ def read(native, output=None):
     elif kind == "fbi":
         definitions = instances.parse(raw)["instances"]
     else:
-        definitions = [row.document() for row in tables.parse(raw, kind).rows]
+        table = tables.parse(raw, kind)
+        definitions = [row.document() for row in table.rows]
+        if kind == "gvt":
+            for definition, row in zip(definitions, table.rows):
+                definition["retention"] = row.gvt_retention()
+    if len(definitions) != len(baselines):
+        raise BridgeError("Native declaration count differs from its record hashes.")
+    return layout, [dict(row, record_sha256=baseline["record_sha256"])
+                    for row, baseline in zip(definitions, baselines)]
+
+
+def read(native, output=None):
+    """Read supported FB/FC/STRU/GVT/FBI definitions without returning ST source."""
+    kind = Path(native).suffix.lower().lstrip(".")
+    if kind not in ("fb", "fc", "stru", "gvt", "fbi"):
+        raise BridgeError("Declarations read supports only .FB/.FC/.STRU/.GVT/.FBI files.")
+    path, raw = _bounded_regular_read(native)
+    layout, definitions = native_definitions(raw, kind)
     fields = ("name", "category", "category_code", "data_type", "type_code",
-              "type_text_raw", "comment", "initial_value_raw", "array_type_diagnostic")
-    rows = [dict({key: definition[key] for key in fields if key in definition},
-                 record_sha256=baseline["record_sha256"])
-            for definition, baseline in zip(definitions, baselines)]
+              "type_text_raw", "comment", "initial_value_raw", "array_type_diagnostic", "record_sha256")
+    rows = [{key: definition[key] for key in fields if key in definition} for definition in definitions]
     result = dict(status="read", read_only=True, native=str(path),
                   native_sha256=sha256(raw), kind=kind, declcount=len(rows),
                   declarations=rows, authorizes_write=False)
