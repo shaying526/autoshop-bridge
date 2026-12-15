@@ -2,7 +2,10 @@
 
 import copy
 import re
+from collections import defaultdict
 from contextlib import ExitStack
+from functools import partial
+from itertools import groupby
 from math import prod
 from pathlib import Path
 
@@ -23,7 +26,7 @@ from autoshop_bridge.storage import (
     write_new,
 )
 from autoshop_bridge.formats.tables import (
-    UNALLOCATED_ADDRESS, comment_display, parse, structure_comment_display, structure_type_changes,
+    UNALLOCATED_ADDRESS, comment_display, parse, string, structure_comment_display, structure_type_changes,
 )
 from autoshop_bridge.projects import tables as table_context
 from autoshop_bridge.projects import types as type_context
@@ -41,6 +44,17 @@ def _type_definitions(context, manifest):
         if digest is None:
             raise BridgeError("Missing table type dependency baseline: " + str(path))
         definitions[entry.get("element_type", name)] = assert_hash(path, digest)
+    if manifest.get('bound_structure_layout'):
+        registered = defaultdict(list)
+        for file, digest in context['hashes'].items():
+            path = Path(file)
+            if path.suffix.casefold() == '.stru':
+                registered[path.stem.casefold()].append((path, digest))
+        for choices in registered.values():
+            if len(choices) == 1:
+                path, digest = choices[0]
+                if path.stem not in definitions:
+                    definitions[path.stem] = assert_hash(path, digest)
     return definitions
 
 
@@ -129,18 +143,36 @@ def load(workspace, *, editor_project=None):
              if isinstance(op, dict) and op.get("op") == "add"
              and type_context.descriptor(op.get("data_type")) is None
              and type_context.builtin_array(op.get('data_type')) is None]
+    if obj.kind == "stru":
+        named.extend(op[key] for op in operations
+                     if op["op"] == "set" and op.get("field") == "data_type"
+                     for key in ("expected", "value") if type_context.structure_array(op.get(key)) is not None)
     if obj.kind == "gvt":
-        structure_roots = {row.name: row.type_text for row in obj.rows if row.type_code == 64}
+        from autoshop_bridge.formats.offline_globals import structure_initial_edits
+
+        rows = {row.name: row for row in obj.rows}
+        initials = structure_initial_edits(operations)
+        if initials and editor_project is None:
+            raise BridgeError('Use offline-export/check/build/apply for GVT structure ARRAY member initializers.')
+        if initials:
+            manifest['bound_structure_layout'] = True
+        named.extend(rows[op['name']].document()['data_type']
+                     for op in initials if isinstance(op.get('name'), str) and op['name'] in rows)
         for op in operations:
             name = op.get('name')
-            if op['op'] == 'move' and isinstance(name, str) and name in structure_roots:
-                named.append(structure_roots[name])
+            root = rows.get(name) if isinstance(name, str) else None
+            if op['op'] == 'move' and root is not None and root.type_code == 64:
+                named.append(root.type_text)
             if op["op"] == "set" and op.get("field") == "data_type":
                 old, new = op.get("expected"), op.get("value")
-                if all(isinstance(kind, str) and kind.isidentifier() and type_context.descriptor(kind) is None
-                       for kind in (old, new)):
+                named_roots = all(isinstance(kind, str) and kind.isidentifier() and type_context.descriptor(kind) is None
+                                  for kind in (old, new))
+                named_arrays = all(type_context.structure_array(kind) is not None for kind in (old, new))
+                if named_roots or named_arrays:
                     named.extend((old, new))
-        named = list(dict.fromkeys(named))
+                    if root is not None and root.metadata['device_address_text']:
+                        manifest['bound_structure_layout'] = True
+    named = list(dict.fromkeys(named))
     global_fields = any(op["op"] == "set" and op.get("field") in ("retention", "data_type", "name") for op in operations)
     if editor_project is None and obj.kind == 'gvt' and any(op.get('field') == 'name' for op in operations):
         raise BridgeError('Use offline-export/check/build/apply for a closed-project GVT name edit.')
@@ -247,16 +279,16 @@ def _gvt_editor_rename_baseline(project, target, original, candidate, operations
 
 
 def _bound_retype_dependencies(project, target, candidate, changes):
-    from autoshop_bridge.formats.offline_globals import require_d_retype_allocator, verify_d_retype_expansions
+    from autoshop_bridge.formats.offline_globals import require_bound_retype_allocator, verify_bound_retype_expansions
     from autoshop_bridge.projects import inventory, registration_baseline
 
     hcp = inventory.select_project(project)
     qualified = registration_baseline.registration_for(hcp)
     raw = inventory._read_hcp(hcp) if qualified is None else qualified[0]
-    require_d_retype_allocator(inventory.registration(raw))
+    require_bound_retype_allocator(inventory.registration(raw))
     view = inventory.scan(hcp)
     if hcp.parent not in target.parents or view["registration_source"]["sha256"] != sha256(raw):
-        raise BridgeError("D-bound GVT registration or target changed during preflight.")
+        raise BridgeError("Bound GVT registration or target changed during preflight.")
     relative = target.relative_to(hcp.parent).as_posix()
     tables, definitions, dependencies = {}, {}, {}
     for entry in view["files"]:
@@ -270,18 +302,54 @@ def _bound_retype_dependencies(project, target, candidate, changes):
         content = inventory.bounded_read(path)
         digest = sha256(content)
         if digest != entry.get("sha256"):
-            raise BridgeError("Registered D occupancy changed during preflight: " + entry["file"])
+            raise BridgeError("Registered GVT device occupancy changed during preflight: " + entry["file"])
         dependencies[str(path)] = digest
         if extension == ".gvt":
             tables[path.relative_to(hcp.parent).as_posix()] = content
         else:
             definitions[path.stem] = content
     if relative not in tables:
-        raise BridgeError("D-bound GVT retype requires the exact registered variable table.")
+        raise BridgeError("Bound GVT retype requires the exact registered variable table.")
     if qualified is None:
         dependencies[str(hcp)] = sha256(raw)
-    verify_d_retype_expansions([dict(file=relative, **change) for change in changes], tables, definitions)
+    verify_bound_retype_expansions([dict(file=relative, **change) for change in changes], tables, definitions)
     return dependencies
+
+
+def _gvt_shape_save_baseline(project, target, locked_paths, *, member_paths=None):
+    from autoshop_bridge.formats import gvt_monitor
+    from autoshop_bridge.projects import inventory, registration_baseline
+    from autoshop_bridge.workflows.gvt_device import _guard, _saved_watch_csv
+    from autoshop_bridge.workflows.offline import _member
+    from autoshop_bridge.workflows.offline_fb_creation import _snapshot
+
+    hcp = inventory.select_project(project)
+    qualified = registration_baseline.registration_for(hcp)
+    raw = inventory._read_hcp(hcp) if qualified is None else qualified[0]
+    relative = target.relative_to(hcp.parent).as_posix()
+    watch = target.with_suffix('.csv').relative_to(hcp.parent).as_posix()
+    lock_files = tuple(path.with_name(path.name + '.autoshop_bridge.lock') for path in locked_paths)
+    hashes = _snapshot(hcp, {hcp.name: raw}, ignored=lock_files)
+    watch_before = (assert_hash(_member(hcp.parent, watch), hashes[watch]) if watch in hashes else None)
+
+    def check(saved=None):
+        if saved is None:
+            _guard(hcp, raw, hashes, relative, hashes[relative], lock_files)
+            return None
+        try:
+            generated, expected = _saved_watch_csv(hcp, relative, hashes, saved.rows, watch_before)
+        except BridgeError:
+            if not member_paths:
+                raise
+            contents = inventory.bounded_read(_member(hcp.parent, watch))
+            digest = sha256(contents)
+            added = gvt_monitor.member_refresh(watch_before, contents, [row.name for row in saved.rows], member_paths)
+            generated = dict(file=watch, sha256=digest, status='refreshed_observed_member_watch_rows', added_members=added)
+            expected = dict(hashes, **{watch: digest})
+        _guard(hcp, raw, expected, relative, sha256(saved.raw), lock_files)
+        return dict(editor_generated_files=[generated] if generated else [], non_target_files_verified=len(expected) - 1)
+
+    return check, watch_before
 
 
 def _assert_editor_saved(candidate, after, complex_names):
@@ -489,6 +557,167 @@ def semantic_document(obj):
     return document
 
 
+def _table_editor_operation_batches(operations, member_operations):
+    def key(entry):
+        position, operation = entry
+        if operation in member_operations:
+            return operation['name'], 'inner_index' in operation
+        return position
+
+    for _, entries in groupby(enumerate(operations), key=key):
+        yield [op for _, op in entries]
+
+
+def _gvt_member_edit_batch(adapter, observed_rows, operations, definitions, guard, proofs):
+    from autoshop_bridge.formats.compile_allocations import registered_structure_layout
+    from autoshop_bridge.formats.gvt_structure_initials import (
+        compare_members, edit_member as edit_initializer, editor_migration_differences, member_type, primitive_initial_matches,
+    )
+    from autoshop_bridge.formats.offline_globals import RETYPE_SCALARS
+    from autoshop_bridge.windows.gvt_member_editor import edit_members
+
+    name = operations[0]['name']
+    inner_elements = 'inner_index' in operations[0]
+    index, row = next((i, row) for i, row in enumerate(observed_rows) if row['name'] == name)
+    shape = type_context.array_descriptor(row['data_type'])
+    layout, _ = registered_structure_layout(shape.element_type, definitions)
+    planned = row['initial_raw']
+    requests = []
+    for op in operations:
+        inner_index = op.get('inner_index')
+        changed = edit_initializer(planned, shape, definitions, name, op['index'], op['member'],
+                                   op['expected'], op['value'], inner_index=inner_index)
+        if changed == planned:
+            continue
+        planned = changed
+        dtype = member_type(layout, op['member'])
+        if inner_elements:
+            dtype = type_context.array_descriptor(dtype).element_type
+        default = RETYPE_SCALARS[dtype][1]
+        expected = op['expected']
+        if inner_elements:
+            expected = partial(primitive_initial_matches, dtype, expected=expected)
+        elif expected is None:
+            expected = ('', default)
+        value = op['value'] if op['value'] is not None else (default if dtype == 'BOOL' else '')
+        requests.append((op['index'], op['member'], expected, value, inner_index))
+    if not requests:
+        return None
+
+    edit_members(adapter, name, row['data_type'], requests, guard, proofs)
+    actual = adapter.grid()
+    if len(actual) != len(observed_rows) or actual[index]['name'] != name:
+        raise BridgeError('GVT declaration order differs after member edits.')
+    live = actual[index]['initial_raw']
+    changes = (editor_migration_differences(planned, live, shape, definitions, name) if inner_elements
+               else compare_members(planned, live, shape, shape, definitions, name))
+    if changes:
+        raise FormatRejection('GVT member initializer readback differs from the approved values.',
+                              code='gvt_member_readback_mismatch', context=dict(changes=changes))
+    row['initial_raw'] = live
+    if actual != observed_rows:
+        raise BridgeError('Full table readback differs after GVT member edit.')
+    return dict(preflight_initial_raw=planned, editor_initial_raw=live)
+
+
+def _gvt_array_migration_assignments(change, definitions):
+    from autoshop_bridge.formats.compile_allocations import registered_structure_layout
+    from autoshop_bridge.formats.gvt_structure_initials import (
+        editor_migration_differences, member_type, primitive_array_editor_runs,
+    )
+    from autoshop_bridge.formats.offline_globals import RETYPE_SCALARS
+
+    shape = type_context.array_descriptor(change['after']['data_type'])
+    layout, _ = registered_structure_layout(shape.element_type, definitions)
+    planned = change['after']['initial_value_raw']
+    result = []
+    for run in editor_migration_differences(planned, '', shape, definitions, change['name']):
+        members = []
+        for leaf in run['members']:
+            dtype = member_type(layout, leaf['path'])
+            if dtype in RETYPE_SCALARS:
+                members.append(dict(leaf, default=RETYPE_SCALARS[dtype][1]))
+                continue
+            inner = type_context.array_descriptor(dtype)
+            if inner is None or inner.element_type not in RETYPE_SCALARS:
+                raise BridgeError('Unsupported inner array initializer: ' + change['name'] + '.' + leaf['path'])
+            for row, start, end, value in primitive_array_editor_runs(leaf['saved'], dtype):
+                coordinate = [start] if len(inner.dimensions) == 1 else [row, start]
+                members.append(dict(path=leaf['path'], saved=value, default=RETYPE_SCALARS[inner.element_type][1],
+                                    inner_start=coordinate, inner_count=end-start))
+        result.append(dict(run, members=members))
+    return result
+
+
+def _gvt_array_migration_restore(adapter, desired, index, actual, assignments, definitions, guard, proofs):
+    from autoshop_bridge.formats.gvt_structure_initials import editor_migration_differences
+    from autoshop_bridge.windows.gvt_member_editor import edit_members
+
+    row = desired[index]
+    planned = row['initial_raw']
+    row['initial_raw'] = ''
+    if actual != desired:
+        raise BridgeError('The new GVT array declaration differs from the verified clean initializer layout.')
+    def requests():
+        for run in assignments:
+            for offset in range(run['count']):
+                coordinate = [*run['index'][:-1], run['index'][-1] + offset]
+                for leaf in run['members']:
+                    start = leaf.get('inner_start')
+                    defaults = ('', '0', leaf['default']) if leaf['default'] == '0.000000' else ('', leaf['default'])
+                    for inner_offset in range(leaf.get('inner_count', 1)):
+                        inner_index = [*start[:-1], start[-1] + inner_offset] if start is not None else None
+                        yield coordinate, leaf['path'], defaults, leaf['saved'], inner_index
+
+    watch_paths = set()
+    if assignments:
+        edit_members(adapter, row['name'], row['data_type'], requests(), guard, proofs)
+        watch_paths = adapter.last_gvt_member_watch_paths
+        actual = adapter.grid()
+    observed = actual[index]['initial_raw']
+    shape = type_context.array_descriptor(row['data_type'])
+    changes = editor_migration_differences(planned, observed, shape, definitions, row['name'])
+    if changes:
+        raise FormatRejection('Editor array migration initializer readback differs from the approved values.',
+                              code='gvt_rank_readback_mismatch', context=dict(changes=changes))
+    row['initial_raw'] = observed
+    return actual, dict(preflight_initial_raw=planned, editor_initial_raw=observed), watch_paths
+
+
+def _gvt_array_migration_watch(target, names):
+    from autoshop_bridge.formats.gvt_monitor import blocks
+    from autoshop_bridge.projects.inventory import bounded_read
+
+    path = target.with_suffix('.csv')
+    raw = bounded_read(path) if path.exists() else None
+    prefixes = tuple(name.casefold() + '[' for name in names)
+    for group in blocks(raw, allow_empty=True, member_coordinates=True):
+        if any(line.lstrip('"').casefold().startswith(prefixes) for line in group.split('\n')):
+            raise BridgeError('Editor array migration requires file mode when the prior watch includes old array coordinates.')
+    return raw
+
+
+def _gvt_element_transition(change):
+    old = type_context.array_descriptor(change['before']['data_type'])
+    new = type_context.array_descriptor(change['after']['data_type'])
+    if len(old.dimensions) != len(new.dimensions):
+        return None
+    # Changing only the element in AutoShop can leave the old initializer
+    # attached. Flip the old rank at the same size before selecting the final type.
+    count = prod(old.dimensions)
+    dimensions = f'1,{count}' if len(old.dimensions) == 1 else str(count)
+    return f'{old.element_type}[{dimensions}]'
+
+
+def _gvt_prepare_element_transition(adapter, current, index, intermediate, guard):
+    row = current[index]
+    expected = list(current)
+    expected[index] = dict(row, data_type=intermediate, initial_raw='', allocated_address='')
+    guard()
+    if adapter.set_cell(row['name'], 'data_type', row['data_type'], intermediate) != expected:
+        raise BridgeError('The intermediate GVT array declaration lost the original binding or changed protected fields.')
+
+
 def editor_edit(
     workspace,
     project,
@@ -502,8 +731,11 @@ def editor_edit(
     backup_root=None,
     backend=None,
 ):
+    from autoshop_bridge.formats.gvt_structure_initials import compare_members
+    from autoshop_bridge.formats.compile_allocations import registered_structure_layout
     from autoshop_bridge.formats.offline_globals import (
         RETYPE_ARRAY_BITS, RETYPE_SCALARS, array_initializer_after_retype, name_edits, retype_changes,
+        scalar_array_explicit_initials, structure_initial_edits, structure_initial_review,
     )
     from autoshop_bridge.windows.table_session import (
         GVT_EDITOR_FIELDS, GVT_RETENTION_DISPLAY, _real_initial_display_matches, add_row, assert_native_table,
@@ -517,6 +749,9 @@ def editor_edit(
             "--dry-run does not open tabs; open first with table-editor-read --open."
         )
     manifest, obj, ops, result = load(workspace, editor_project=project)
+    member_operations = structure_initial_edits(ops) if obj.kind == 'gvt' else []
+    member_names = {op['name'] for op in member_operations}
+    member_preview = [structure_initial_review(op) for op in member_operations]
     context = manifest.get("editor_type_context", dict(types={}, hashes={}))
     move_requested = obj.kind == 'gvt' and any(op['op'] == 'move' for op in ops)
     move_definitions = _type_definitions(context, manifest) if move_requested else None
@@ -538,19 +773,47 @@ def editor_edit(
     array_names={op['name'] for op in ops if op['op']=='add' and type_context.array_descriptor(op['data_type']) is not None}
     builtin_array_names={op['name'] for op in ops if op['op']=='add' and type_context.builtin_array(op['data_type']) is not None}
     retention_names = {op["name"] for op in ops if op["op"] == "set" and op["field"] == "retention"}
-    type_changes = retype_changes(obj.raw, result, ops, _type_definitions(context, manifest)) if obj.kind == "gvt" else []
+    definitions = _type_definitions(context, manifest) if obj.kind == 'gvt' else {}
+    type_changes = retype_changes(obj.raw, result, ops, definitions) if obj.kind == "gvt" else []
+    planned_array_initials = {}
+    scalar_initials = set()
+    array_migrations = {}
+    element_transitions = {}
+    for change in type_changes:
+        previous, edited_row = change['before'], change['after']
+        if previous['type_code'] != 128:
+            continue
+        named_element = previous['uninterpreted_metadata']['array_descriptor_raw'][1] == 64
+        element_changed = named_element and previous['type_text_raw'] != edited_row['type_text_raw']
+        if element_changed or 'initial_migration' in change:
+            if change['name'] in member_names:
+                raise BridgeError('Use separate plans for editor array migration and member initial edits on the same root.')
+            array_migrations[change['name']] = _gvt_array_migration_assignments(change, definitions)
+        if element_changed:
+            intermediate = _gvt_element_transition(change)
+            element_transitions[change['name']] = intermediate
+            change['editor_element_transition'] = dict(intermediate=intermediate,
+                                                       initial_reset='rank_change')
+        if previous['initial_value_raw'] or element_changed:
+            planned_array_initials[change['name']] = edited_row['initial_value_raw']
+            if not named_element:
+                scalar_initials.add(change['name'])
     renames = [op for op in name_edits(ops) if op['expected'] != op['value']] if obj.kind == 'gvt' else []
     rename_info = dict(gvt_renames=[dict(before=op['name'], after=op['value']) for op in renames],
                        automatic_reference_updates=False, compile_pending=True) if renames else {}
     member_changes = structure_type_changes(obj, parse(result, obj.kind), ops) if obj.kind == "stru" else []
     retype_names = {change["name"] for change in type_changes}
     resized_arrays = {change["name"] for change in type_changes if change["after"]["type_code"] == 128}
-    checked_array_initials = resized_arrays | moved_arrays
-    strict_retentions = retention_names | retype_names | move_names
+    named_array_resize = any(change['name'] in resized_arrays
+                             and change['after']['uninterpreted_metadata']['array_descriptor_raw'][1] == 64
+                             for change in type_changes)
+    checked_array_initials = resized_arrays | moved_arrays | member_names
+    strict_retentions = retention_names | retype_names | move_names | member_names
     edited = obj.raw != result
     if edited and not experimental and not dry_run:
         raise BridgeError("Table editor modifications require --experimental.")
     target = target_for(manifest)
+    migration_watch = _gvt_array_migration_watch(target, array_migrations) if array_migrations and backend is None else None
     structure_guard = None
     if obj.kind == 'stru' and any(op['op'] == 'set' and op['field'] == 'name' and op['expected'] != op['value']
                                   for op in ops):
@@ -587,7 +850,7 @@ def editor_edit(
             raise BridgeError('Bound GVT move requires the observed AutoShop V4.12.0.3 Easy522 allocator.')
         if qualified is None:
             bound_dependencies[str(hcp)] = sha256(project_raw)
-    if bound_changes:
+    if bound_changes or member_names:
         manifest["bound_retype"] = True
         bound_dependencies = _bound_retype_dependencies(project, target, result, bound_changes)
     namespace_enabled = obj.kind == "gvt" and (bool(renames) or any(op["op"] == "add" for op in ops))
@@ -596,6 +859,9 @@ def editor_edit(
             or any(op['value'].casefold() in instance_names for op in renames)):
         raise BridgeError("Global variable name conflicts with an FBI instance.")
     rename_guard = None
+    shape_guard = None
+    shape_watch = None
+    member_paths = {}
     watch_backup = None
     if renames:
         from autoshop_bridge.projects.inventory import select_project
@@ -632,6 +898,8 @@ def editor_edit(
         adapter, opened = backend, False
     with ExitStack() as locks:
         locks.enter_context(table_context.lock_others(manifest, ops, target))
+        if (planned_array_initials or member_names) and backend is None:
+            locks.enter_context(adapter.gvt_array_initial_readback(planned_array_initials.keys() | member_names))
         if move_requested and backend is None:
             locks.enter_context(adapter.gvt_move_readback())
         if renames and backend is None:
@@ -652,7 +920,8 @@ def editor_edit(
         if adapter.dirty():
             raise BridgeError("Table editor has unsaved changes.")
         array_verification=assert_native_table(obj, before, strict_retention_names=strict_retentions,
-                                              exact_array_initials=checked_array_initials)
+                                              exact_array_initials=checked_array_initials,
+                                              equivalent_scalar_initials=scalar_initials)
         dependencies()
         if rename_guard:
             rename_guard()
@@ -673,7 +942,8 @@ def editor_edit(
             if adapter.dirty():raise BridgeError('Table editor became dirty while preparing actual declaration metadata.')
             assert_hash(target,manifest['native_sha256'])
             array_verification=assert_native_table(obj, before, strict_retention_names=strict_retentions,
-                                                  exact_array_initials=checked_array_initials)
+                                                  exact_array_initials=checked_array_initials,
+                                                  equivalent_scalar_initials=scalar_initials)
             dependencies()
         requested_types = {op["data_type"] for op in ops if op["op"] == "add" and op["name"] in named_structure_names}
         for op in ops:
@@ -702,6 +972,8 @@ def editor_edit(
             )
             if type_changes:
                 preview["gvt_type_changes"] = type_changes
+            if member_operations:
+                preview.update(gvt_structure_initial_changes=member_preview, compile_pending=True)
             if member_changes:
                 preview.update(declaration_type_changes=member_changes, compile_pending=True)
             preview.update(rename_info)
@@ -721,7 +993,18 @@ def editor_edit(
                 status="unchanged_closed" if close_after else "unchanged",
                 row_count=len(before),
             )
+        if (named_array_resize or scalar_initials or member_names) and backend is None:
+            locked_paths = {target, *table_context.global_files(target.parent),
+                            *(Path(path) for path in bound_dependencies), *(Path(path) for path in instance_hashes)}
+            shape_guard, shape_watch = _gvt_shape_save_baseline(
+                project, target, locked_paths, member_paths=member_paths if member_operations or array_migrations else None)
+            if array_migrations and migration_watch != shape_watch:
+                raise BridgeError('The GVT watch changed after the array migration preflight.')
         saved = create_backup(target, raw, backup_root, "table_editor")
+        if shape_watch is not None:
+            watch_backup = str(saved / 'original.gvt-resize-watch.csv')
+            write_new(Path(watch_backup), shape_watch)
+            assert_hash(Path(watch_backup), sha256(shape_watch))
         companion_receipt = None
         if companion is not None:
             companion_receipt = dict(path=str(companion), before_sha256=None, backup=None)
@@ -748,16 +1031,21 @@ def editor_edit(
         assert_hash(target, manifest["native_sha256"])
         table_context.validate(manifest, ops, target)
         dependencies()
+        if shape_guard:
+            shape_guard()
         current = copy.deepcopy(before)
         cleared_allocations = dict(move_allocations)
         move_evidence = []
+        member_evidence = []
+        initializer_encodings = {}
         if default_roots and backend is None:
             source = next(row for row in before if row['name'] in default_roots)
             locks.enter_context(adapter.gvt_move_removal(source))
         stage = 'buffer_edit'
-        candidate_digest = sha256(result) if rename_guard or structure_guard or position_info else None
+        candidate_digest = sha256(result) if rename_guard or structure_guard or position_info or shape_guard else None
         try:
-            for op in effective_moves if move_requested else ops:
+            for batch in _table_editor_operation_batches(effective_moves if move_requested else ops, member_operations):
+                op = batch[0]
                 desired = copy.deepcopy(current)
                 if op["op"] == "move":
                     movement = {}
@@ -767,6 +1055,11 @@ def editor_edit(
                                                             structure=op['name'] in moved_structures)
                     else:
                         desired = gvt_move.move_row(adapter, current, op, before_insert, movement)
+                elif op in member_operations:
+                    encoding = _gvt_member_edit_batch(adapter, desired, batch, definitions, before_insert, member_evidence)
+                    if encoding is not None:
+                        initializer_encodings[op['name']] = encoding
+                        member_paths.setdefault(op['name'], set()).update(adapter.last_gvt_member_watch_paths)
                 elif op["op"] == "set":
                     index, row = next((i, r) for i, r in enumerate(desired) if r["name"] == op["name"])
                     field = op["field"]
@@ -813,16 +1106,54 @@ def editor_edit(
                             bits = type_context.descriptor(value).string_length * 8
                         else:
                             array = type_context.array_descriptor(value)
-                            bits = RETYPE_ARRAY_BITS[array.element_type] * prod(array.dimensions)
-                            prior_array = type_context.array_descriptor(expected)
-                            row.update(initial_raw=array_initializer_after_retype(row["initial_raw"], prior_array, array),
-                                       initial_value="...")
+                            element_bits = RETYPE_ARRAY_BITS.get(array.element_type)
+                            if element_bits is None:
+                                _, element_bits = registered_structure_layout(array.element_type, definitions)
+                            bits = element_bits * prod(array.dimensions)
+                            if row['name'] in member_names:
+                                from autoshop_bridge.formats.gvt_structure_initials import resize
+
+                                old = type_context.array_descriptor(expected)
+                                initial = (resize(row['initial_raw'], old, array, definitions, row['name'])
+                                           if row['initial_raw'] else '')
+                            elif row['name'] in planned_array_initials:
+                                initial = planned_array_initials[row['name']]
+                            else:
+                                prior_array = type_context.array_descriptor(expected)
+                                initial = array_initializer_after_retype(row["initial_raw"], prior_array, array)
+                            row.update(initial_raw=initial, initial_value="...")
                         if row["allocated_address"]:
                             cleared_allocations[row["name"]] = int(row["allocated_address"], 16)
                         row["allocated_address"] = ""
                         if bits is not None:
                             row["bit_length"] = "nBitLen:" + str(bits)
+                    intermediate = element_transitions.get(row['name']) if field == 'data_type' else None
+                    if intermediate:
+                        _gvt_prepare_element_transition(adapter, current, index, intermediate, before_insert)
+                        visible_before = intermediate
+                        before_insert()
                     actual = adapter.set_cell(op["name"], field, visible_before, value)
+                    if field == 'data_type' and row['name'] in array_migrations:
+                        actual, encoding, paths = _gvt_array_migration_restore(
+                            adapter, desired, index, actual, array_migrations[row['name']], definitions,
+                            before_insert, member_evidence)
+                        initializer_encodings[row['name']] = encoding
+                        if paths:
+                            member_paths.setdefault(row['name'], set()).update(paths)
+                    elif field == 'data_type' and row['name'] in (planned_array_initials.keys() | member_names) and index < len(actual):
+                        initial = row['initial_raw']
+                        observed = actual[index]['initial_raw']
+                        if initial and observed and observed != initial:
+                            shape = type_context.array_descriptor(value)
+                            if row['name'] in scalar_initials:
+                                equivalent = (scalar_array_explicit_initials(initial, shape)
+                                              == scalar_array_explicit_initials(observed, shape))
+                            else:
+                                equivalent = not compare_members(initial, observed, shape, shape, definitions, row['name'])
+                            if equivalent:
+                                initializer_encodings[row['name']] = dict(preflight_initial_raw=initial,
+                                                                           editor_initial_raw=observed)
+                                row['initial_raw'] = observed
                     if structure_retype and index < len(actual):
                         bit_length = actual[index]["bit_length"]
                         observed_widths = {prior["bit_length"] for prior in current
@@ -863,13 +1194,21 @@ def editor_edit(
             if companion_receipt is not None:
                 before_insert()
             candidate = parse(result, obj.kind)
+            if initializer_encodings:
+                raw_candidate = candidate.raw
+                for row in reversed(candidate.rows):
+                    encoding = initializer_encodings.get(row.name)
+                    if encoding is not None:
+                        start, end = row.spans['initial_value']
+                        raw_candidate = raw_candidate[:start] + string(encoding['editor_initial_raw']) + raw_candidate[end:]
+                candidate = parse(raw_candidate, obj.kind)
             if cleared_allocations and not move_requested:
                 candidate = _clear_editor_allocations(candidate, cleared_allocations)
-            if rename_guard or position_info:
+            if rename_guard or position_info or initializer_encodings:
                 candidate_digest = sha256(candidate.raw)
             array_verification=assert_native_table(candidate, current,strict_array_names=array_names,
                                                    strict_retention_names=strict_retentions,
-                                                   exact_array_initials=moved_arrays)
+                                                   exact_array_initials=moved_arrays | planned_array_initials.keys() | member_names)
             write_json_new(
                 saved / "table_editor_expected.json",
                 dict(rows=current, native=candidate.document(),array_type_verification=array_verification),
@@ -892,6 +1231,13 @@ def editor_edit(
                     response['gvt_preserved_device_bindings'] = move_bindings
             if type_changes:
                 response["gvt_type_changes"] = type_changes
+            if initializer_encodings:
+                response['gvt_initializer_encodings'] = initializer_encodings
+            if member_operations:
+                response.update(gvt_structure_initial_changes=member_preview, gvt_member_editor_readback=member_evidence,
+                                compile_pending=True)
+            elif array_migrations:
+                response.update(gvt_member_editor_readback=member_evidence, compile_pending=True)
             if member_changes:
                 response.update(declaration_type_changes=member_changes, compile_pending=True)
             response.update(rename_info)
@@ -917,6 +1263,8 @@ def editor_edit(
                     adapter.save(before_dispatch=structure_guard)
                 elif position_info:
                     adapter.save(before_dispatch=before_insert)
+                elif shape_guard:
+                    adapter.save(before_dispatch=shape_guard)
                 else:
                     adapter.save()
                 stage = 'disk_readback'
@@ -949,6 +1297,8 @@ def editor_edit(
                 if structure_guard:
                     structure_guard(sha256(after_raw))
                     response['non_target_unchanged'] = True
+                if shape_guard:
+                    response.update(shape_guard(after))
                 response.update(
                     status="table_editor_saved",
                     requires_manual_save=False,
@@ -969,6 +1319,8 @@ def editor_edit(
                         response['editor_generated_files'] = [update] if update else []
                     if structure_guard:
                         structure_guard(sha256(after_raw))
+                    if shape_guard:
+                        response.update(shape_guard(after))
                     response["status"] = "table_editor_saved_closed"
                 if companion_receipt is not None:
                     companion_after = _read_gvt_companion(companion)
@@ -981,7 +1333,7 @@ def editor_edit(
             write_json_new(saved / "table_editor_result.json", response)
             return response
         except (BridgeError, OSError) as exc:
-            if rename_guard or structure_guard or position_info:
+            if rename_guard or structure_guard or position_info or shape_guard:
                 try:
                     actual = sha256(target.read_bytes())
                 except OSError:
@@ -991,11 +1343,18 @@ def editor_edit(
                          else 'candidate_bytes' if actual == candidate_digest else 'different_bytes')
                 error_code = ('gvt_editor_move_partial' if move_requested
                               else 'gvt_editor_rename_partial' if rename_guard
-                              else 'structure_editor_rename_partial' if structure_guard else 'gvt_editor_insert_partial')
+                              else 'structure_editor_rename_partial' if structure_guard
+                              else 'gvt_editor_member_partial' if member_operations
+                              else 'gvt_editor_element_migration_partial' if element_transitions
+                              else 'gvt_editor_rank_migration_partial' if array_migrations
+                              else 'gvt_editor_array_resize_partial' if shape_guard else 'gvt_editor_insert_partial')
                 raise FormatRejection(str(exc), code=error_code, context=dict(
                     phase=stage, backup=str(saved), watch_backup=watch_backup, disk_state=state, native_sha256=actual,
                     original_sha256=old_digest, candidate_sha256=candidate_digest,
                     **({'gvt_editor_moves': move_evidence} if move_requested else {}),
+                    **({'gvt_member_navigation': getattr(adapter, 'gvt_member_navigation', [])}
+                       if member_operations or array_migrations else {}),
+                    **({'gvt_member_editor_readback': member_evidence} if member_evidence else {}),
                     **({'gvt_companion': companion_receipt} if companion_receipt is not None else {}))) from exc
             raise BridgeError(
                 "{} Table buffer or saved file may have changed; inspect AutoShop. Backup: {}".format(

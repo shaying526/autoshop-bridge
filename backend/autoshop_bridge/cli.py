@@ -25,6 +25,7 @@ def parser() -> argparse.ArgumentParser:
                     "V4.12 replace_embedded_st supports standalone LD and registered LD FBs in file mode, and ordinary LD subprograms "
                     "or LD FBs in editor mode, including observed first-rung blocks in multi-EXECUTE diagrams. "
                     "V4.12 set_contact and set_operand support either mode for LD programs and LD FBs. "
+                    "V4.12 insert_mc_rung inserts MC_Power, MC_ReadActualPosition or MC_MoveAbsolute into an empty LD network in file mode. "
                     "V4.12 insert_network adds a titled empty network around an observed LD or LD FB network, including paired EXECUTE relocation. "
                     "Tail insertion supports observed coil, two-branch ordinary coil, CALL, project FB and EXECUTE rungs. New editor tail layouts require --save. "
                     "V4.12 set_network_title changes an existing LD program or LD FB title in either mode. "
@@ -33,7 +34,10 @@ def parser() -> argparse.ArgumentParser:
                     "Set include_logic: true for observed 6.2 execution networks and first or last ranges. "
                     "Deletion affecting EXECUTE in a registered LD subprogram or LD FB also verifies HCP. "
                     "V4.12 move_network and copy_network reuse a whole network within one 6.2 LD diagram. "
+                    "Mixed parallel networks include the reviewed common contact after a merge or a serial contact within one branch. "
                     "With source_program, copy_network also copies supported empty, series, two-branch ordinary coil or single-contact EXECUTE networks between registered objects. "
+                    "Mixed parallel copies between registered objects preserve both the branch connections and the series contact. "
+                    "A three-branch ordinary coil network can be copied between registered objects in either mode. "
                     "Use source_project with an absolute HCP path for an independent closed source project. "
                     "An optional operand_map applies exact operand substitutions in the target diagram. EXECUTE source text is preserved. "
                     "A configured project FB call can be copied with target_instance and named pin bindings derived from the source network. "
@@ -43,15 +47,39 @@ def parser() -> argparse.ArgumentParser:
                     "copy_network also supports a normally open contact driving a single first-rung EXECUTE in a registered LD subprogram or LD FB, with a separate HCP reference. "
                     "Moving or copying an ordinary network across EXECUTE in a registered LD subprogram or LD FB also verifies HCP. "
                     "V4.12 insert_execute fills an empty LD subprogram or LD FB network in either mode. Editor registration is confirmed after normal closure. "
-                    "restore_execute_insert, restore_execute_delete, restore_execute_insert_network and restore_execute_network_reuse restore the corresponding file-mode diagram and HCP pair. "
+                    "restore_execute_insert, restore_execute_delete, restore_execute_insert_network, restore_execute_network_reuse, restore_execute_parallel_contacts, restore_execute_tonr, restore_execute_timer, restore_execute_word, restore_execute_comparison and restore_execute_series_comparison restore the corresponding file-mode diagram and HCP pair. "
                     "V4.12 insert_coil_rung inserts an ordinary, SET or RST coil with one contact or up to three mixed "
                     "contacts in series in MAIN.LD, ordinary LD subprograms or LD FBs, in file or editor mode. "
                     "An ordinary coil also supports two parallel contacts. Both layouts accept rising_edge and falling_edge. "
+                    "File mode also supports three parallel contacts feeding an ordinary coil in an empty 6.2 LD program or LD FB network with sufficient drawing rows. "
+                    "V4.12 set_parallel_contacts adds or removes the last parallel contact of an ordinary coil rung with one to three contacts in either mode and can make room by shifting qualified following networks. "
+                    "Supply the coil and ordered expected and value contact lists. "
+                    "V4.12 insert_tonr_rung inserts an M contact and a TONR with named PT, R, Q and ET operands in an empty network. "
+                    "set_tonr_pin changes one named operand on an observed TONR record. Both support file and editor mode. "
+                    "V4.12 insert_timer_rung and set_timer_pin take explicit instruction TPR, TONR, TOFR or TACR and support the same four named pins, file mode and editor mode. "
+                    "V4.12 insert_word_rung and set_word_operand support MOV, MOVP, DMOV and DMOVP with source and destination, "
+                    "INC, INCP, DINC, DINCP, DEC and DDEC with target, and ADD, DADD, SUB, DSUB, MUL, DMUL, DIV and DDIV "
+                    "with left, right and destination. "
+                    "insert_word_rung accepts contact_type and an optional serial comparison with instruction, left and right. "
+                    "Editor mode requires --save. "
+                    "V4.12 insert_comparison_rung inserts an LD or LDD comparison and an M coil in an empty network. "
+                    "set_comparison_operand changes one operand at an exact comparison contact. Both support file and editor mode. "
+                    "V4.12 insert_series_comparison inserts a comparison before an identified element in an existing serial rung. "
+                    "It preserves the original contacts, ordinary coil and remaining networks in both modes. "
+                    "V4.12 insert_series_contact inserts a normally open, normally closed or edge contact before an identified "
+                    "element of an existing serial rung in file or editor mode. "
+                    "The series contact commands also add or remove one ordinary single-column contact between a verified "
+                    "two- or three-branch merge and ordinary coil. This editor case requires explicit --save. "
+                    "They can also add or remove a single-column ordinary contact inside one observed two- or three-branch "
+                    "rung. Other branches keep their logic. This editor case requires explicit --save. "
+                    "V4.12 delete_series_contact removes one identified ordinary, edge or comparison contact from a verified "
+                    "serial rung in file or editor mode, with at least one contact remaining. "
                     "Use set_contact or set_operand for an existing edge contact. "
                     "V4.12 insert_project_call supports either mode for observed interfaces with global instances in MAIN or ordinary LD, "
                     "and a one-input, one-output LiteST FB with an existing local VAR instance inside an Easy522 LD FB. "
                     "V4.12 set_project_call_pin edits a named operand on a configured project FB call in file or editor mode, "
                     "including the Easy522 LD FB local call above. "
+                    "V4.12 add_project_call_input binds one new BOOL input on an existing one-input LiteST FB call in closed MAIN or ordinary LD. "
                     "V4.12 MAIN.LD append_call, insert_call and set_call_target support either mode for a registered ordinary LD or LiteST subprogram.",
     )
     cmd.add_argument("--mode", required=True, choices=("file", "editor"))
@@ -83,11 +111,11 @@ def parser() -> argparse.ArgumentParser:
     cmd.add_argument("--offset", type=int, default=0)
     cmd.add_argument("--limit", type=int, default=50)
     cmd.add_argument("--output", type=Path, help="New complete JSON difference report outside the project")
-    cmd = commands.add_parser("gvt-device-read", help="Read a saved Easy522 GVT D or M binding and its extent")
+    cmd = commands.add_parser("gvt-device-read", help="Read a saved Easy522 GVT D, M, X or Y binding and its extent")
     cmd.add_argument("--project", required=True, type=Path)
     cmd.add_argument("--table", required=True, help="Exact registered GVT filename, including .gvt")
     cmd.add_argument("--name", dest="names", action="append", required=True, help="Exact root variable name (repeatable)")
-    cmd = commands.add_parser("gvt-device-plan", help="Preview an Easy522 GVT D or M binding and address conflicts")
+    cmd = commands.add_parser("gvt-device-plan", help="Preview an Easy522 GVT D, M, X or Y binding and address conflicts")
     cmd.add_argument("--project", required=True, type=Path)
     cmd.add_argument("--table", required=True, help="Exact registered GVT filename, including .gvt")
     cmd.add_argument("--mode", required=True, choices=("file", "editor"))
@@ -201,9 +229,13 @@ def parser() -> argparse.ArgumentParser:
     cmd.add_argument("--expect-plan-sha256", required=True)
     cmd.add_argument("--backup-root", required=True, type=Path)
     cmd.add_argument("--experimental", action="store_true")
-    cmd = commands.add_parser('offline-copy-plan', help='Plan copies of registered objects in one closed project')
+    cmd = commands.add_parser('offline-copy-plan', help='Plan registered copies or named module groups in a closed target')
     cmd.add_argument('--project', required=True, type=Path)
-    cmd.add_argument('--copy', dest='copies', action='append', required=True, help='Exact source=destination; repeat as needed')
+    cmd.add_argument('--source-project', type=Path,
+                     help='Separate closed source for object-only module groups. Unmapped symbols remain shared by name.')
+    selection = cmd.add_mutually_exclusive_group(required=True)
+    selection.add_argument('--copy', dest='copies', action='append', help='Exact source=destination; repeat as needed')
+    selection.add_argument('--module-groups', type=Path, help='JSON groups of object, global variable and FB instance copies')
     cmd.add_argument('--output', required=True, type=Path)
     cmd = commands.add_parser('offline-copy-apply', help='Create and register reviewed object copies in one closed project')
     cmd.add_argument('--plan-file', required=True, type=Path)
@@ -276,7 +308,8 @@ def parser() -> argparse.ArgumentParser:
     for name in ("offline-check", "offline-build"):
         cmd = commands.add_parser(name, help="Qualify existing registered offline targets" if name.endswith("check") else "Build hash-bound offline project candidates")
         cmd.add_argument("--workspace", required=True, type=Path)
-        cmd.add_argument("--changes", required=True, type=Path)
+        cmd.add_argument("--changes", required=True, type=Path,
+                         help="Target list. Use source_file or inline source_patch (source-patch schema 1/2/3) per ST, FB or FC body.")
     cmd = commands.add_parser("offline-apply", help="Apply an exact offline plan while holding exclusive HCP access")
     cmd.add_argument("--plan-file", required=True, type=Path)
     cmd.add_argument("--expect-plan-sha256", dest="expected_plan_sha256", required=True)
@@ -296,11 +329,45 @@ def parser() -> argparse.ArgumentParser:
     cmd.add_argument("--limit", type=int, default=20)
     cmd.add_argument("--offset", type=int, default=0)
     cmd.add_argument("--output", type=Path)
+    for family in ("modbus-rtu", "axis-settings"):
+        for action in ("read", "plan", "apply"):
+            cmd = commands.add_parser(f"{family}-{action}", help=f"{action} closed Easy522 {family} configuration")
+            if action != "apply":
+                cmd.add_argument("--project", required=True, type=Path)
+            if action == "plan":
+                cmd.add_argument("--changes", required=True, type=Path)
+                cmd.add_argument("--output", required=True, type=Path)
+            elif action == "apply":
+                cmd.add_argument("--plan-file", required=True, type=Path)
+                cmd.add_argument("--expect-plan-sha256", required=True)
+                cmd.add_argument("--backup-root", required=True, type=Path)
+                cmd.add_argument("--experimental", action="store_true")
+    cmd = commands.add_parser("axis-read", help="List observed EtherCAT axis names and direct LD MC axis references")
+    cmd.add_argument("--project", required=True, type=Path)
+    cmd.add_argument("--consumer", help="Exact registered LD filename, e.g. MAIN.LD")
     cmd = commands.add_parser("ethercat-pdo-read", help="Read configured EtherCAT TxPDO, generated variable and optional LD ST use")
     cmd.add_argument("--project", required=True, type=Path)
     cmd.add_argument("--axis", required=True, action="append", help="Exact axis name; repeat for multiple axes")
     cmd.add_argument("--pdo", default="6061:00", help="Hexadecimal index:subindex")
     cmd.add_argument("--consumer", help="Exact registered LD containing an optional embedded ST consumer")
+    cmd = commands.add_parser("project-dependencies-read", help="Audit a closed project's ESI, library and type sources")
+    cmd.add_argument("--project", required=True, type=Path)
+    cmd.add_argument("--esi-dir", action="append", type=Path, help="Explicit ESI XML directory; repeat to compare catalogs")
+    cmd.add_argument("--library-dir", action="append", type=Path, help="Explicit AutoShop library package directory")
+    cmd.add_argument("--expect-library", action="append", help="Expected library package file-name version as Name=version")
+    cmd.add_argument("--system-definitions-dir", type=Path, help="Explicit AutoShop system XML directory")
+    cmd.add_argument("--type-name", action="append", help="Exact project, system or qualified library type; repeat as needed")
+    cmd.add_argument("--explain-types", action="store_true", default=argparse.SUPPRESS,
+                     help="Explain exact --type-name candidates, qualified library alternatives and pre-page pin filters")
+    cmd.add_argument("--type-source", choices=("all", "project", "system", "library", "builtin"),
+                     help="List declarations from this source, optionally narrowed by --type-name")
+    cmd.add_argument("--pin-direction", choices=("IN", "OUT", "INOUT", "VAR", "MEMBER"),
+                     help="Exact declaration category. MEMBER selects structure fields, VAR selects locals.")
+    cmd.add_argument("--pin-name", help="Exact declaration name, case insensitive")
+    cmd.add_argument("--default-raw", help="Exact native FB initializer text, including empty text. No inferred defaults.")
+    cmd.add_argument("--type-limit", type=int, help="Declaration page size (1..200, default 20)")
+    cmd.add_argument("--type-offset", type=int, help="Zero-based offset into matched declarations")
+    cmd.add_argument("--pdo", default="6061:00", help="Hexadecimal PDO index:subindex used for the generated-table cross-check")
     cmd = commands.add_parser("modbus-tcp-read", help="Read Modbus TCP connections and mappings from a closed project")
     cmd.add_argument("--project", required=True, type=Path)
     cmd.add_argument("--connection", type=int, help="One-based connection ordinal")
@@ -312,28 +379,48 @@ def parser() -> argparse.ArgumentParser:
     cmd.add_argument("--connection", type=int, help="Filter the CSV to one original connection; review still covers the project")
     cmd.add_argument("--local", action="append", default=[], help="Filter CSV mappings by exact local operand (repeatable)")
     cmd.add_argument("--min-cycle-ms", type=int, help="Optionally flag configured rows whose cycle is below this threshold")
+    cmd = commands.add_parser("gvt-rename-impact", help="Review code, Modbus TCP and watch references before a GVT root rename")
+    cmd.add_argument("--project", type=Path, required=True, help="Closed project")
+    cmd.add_argument("--table", required=True, help="Registered relative .gvt file name")
+    cmd.add_argument("--name", required=True, help="Existing root name")
+    cmd.add_argument("--limit", type=int, default=20, help="Code matches per page")
+    cmd.add_argument("--offset", type=int, default=0, help="Offset in code matches")
+    cmd = commands.add_parser("modbus-tcp-usage", help="Find GVT roots without observed Modbus TCP references in a closed project")
+    cmd.add_argument("--project", required=True, type=Path)
+    cmd = commands.add_parser("modbus-tcp-find", help="Look up GVT roots separately in explicitly listed closed projects")
+    cmd.add_argument("--project", dest="projects", required=True, action="append", type=Path,
+                     help="One HCP or its directory per option (repeatable, no recursive search)")
+    cmd.add_argument("--name", dest="names", required=True, action="append",
+                     help="Exact GVT root name, case-insensitive (repeatable)")
+    cmd = commands.add_parser("modbus-tcp-estimate", help="Estimate offline serial polling demand per TCP endpoint and station")
+    cmd.add_argument("--project", required=True, type=Path)
+    cmd.add_argument("--response-ms", required=True, type=float, help="Assumed successful round trip in ms, including overhead")
+    cmd.add_argument("--cycle-ms", type=int, help="Override all cyclic periods in ms, otherwise use configured positive periods")
+    cmd.add_argument("--retries", type=int, help="Override retries after the initial attempt (0..15), otherwise use row limits")
     cmd = commands.add_parser("modbus-tcp-diff",
                               help="Compare Modbus TCP connections and show field changes for unique local operands")
     cmd.add_argument("--left", required=True, type=Path)
     cmd.add_argument("--right", required=True, type=Path)
     cmd.add_argument("--left-connection", type=int)
     cmd.add_argument("--right-connection", type=int)
+    cmd.add_argument("--row-pair", action="append", default=[],
+                     help="Compare LEFT_ROW=RIGHT_ROW using original one-based ordinals of the two explicit connections (repeatable)")
     cmd.add_argument("--local", action="append", default=[],
                      help="Exact local operand, e.g. D33, MyRealArray[0] or Station.Command (repeatable)")
     for name, description in (
         ("read", "Read the native mapping grid of a selected connection in an opened project"),
-        ("edit", "Preview or explicitly save existing Modbus mapping rows in AutoShop"),
+        ("edit", "Preview or explicitly save Modbus mapping row edits, insertions, deletions and moves in AutoShop"),
         ("connection-read", "Read a selected connection's IPv4, port, timeout and enable control in AutoShop"),
-        ("connection-edit", "Preview or explicitly save an existing Modbus connection's properties in AutoShop"),
+        ("connection-edit", "Preview or save Modbus TCP connection creation, deletion, rename or property edits in AutoShop"),
     ):
         cmd = commands.add_parser("modbus-tcp-editor-" + name, help=description)
         cmd.add_argument("--project", type=Path, required=True)
         cmd.add_argument("--pid", type=int, required=True)
         cmd.add_argument("--project-registration-baseline", dest="registration_file", type=Path, required=True)
-        cmd.add_argument("--connection", type=int, required=True)
+        cmd.add_argument("--connection", type=int, required=name != "connection-edit")
         if name.endswith("edit"):
-            changes_help = ("JSON row edits; set function_code, trigger or cycle_ms as needed"
-                            if name == "edit" else "JSON connection property edits")
+            changes_help = ("JSON row changes with set, add, delete or move_before"
+                            if name == "edit" else "JSON connection change; omit --connection for add")
             cmd.add_argument("--changes", type=Path, required=True, help=changes_help)
             cmd.add_argument("--expect-sha256", dest="expected_sha256", required=True)
             mode = cmd.add_mutually_exclusive_group(required=True)
@@ -427,8 +514,19 @@ def parser() -> argparse.ArgumentParser:
     cmd = commands.add_parser("modbus-tcp-restore", help="Restore a verified Modbus TCP backup to its original closed project")
     cmd.add_argument("--project", required=True, type=Path)
     cmd.add_argument("--backup", required=True, type=Path, help="Original Modbus TCP backup directory")
+    cmd.add_argument("--prior-backup", dest="prior_backups", action="append", type=Path,
+                     help="Earlier adjacent Modbus TCP backup, repeat from newest to oldest")
+    cmd.add_argument("--connection", type=int, help="Restore mappings only on this unchanged connection")
+    cmd.add_argument("--row", dest="rows", type=int, action="append",
+                     help="Restore a one-based mapping slot on --connection, repeat for multiple slots")
+    cmd.add_argument("--row-pair", action="append", default=[], metavar="CURRENT=BACKUP",
+                     help="Replace original current row with backup row, even after row counts changed (repeatable)")
+    cmd.add_argument("--insert-row", action="append", default=[], metavar="BEFORE=BACKUP",
+                     help="Insert before an original current row, or use end=BACKUP to append (repeatable)")
+    cmd.add_argument("--expect-candidate-sha256", help="Pin the exact configuration digest returned by --preview")
+    cmd.add_argument("--preview", action="store_true", help="Show each rollback and final changes without writing")
     cmd.add_argument("--expect-current-sha256", required=True)
-    cmd.add_argument("--backup-root", required=True, type=Path, help="New backup directory outside the project")
+    cmd.add_argument("--backup-root", type=Path, help="New backup directory outside the project, required for writes")
     cmd.add_argument("--experimental", action="store_true")
     cmd = commands.add_parser(
         "instances-editor-read", help="Read the global FB instance editor"
@@ -509,9 +607,10 @@ def parser() -> argparse.ArgumentParser:
     cmd.add_argument("--limit", type=int, default=20)
     cmd = commands.add_parser('compile-run', help='Dispatch one offline Compile All and capture native and visual evidence',
         description='Compile in an exact open, clean AutoShop V4.12.0.3 project. Requires a closed-HCP baseline. '
-                    'Reports the confirmed outcome, native diagnostics and verified source positions when available.',
+                    'Reports the confirmed outcome, native diagnostics and verified source positions. '
+                    'Counts warnings when the complete current compile pane can be verified.',
         epilog='Exit 0: confirmed success. Exit 2: confirmed failure or a fresh native ST error. '
-               'Exit 3: visual review required. Exit 1: preflight failure or uncertain result.')
+               'Exit 3: visual review required. Exit 1: preflight failure, uncertain result, or pending closed registration.')
     cmd.add_argument('--project', required=True, type=Path)
     cmd.add_argument('--pid', required=True, type=int)
     cmd.add_argument('--registration-file', required=True, type=Path, help='Direct closed-HCP project registration baseline')
@@ -522,6 +621,9 @@ def parser() -> argparse.ArgumentParser:
     cmd.add_argument('--output', required=True, type=Path, help='New evidence directory outside the project')
     cmd.add_argument('--timeout', type=int, default=60, help='Compile observation deadline in seconds (1..180, default 60)')
     cmd.add_argument('--experimental', action='store_true')
+    cmd = commands.add_parser('compile-run-confirm', help='Verify closed HCP registration from a pending compile result')
+    cmd.add_argument('--result-file', required=True, type=Path, help='The original compile-run result.json')
+    cmd.add_argument('--expect-result-sha256', required=True, help='SHA-256 of that result.json file')
     cmd = commands.add_parser(
         "change-check", help="Preflight dependency-ordered source/table workspaces"
     )
@@ -561,7 +663,19 @@ def parser() -> argparse.ArgumentParser:
         "code-query", help="Query disk declarations and conservative code relationships"
     )
     cmd.add_argument("--project", required=True, type=Path)
-    cmd.add_argument("--symbol", required=True)
+    start = cmd.add_mutually_exclusive_group(required=True)
+    start.add_argument("--symbol")
+    start.add_argument("--position-file", type=Path, default=argparse.SUPPRESS,
+                       help="Use one captured body selection or caret in a matching --snapshot-file")
+    cmd.add_argument("--expect-position-sha256", default=argparse.SUPPRESS,
+                     help="SHA-256 from editor-position-capture, required with --position-file")
+    cmd.add_argument("--snapshot-file", type=Path, default=argparse.SUPPRESS,
+                     help="Overlay one editor-read --draft body snapshot on disk, without accessing live windows")
+    cmd.add_argument("--project-registration-baseline", dest="registration_baseline", type=Path, default=argparse.SUPPRESS,
+                     help="Verify the open project session for a captured body query")
+    cmd.add_argument("--pid", type=int, default=argparse.SUPPRESS)
+    cmd.add_argument("--cross-language", action="store_true", default=argparse.SUPPRESS,
+                     help="For references, accesses, reads, writes or callers, include LD and EXECUTE with coverage totals")
     cmd.add_argument(
         "--relation",
         choices=(
@@ -580,6 +694,8 @@ def parser() -> argparse.ArgumentParser:
     )
     cmd.add_argument("--limit", type=int, default=20)
     cmd.add_argument("--offset", type=int, default=0)
+    cmd.add_argument("--include-ladder-calls", action="store_true", default=argparse.SUPPRESS,
+                     help="With callers, include LD calls, EXECUTE source calls, named arguments and LD scan coverage")
     cmd = commands.add_parser(
         "code-context",
         help="Bounded AI context for definitions, instances and call candidates",
@@ -621,7 +737,37 @@ def parser() -> argparse.ArgumentParser:
         if name == "table-editor-read":
             cmd.add_argument("--open", dest="open_if_missing", action="store_true")
             cmd.add_argument("--output", type=Path)
+    cmd = commands.add_parser("editor-symbol-query", help="Read-only project query from the active ST, LiteST FB or FC selection or caret")
+    cmd.add_argument("--project", type=Path, required=True)
+    cmd.add_argument("--program", required=True)
+    cmd.add_argument("--pid", type=int, required=True)
+    cmd.add_argument("--project-registration-baseline", dest="registration_baseline", type=Path, required=True)
+    cmd.add_argument("--relation", default="accesses",
+                     choices=("accesses", "reads", "writes", "references", "callers", "definitions"))
+    cmd.add_argument("--limit", type=int, default=20)
+    cmd.add_argument("--offset", type=int, default=0)
+
+    for name in ("table-draft-comment", "table-draft-undo"):
+        cmd = commands.add_parser(name, help="Preview, apply or undo one additional comment on a dirty STRU tab without saving")
+        cmd.add_argument("--project", required=True, type=Path)
+        cmd.add_argument("--table", required=True)
+        cmd.add_argument("--pid", required=True, type=int)
+        cmd.add_argument("--registration-baseline", required=True, dest="registration", type=Path,
+                         help="Original external registration file. Keep its adjacent draft history for the session.")
+        cmd.add_argument("--backup-root", type=Path, help="External backup directory, required for writes")
+        cmd.add_argument("--experimental", action="store_true")
+        if name == "table-draft-comment":
+            cmd.add_argument("--member", required=True)
+            cmd.add_argument("--expected", required=True)
+            cmd.add_argument("--value", required=True)
+            cmd.add_argument("--expect-draft-sha256", help="Omit along with --experimental for preview")
+        else:
+            cmd.add_argument("--receipt", type=Path, required=True)
+            cmd.add_argument("--expect-undo-sha256", required=True)
+
     cmd = commands.add_parser("table-editor-diff", help="Compare active GVT, structure, FB, FC or FBI declarations with disk")
+    cmd.add_argument("--fbi-initial-instance", dest="initial_instances", action="append", default=[],
+                     help="Select an existing FBI instance and compare its toolbox leaves (repeatable, changes selection)")
     cmd.add_argument("--project", required=True, type=Path)
     cmd.add_argument("--table", required=True)
     cmd.add_argument("--pid", required=True, type=int)
@@ -652,7 +798,8 @@ def parser() -> argparse.ArgumentParser:
     cmd.add_argument("--project", required=True, type=Path)
     cmd.add_argument("--limit", type=int, default=20)
     cmd.add_argument("--offset", type=int, default=0)
-    cmd = commands.add_parser("project-diff", help="Compare two independently saved and closed AutoShop projects")
+    cmd = commands.add_parser("project-diff", help="Compare two independently saved and closed AutoShop projects",
+        description="Compare registration, saved objects, device comments and Modbus TCP configuration by project-relative path.")
     cmd.add_argument("--left", required=True, type=Path)
     cmd.add_argument("--right", required=True, type=Path)
     cmd.add_argument("--offset", type=int, default=0)
@@ -660,6 +807,11 @@ def parser() -> argparse.ArgumentParser:
     cmd.add_argument("--output", type=Path, help="New complete JSON report outside both projects")
     cmd.add_argument("--markdown", type=Path, help="New Markdown summary outside both projects")
     cmd = commands.add_parser("project-editor-diff", help="Compare unsaved tabs in one AutoShop session with disk")
+    review = cmd.add_mutually_exclusive_group()
+    review.add_argument("--review", action="store_true", default=argparse.SUPPRESS,
+                        help="Review all open documents and disk changes within registration native hashes")
+    review.add_argument("--review-baseline", type=Path, default=argparse.SUPPRESS,
+                        help="Review all open documents against a complete closed project relative-path SHA256 map")
     cmd.add_argument("--project", required=True, type=Path)
     cmd.add_argument("--pid", required=True, type=int)
     cmd.add_argument("--registration-baseline", required=True, dest="registration", type=Path)
@@ -928,8 +1080,9 @@ def _offline_command(command, args):
         "excluded_nonfile_registration_count", "declared_missing_count",
         "plan", "plan_sha256", "receipt", "receipt_sha256", "backup_run", "validation", "qualification", "error", "error_code", "error_context",
         "deletion_preflight_scope", "reference_check", "compile_pending", "cascade", "instance_type_choices",
-        "system_type_samples", "gvt_type_changes", "gvt_order_changes", "gvt_monitor_changes", "declaration_type_changes",
-        "gvt_renames", "automatic_reference_updates", "explicit_source_targets",
+        "system_type_samples", "gvt_type_changes", "gvt_structure_initial_changes",
+        "gvt_order_changes", "gvt_monitor_changes", "declaration_type_changes",
+        "gvt_renames", "automatic_reference_updates", "explicit_source_targets", "project_call_inputs", "source_patches",
     ) if key in result}
     if isinstance(summary.get("manifest"), dict):
         del summary["manifest"]
@@ -1068,6 +1221,12 @@ def _dispatch(args):
         elif command == "ladder-editor-diff":
             from autoshop_bridge.workflows.ladder_network import editor_diff
             result = editor_diff(**args)
+        elif command == "editor-symbol-query":
+            from autoshop_bridge.workflows.editor_symbol_query import editor_symbol_query
+            result = editor_symbol_query(**args)
+        elif command in ("table-draft-comment", "table-draft-undo"):
+            from autoshop_bridge.workflows import table_draft
+            result = (table_draft.comment if command == "table-draft-comment" else table_draft.undo)(**args)
         elif command == "table-editor-diff":
             from autoshop_bridge.workflows.table_diff import editor_diff
             result = editor_diff(**args)
@@ -1082,9 +1241,9 @@ def _dispatch(args):
             handlers = {"gvt-device-read": gvt_device.read, "gvt-device-plan": gvt_device.plan,
                         "gvt-device-apply": gvt_device.apply}
             result = handlers[command](**args)
-        elif command == "compile-run":
+        elif command in ("compile-run", "compile-run-confirm"):
             from autoshop_bridge.workflows import compile_run
-            result = compile_run.run(**args)
+            result = (compile_run.run if command == "compile-run" else compile_run.confirm)(**args)
             code = {"compile_succeeded": 0, "compile_failed": 2, "compile_native_error_observed": 2,
                     "compile_visual_review_required": 3}.get(result["status"], 1)
             return code, result
@@ -1161,21 +1320,37 @@ def _dispatch(args):
         elif command == "gvt-retention-read":
             from autoshop_bridge.workflows import declarations
             result = declarations.read_gvt_retention(**args)
+        elif command.startswith(("modbus-rtu-", "axis-settings-")):
+            from autoshop_bridge.workflows import hardware
+            family, action = command.rsplit("-", 1)
+            result = {"read": hardware.read, "plan": hardware.plan, "apply": hardware.apply}[action](family, **args)
+        elif command == "axis-read":
+            from autoshop_bridge.projects import ethercat_pdo
+            result = ethercat_pdo.read_axes(**args)
         elif command == "ethercat-pdo-read":
             from autoshop_bridge.projects import ethercat_pdo
             result = ethercat_pdo.read(**args)
+        elif command == "project-dependencies-read":
+            from autoshop_bridge.projects import dependencies
+            result = dependencies.read(**args)
         elif command.startswith("device-comments-editor-"):
             from autoshop_bridge.workflows import device_comment_editor
             result = getattr(device_comment_editor, command.removeprefix("device-comments-editor-"))(**args)
         elif command.startswith("device-comments-"):
             from autoshop_bridge.workflows import device_comments
             result = getattr(device_comments, command.removeprefix("device-comments-"))(**args)
+        elif command == "gvt-rename-impact":
+            from autoshop_bridge.workflows.gvt_impact import review
+            result = review(**args)
         elif command.startswith("modbus-tcp-editor-"):
             from autoshop_bridge.workflows import modbus_editor
             result = getattr(modbus_editor, command.removeprefix("modbus-tcp-editor-").replace("-", "_"))(**args)
         elif command.startswith("modbus-tcp-"):
             from autoshop_bridge.workflows import modbus_tcp
             operation = {"modbus-tcp-read": modbus_tcp.read, "modbus-tcp-review": modbus_tcp.review,
+                         "modbus-tcp-estimate": modbus_tcp.estimate,
+                         "modbus-tcp-usage": modbus_tcp.usage,
+                         "modbus-tcp-find": modbus_tcp.find_usage,
                          "modbus-tcp-diff": modbus_tcp.diff,
                          "modbus-tcp-import-plan": modbus_tcp.plan, "modbus-tcp-import-apply": modbus_tcp.apply,
                          "modbus-tcp-import-batch-plan": modbus_tcp.batch_plan,
@@ -1221,7 +1396,7 @@ def _dispatch(args):
                       else getattr(service, command.replace("-", "_"))(**args))
     except (BridgeError, OSError) as exc:
         failure = {"status": "error", "error": str(exc)}
-        if command.startswith(("offline-", "modbus-tcp-", "gvt-device-", "declarations-review", "device-comments-")):
+        if command.startswith(("offline-", "modbus-tcp-", "modbus-rtu-", "axis-settings-", "gvt-device-", "declarations-review", "device-comments-")):
             from autoshop_bridge.projects.offline_guard import error_code
             failure["error_code"] = error_code(exc)
             if getattr(exc, "context", None) is not None:

@@ -19,7 +19,7 @@ python -B $bridge project-diff --left $baselineHcp --right $candidateHcp --outpu
 python -B $bridge project-diff --left $baselineHcp --right $candidateHcp --offset 30 --limit 30
 ```
 
-按工程相对路径配对，报告工程登记、可读取的 ST 正文和声明、LD 网络图元与连接、内嵌 ST 以及登记文件缺失。未识别的原生布局仍列出实际哈希及诊断。JSON 包含完整报告，Markdown 提供摘要，两种输出都必须位于工程目录之外，且不能覆盖已有文件。比较通信映射的具体字段时使用 `modbus-tcp-diff`。同一已打开工程的草稿可用下节入口。
+按工程相对路径配对，报告工程登记、可读取的 ST 正文和声明、LD 网络图元与连接、内嵌 ST 以及登记文件缺失。软元件注释按原生地址报告变更前后文本。Modbus TCP 按唯一端点比较连接参数、原生映射字段和顺序，未配对端点分别列出。若需要指定连接对应关系或解析 GVT 符号绑定，用 `modbus-tcp-diff`。未知布局保留实际哈希和诊断。JSON 包含完整报告，Markdown 提供摘要，两种输出都须位于工程目录之外且使用新路径。同一已打开工程的草稿可用下节入口。
 
 ## 对照同一工程的多个草稿
 
@@ -69,6 +69,8 @@ python -B $bridge project-lifecycle open --project $project --pid $pidValue --ex
 ```
 
 打开后用新登记基线和适合目标的编辑器读取确认加载结果。单纯重载可把动作改为 `reopen`，工程有未保存内容时先由用户决定如何处理。工程关开本身不保存正文或执行编译。打开仅使用已经运行的、指定 PID 的空白窗口。只接受唯一 HCP、已观察的中文打开框和版本布局。
+
+确认文件名后，若 V4.12.0.3 的长标题出现 `...` 且暂时取不到持有进程，Bridge 在原打开时限内继续观察同一窗口。可见路径片段须与目标一致。返回打开完成前须再次验证指定工程的身份和稳定窗口快照。出现该过渡时，调用者等待本次回执即可。
 
 同一命令会在后续派发前重读授权。过期、文件被改变或被撤回时停止。出现 `project_lifecycle_stopped` 或 `project_lifecycle_cleanup_failed`，先读 `phase`、`dispatched`、`final_snapshot` 和输出目录。退出码 `1` 表示未派发，`2` 表示已有动作可能发生，需查看实际工程及弹窗状态。已关闭工程或已打开文件对话框会如实保留。遇未知提示由用户处理。退出码 `0` 对应动作完成，后续正文读取和编译仍需各自的回执。
 

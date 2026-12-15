@@ -59,17 +59,17 @@ python -B $bridge table-editor-edit "$work" --project "$project" --table "变量
 
 ### 已绑定 D 区的结构体根改型
 
-V4.12.0.3 Easy522 的已绑定 D 字区结构根也可用 `set data_type`。两侧定义须准确登记、非空且成员均为 `INT`。已验 12 字同宽换型、12→8 字、8→12 字。改型保留 D 起址和根声明属性，显式成员初值改用新结构默认值，各成员顺序以新结构定义为准。
+V4.12.0.3 Easy522 的已绑定 D 字区结构根可用 `set data_type`。两侧定义须准确登记、非空，支持普通嵌套结构和混合 BOOL、INT、DINT、REAL 标量及其一／二维数组。已验扁平 INT 的等宽换型、缩窄与拓宽，以及混合扁平和嵌套结构的双向更换。改型保留 D 起址和根声明属性，显式成员初值改用新结构默认值，各成员顺序以新结构定义为准。
 
 ```json
 {"op":"set","name":"gStationConfig","field":"data_type","expected":"ST_PressRx12","value":"ST_PressRx8"}
 ```
 
-文件方式用关闭工程的 `offline-export/check/build/apply`，编辑器用已核对登记基线和 `table-editor-edit --dry-run`，再显式保存。两种预检的 `gvt_type_changes.device_range` 包含原范围和目标范围，拓宽碰到独立 GVT 变量时停止。先提交定义修改，再单独改绑定根。重开编译后按地址清单核对分配位宽。
+文件方式用关闭工程的 `offline-export/check/build/apply`，编辑器用已核对登记基线和 `table-editor-edit --dry-run`，再显式保存。两种预检的 `gvt_type_changes.device_range` 包含原范围和目标范围。拓宽碰到独立 GVT 变量、字内位或跨越 D999／D1000 时停止。先提交两侧结构及其子定义的修改，再单独改绑定根。重开编译后用地址清单和 `gvt-device-read` 核对分配位宽、成员位址及原有 Modbus 引用。
 
 ## 已绑定 D 区的 GVT 数值改型
 
-V4.12.0.3 Easy522 上，可用 `set data_type` 修改已有 `INT`、`DINT`、`REAL` 标量，或以这三类为元素的一维数组。改型保留原 D 起址、名称、顺序、注释和保持属性，分配值交给编译刷新。初值沿普通改型规则处理。
+V4.12.0.3 Easy522 上，可用 `set data_type` 修改已有 `INT`、`DINT`、`REAL` 标量，或以这三类为元素的一维和二维数组。改型保留原 D 起址、名称、顺序、注释和保持属性，分配值交给编译刷新。初值沿普通改型规则处理。
 
 ```json
 {"op":"set","name":"WordsD","field":"data_type","expected":"INT[4]","value":"INT[6]"}
@@ -77,7 +77,30 @@ V4.12.0.3 Easy522 上，可用 `set data_type` 修改已有 `INT`、`DINT`、`RE
 
 工程关闭后用 [离线编辑](offline-editing.md#已有-gvt-声明调整长度) 的 `offline-export/check/build/apply`。编辑器用准确项目、已打开的表、`table-export` 和 `table-editor-edit --dry-run`，再传 `--experimental --save`。在 HCP 被占用时使用本次关闭工程捕获并核准的登记基线。`gvt_type_changes` 中的 `device_range` 返回 `first`、`before_last` 和 `after_last`，均为包含端点的 D 编号。
 
-若扩容占用的新字与独立 GVT 声明重叠，或该范围的占用无法确认，应用前停止。调整后的末址须在 D7999 以内。保存重开后，界面可能已显示 D 地址预览，而磁盘仍为待分配值。核对类型和 D 起址后，执行 F7 并按编译清单核对实际位宽及落盘地址。涉及 Modbus 共享缓冲时，核对对应任务长度。D 位、M 区和绑定二维数组另行验证。[绑定结构根](#已绑定-d-区的结构体根改型)
+若扩容占用的新字与独立 GVT 声明重叠，或该范围的占用无法确认，应用前停止。新占用中的 D 字内 BOOL 也算重叠。调整后的末址须在 D7999 以内。保存重开后，界面可能已显示 D 地址预览，而磁盘仍为待分配值。核对类型和 D 起址后，执行 F7 并按编译清单核对实际位宽及落盘地址。涉及 Modbus 共享缓冲时，核对对应任务长度。[绑定结构根](#已绑定-d-区的结构体根改型)
+
+## 已绑定 M 区的一维 BOOL 数组调整长度
+
+V4.12.0.3 Easy522 的已有 `BOOL[n]` 根可在原 M 起址扩容或缩容。使用与上节相同的两种入口，在变更清单中指定准确旧长度和新长度。
+
+```json
+{"op":"set","name":"BitsGrow","field":"data_type","expected":"BOOL[8]","value":"BOOL[12]"}
+```
+
+`gvt_type_changes.device_range` 同时给出 `area: "M"`、首址和变更前后的包含端点的末址。保持状态和原 M 起址随声明保留，编译刷新地址及位宽。预检拒绝新占用与独立声明重叠、跨 M999／M1000 保持边界或末址超过 M7999。原生样本覆盖默认初值数组的扩容与缩容。写后重开核对类型、设备地址及 `VarNameAndAddr.csv`。
+
+## 保留 D 或 M 起址调整二维数组尺寸
+
+同一组文件和编辑器命令接受准确的旧维数、新维数及变量名。例如以下已有 `REAL[2,3]` 在 D730，已有 `BOOL[2,3]` 在 M1260。改完分别占 D730～D745 和 M1260～M1267。预检对比改前和改后的末址，重开 F7 分别核对 256 位及 8 位。
+
+```json
+{"schema":1,"operations":[
+  {"op":"set","name":"BoundRealShape","field":"data_type","expected":"REAL[2,3]","value":"REAL[2,4]"},
+  {"op":"set","name":"BoundBoolShape","field":"data_type","expected":"BOOL[2,3]","value":"BOOL[2,4]"}
+]}
+```
+
+编辑器将示例写入 `table-export` 工作区的 `changes.json`。闭态时把 `operations` 内的条目放到对应 GVT 目标的 `variable_operations`。保留原地址和保持属性，实际分配由本轮编译确认。
 
 ## 新版已有结构体成员维护
 
@@ -92,12 +115,12 @@ python -B $bridge editor-declarations-delete --project $project --object $struct
 
 ### 结构体成员原位改型
 
-按准确成员名提交 `set data_type`，保留成员名、注释和声明顺序。支持 `BOOL`、`INT`、`DINT`、`REAL` 标量之间的改型，以及这四类元素的一维数组同元素改长度。改型后重开工程、核对 GVT 和 FB 的引用，并编译以更新分配地址。
+按准确成员名提交 `set data_type`，保留成员名、注释和声明顺序。支持 `BOOL`、`INT`、`DINT`、`REAL` 标量之间的改型。已有一维或二维数组可在 `BOOL`、`INT`、`DINT`、`REAL`、`BYTE`、`IP` 和项目已登记结构之间更换元素类型，也可同时调整元素个数或维数。示例中的 `ST_Sample` 须为工程中已登记的结构，类型名须与原生定义精确匹配。改型后重开工程、核对 GVT 和 FB 中的引用、数组下标和外部初值，再编译核对分配地址。
 
 更改关闭工程中的成员，用 [离线结构成员改型](offline-editing.md#已有结构体成员改型)。编辑器模式先向工程外导出当前 `.stru`，在工作区 `changes.json` 的 `operations` 填入操作。下例中的 `$registration` 是同一 PID 下关闭工程时捕获的登记基线。打开工程和结构体标签后，执行预检，再显式保存。
 
 ```json
-{"schema":1,"operations":[{"op":"set","name":"Samples","field":"data_type","expected":"INT[4]","value":"INT[6]"}]}
+{"schema":1,"operations":[{"op":"set","name":"Samples","field":"data_type","expected":"INT[4]","value":"ST_Sample[2,3]"}]}
 ```
 
 ```powershell
@@ -130,9 +153,11 @@ python -B $bridge editor-variables --project $project --program $program --pid $
 
 保存回执中的 `native_validation` 为 `exact` 时，原生元数据与候选一致。`fb_archive_62_normalized` 表示已观察的 FB 内层 6.1 到 6.2 转换。`fc_zero_line_table_normalized` 表示已观察的 FC 6.2 全零字段行表刷新。两类保存变化均核对正文、所请求的字段及其余受保护字节。需要确认工程加载和可编译性时，关开后重新读取并执行独立编译。
 
+声明格被窗口右缘裁切时，Bridge 读取水平滚动范围，滚动后重新核对精确行、列和原值，再选择可见单元格。水平位置不能前进、单元格确实隐藏或声明区折叠时，CLI 会给出具体原因并停在当前阶段。
+
 ### 调整已有 LiteST FB／FC 局部变量容量
 
-AutoShop V4.12.0.3 Easy522 的 6.2 LiteST FB／FC 已观察布局支持在原 `VAR` 行调整 `STRING<n>` 容量以及一维 `INT[n]`、`REAL[n]` 长度。数组保持原元素类型，FB 数组要求空原生初值。`expected` 与 `value` 填明确的完整类型。FB 的 STRING 实际变长或变短时都会清空原初值，FC 沿用无独立初值列的原生记录。预检在 `declaration_type_changes` 回显原类型、新类型和初值变化。
+AutoShop V4.12.0.3 Easy522 的 6.2 LiteST FB／FC 已观察布局支持在原 `VAR`、`IN`、`OUT`、`INOUT` 行调整 `STRING<n>` 容量以及一维 `INT[n]`、`REAL[n]` 长度。数组保持原元素类型，FB 数组要求空原生初值。`expected` 与 `value` 填明确的完整类型。FB 的 STRING 实际变长或变短时都会清空原初值，FC 沿用无独立初值列的原生记录。预检在 `declaration_type_changes` 回显原类型、新类型和初值变化。接口项另列方向和调用检查提示。若 `initializer_cleared` 为 true，先核实原初值是否需要另行重设。调用点与实例绑定不会随容量自动更新。
 
 ```json
 {"schema":1,"operations":[{"op":"set","name":"sLocalCaption","field":"data_type","expected":"STRING<12>","value":"STRING<24>"},{"op":"set","name":"arLocalBuffer","field":"data_type","expected":"REAL[8]","value":"REAL[3]"}]}
@@ -244,6 +269,8 @@ python -B $bridge instances-editor-edit --project $project --pid $pidValue --tab
 ```
 
 保存回执返回原生初值串。需要确认跨会话持久性时，关闭后重新捕获登记，再重开读取同一实例。本机新版已通过 `--physical-select` 读取直接 BOOL 成员，该选项会移动鼠标并单击指定实例。遇前台丢失时按回执确认实际写入阶段，避免重放一次可能已派发的修改。复杂嵌套和数组路径以对应版本的已验范围为准。
+
+需要修改内部 FB 成员时，读取命令可重复传 `--member-path`，例如 `--member-path innerRates.ProbeText --member-path innerRates.nestedRates.ProbeDepth`。编辑清单中的 `member` 也用相对于根实例的同一路径。V4.12.0.3 Easy522 已验在一批中写入 DINT `-250000`、REAL `1.250000`、STRING<20> `Stage Ready` 及两层内部 FB 的 INT `37`。`expected` 取工具箱的当前显示值，REAL 按本次显示精度传值。嵌套 STRING 在原生聚合初值里直接保存文本，预检接受可打印文本并拒绝逗号和括号。含嵌套 STRING 的批次可直接显式保存，也可省略 `--save` 写入草稿，再通过 `editor-save-plan --fbi-initial-instance` 和 `editor-save-apply` 选择保存。数组路径仍待验证。
 
 新版未分配实例从默认状态首次保存初值时，AutoShop 可能刷新该实例的原生标记。指定实例的成员值先由工具箱回读确认，再核对完整 FBI 文件与非目标源文件。`instances-editor-edit` 的 `native_flag_refresh` 列出发生此变化的实例。平面标量及已登记项目 FB 下的受支持嵌套标量初值可用 `editor-save-plan --fbi-initial-instance` 选择保存。嵌套叶可先用 `instances-editor-edit` 修改缓冲。清单保存按实际工具箱展开并绑定整棵已支持的实例树。[清单保存](source-editing.md)
 
@@ -836,9 +863,17 @@ python -B $bridge table-editor-diff --project $hcp --table BridgeBlankLdFb.FB --
 python -B $bridge table-editor-diff --project $hcp --table 功能块实例.fbi --pid $pidValue --registration-baseline "$stage/registration.json"
 ```
 
+全局 FBI 表激活时，可重复指定 `--fbi-initial-instance` 查看最多 32 个已有同型实例的初值差异。比对实例显式值和已登记 FB 定义的默认值。工具箱可能展开并改变选区，`selection_restored=false`。检查 `fbi_initializer_coverage`、`changes[].fields.initial_raw.members` 和 `uncompared`。未选实例的初值保持未比较。数组下标、未知默认值或超出可读层级时不推测。
+
+```powershell
+python -B $bridge table-editor-diff --project $hcp --table 功能块实例.fbi --pid $pidValue --registration-baseline "$stage/registration.json" --fbi-initial-instance $instanceName --output "$stage/instances-diff.json"
+```
+
 回执保留磁盘 `native_sha256`、两次一致读回的草稿摘要、`dirty`、声明数及差异。按确切名称配对。改名显示为旧名移除和新名新增。新增或删除行造成的绝对行号变化不会被计为重新排序。常用字段包括类型、注释、GVT 标量初值、已识别的保持状态和软元件地址。编译分配地址差异单列为 `allocation_observed`。尚无法对照的复杂初值等字段列在 `uncompared`。
 
-对声明类型和维度相同的 GVT 一维、二维 `INT` 数组，`changes[].fields.initial_raw` 提供 `saved`、`editor` 原始初值串和 `elements`。每个元素用从零开始的 `index` 标识，例如 `[2]` 或 `[0, 2]`。元素的 `saved` 或 `editor` 为 `null` 表示对应一侧没有显式值。原生 `n()` 和逗号之间的空槽都按缺省位置处理。编辑器隐藏字段为空、初值布局未知或数组改型时，该行初值列入 `uncompared`。`project-editor-diff` 使用同一规则。
+GVT 一维、二维 `BOOL`、`INT`、`DINT`、`REAL`、`BYTE` 和 `IP` 数组可比较相同元素类型、相同维数的初值，包括调整行数或列数后的原坐标。`changes[].fields.initial_raw` 提供 `saved`、`editor` 原始初值串和 `elements`。每个元素用从零开始的 `index` 标识，例如 `[2]` 或 `[0, 2]`。元素值为 `null` 表示对应一侧没有显式值，显式 `OFF`、`0` 和 `0.0.0.0` 按原值回报。原生 `n()` 和逗号之间的空槽都按缺省位置处理。读不到初值或布局未知时，初值列为待核对项。元素类型变化或换维时可核对类型变化，前提是编辑器缓存仍可验证。`project-editor-diff` 使用同一规则。
+
+GVT 命名结构数组在元素类型和维数相同的情况下，可比较显式成员值与同维缩放后的移除位置。`changes[].fields.initial_raw.member_runs` 提供零基 `index`、沿最后一维连续的 `count` 和 `members`，每个成员带完整相对 `path`、`saved` 和 `editor`。例如 `[1,1]` 内的 `Child.Samples` 可返回其原生数组值及 `null`，表示从草稿移除。内层基本数组的空槽与等价的 `1()` 按相同默认值处理。对照依赖稳定的注册结构及实际根行初值。未读到初值或无法确认成员布局时，该行初值列在 `uncompared`。
 
 FB 和 FC 比较类别、类型、注释。FB 另比较已识别的同类型标量原生初值。FB 的显示初值、保持和 ID 仅标识为显示字段，FC 原生声明没有独立初值。全局 FBI 比较实例类型、注释、增删和相对顺序，分配地址变化列为观察项。FBI 根行的隐藏初值可能含界面展开的默认值，回执列为待对照项。需要核对实际成员初值时用 `instances-editor-initial-read`。
 
@@ -879,7 +914,7 @@ python -B $bridge table-editor-edit "$stage/table" --project $hcp --table 变量
 
 ### 已有结构体根绑定 D 区
 
-此入口用于 AutoShop V4.12.0.3、Easy522 和已登记的现有 GVT 根变量。结构须非空，成员均为扁平 `INT`，每项占一个 16 位 D 寄存器，已验 8 字和 12 字。同批可含不同宽度。完整范围须落在 D0～D7999。成员名称及顺序取自原生定义。改变根地址会重置编译分配值，保留类型、初值、注释和网络公开属性。
+此入口用于 AutoShop V4.12.0.3、Easy522 和已登记的现有 GVT 根变量。结构须非空，可包含其他已登记结构，并混合 BOOL、INT、DINT、REAL 标量及其一／二维数组。BOOL 标量连续按位存放，其余成员从新字起始。BOOL 数组、每个嵌套结构和整个结构的占用向上取整到完整字。预检返回成员的首地址、相对 GVT 根的位偏移、占用位长和数组维数。嵌套成员用下一级 `members` 和完整 `full_name` 展开。同批可含不同宽度，完整范围须落在 D0～D7999。名称及顺序取自原生定义。改变根地址会重置编译分配值，保留类型、初值、注释和网络公开属性。[命名结构数组](#已有结构体数组绑定-d-区)
 
 先读取准确变量名和当前根地址，空地址的 `expected` 写 `""`。将下列 JSON 保存为工程目录外的 `bind.json`。
 
@@ -918,6 +953,74 @@ python -B $bridge gvt-device-apply --plan-file "$stage/bind-editor.json" --expec
 
 从 ST 逐字搬运迁移时，先确认每个结构成员和原 D 寄存器的顺序、写入方向、周期以及保持需求。验证绑定和 Modbus 任务后，在测试副本删除重复的接收区 `成员 := Dxxx` 和发送区 `Dxxx := 成员`。字节序转换、限幅或握手等业务逻辑仍留在 ST。给同一地址保留原计划中的写入者，避免逐字搬运与直接写成员在同一扫描内相互覆盖。GVT 保持列原样保留，需按所选 D 区和 PLC 设置另行验证实际掉电行为。编译分配与仿真／实机行为分别验收。
 
+### 已有结构体数组绑定 D 区
+
+AutoShop V4.12.0.3 Easy522 可用 `gvt-device-read/plan/apply` 设置、换址和解除一／二维命名结构数组的 D 起址。元素布局取自已登记的 STRU，可包含已支持的嵌套结构和基本类型数组。每个结构元素占用完整字，二维 `[行,列]` 按列先递增。预检检查完整物理范围、独立变量的字位冲突及掉电保持边界。
+
+```json
+{"changes":[{"name":"StationSettings","expected":"","value":"D800"}]}
+```
+
+回读的第一层 `members` 列出如 `StationSettings[1,0]` 的元素，内部 `members` 列出元素字段。所有 `bit_offset` 都相对于同一个 GVT 根。若每个元素占 35 字，`[2,2]` 从 D800 起总占 D800～D939，`[1,0]` 从 D870 起。由非保持区移入保持区时，在该条请求显式指定 `allow_retention_change:true`，核对预检的旧值与新值。解除绑定填写空字符串。编辑器应用显式 `--save` 后回读。若 AutoShop 在同名监视 CSV 的空槽补写结构数组根名，Bridge 会核对原槽顺序和已有监视组。重开 F7 并核对编译位宽。编译后的结构数组成员可用于 [Modbus TCP 映射](capabilities.md#命名结构数组成员映射)。
+
+### 已绑定 D 区的命名结构数组调整
+
+默认初值的一／二维命名结构数组可通过 `set data_type` 保留 D 起址调整尺寸和维数。预检的 `gvt_type_changes.device_range` 给出 `first`、`before_last` 和 `after_last`。重开 F7 后用 `gvt-device-read` 核对实际分配。下例使用原工程已登记的结构。
+
+```json
+{"op":"set","name":"StationSettings","field":"data_type","expected":"ST_Station[4]","value":"ST_Station[2,2]"}
+```
+
+默认初值时，两种模式均可更换已登记的结构元素类型，新元素采用新结构默认初值。编辑器在同维换型时先保留原类型、元素总数和 D 起址临时换维，再切到最终类型和维数。预检的 `editor_element_transition` 列临时类型，两次选择在同一缓冲中完成。显式 `--save` 只保存核对后的目标状态。AutoShop 在同名监视 CSV 补写默认空槽时，回执列出已核对的更新及原文件备份。若编辑器未保留预检的 D 起址，校验在保存前停止。
+
+带显式初值且保持元素类型及维数时，两种方式都可用 `set data_type`。扩容保留已有坐标，缩容移除超出边界的坐标。例如从 `[2,2]` 缩为 `[2,1]` 时保留 `[0,0]` 和 `[1,0]`。用 `table-export` 创建编辑器工作区，将操作放入 `changes.json` 的 `operations`，先 `table-editor-edit --dry-run`，确认 `gvt_type_changes` 后再显式 `--save`。Bridge 从当前表的完整根行读取初值，逐项核对编辑后的缓冲和保存后的原生初值。保留元素类型但更换维数时，两种方式都明确使用 `row_major`。
+
+AutoShop 可能把已保留元素内部的默认槽从 `1()` 改写为逗号间的空槽。`gvt_initializer_encodings` 记录预检和编辑器的两种写法，只有成员路径和显式值一致时才接受该表示。正式保存后核对磁盘与已确认缓冲的原生初值串。
+
+```json
+{"op":"set","name":"StationSettings","field":"data_type","expected":"ST_Station[2,2]","value":"ST_Station[3]","initial_migration":"row_major"}
+```
+
+该例将原 `[0,0]`、`[0,1]`、`[1,0]` 对应到新 `[0]`、`[1]`、`[2]`。原 `[1,1]` 超出新容量，预检列入 `removed_runs`。`retained_runs` 列出各段旧下标、新下标和连续元素数。省略 `initial_migration` 时，带初值换维在预检拒绝。
+
+编辑器换维支持恢复结构元素内的已识别标量及一／二维基础数组初值。换维后先核对 AutoShop 清空的根记录，再按外层坐标、成员路径和内层坐标写回非默认值。回执的 `gvt_member_editor_readback` 记录实际目标路径。编辑器生成的等价默认槽可保留，保存后核对实际原生初值及监视 CSV。含旧数组坐标的既有监视分组使用文件模式，同一根的换维和个别成员编辑分开提交。
+
+更换已登记的结构元素类型且保持维数时，使用 `initial_migration:"matching_members"`。该方式按相同完整成员路径和相同原生类型迁移，允许同批调整外层各维尺寸，并保留仍在目标范围内的坐标。举例，从 `ST_StationOld[2,2]` 改为 `ST_StationNew[2,1]` 时，`[0,0]` 和 `[1,0]` 内匹配的成员可保留。预检中的 `member_runs` 给出 `retained_members`、`removed_members` 与 `defaulted_members`，新结构成员顺序与位址按目标定义处理。更新成员类型或删去成员时，原值列入移除，目标新增或变化的成员使用默认值。
+
+闭态 `offline-*` 中，显式 `initial_migration` 同时核对同名 GVT 监视 CSV。换维按行优先重新计算外层坐标，同维换型保留坐标。换型的带值成员必须能按相同路径和类型匹配，内层数组核对完整类型。越界、重名、类型变化和无法归属的目标行会阻断。检查 `gvt_monitor_changes[].reviewed_rows` 及备份。仅当监视内容有变化时联写 CSV。此处不承诺编辑器自动迁移监视值。
+
+同时换元素类型和外层维数时，使用 `initial_migration:"row_major_matching_members"`。外层按同一线性序号迁移，元素内按完整路径及原生类型匹配。`member_runs` 给出原、新坐标、线性偏移和保留、移除、默认的成员。`removed_runs` 给出超出目标容量的显式初值位置。同份计划直接核对目标 D 字范围。两种换型策略在编辑器中均可用，已有内层基础数组初值依据相同的成员路径、元素类型和各维长度迁移。
+
+```json
+{"op":"set","name":"StationSettings","field":"data_type","expected":"ST_StationOld[3]","value":"ST_StationNew[3,2]","initial_migration":"row_major_matching_members"}
+```
+
+初值预检核对成员名、嵌套定义、注释和内层 BOOL／INT／DINT／REAL 数组的原生值与各维边界。外层调整尺寸或换维时，保留所迁移元素中内层数组的原生初值。换元素类型时，内层数组要保持元素类型及每一维长度，才会保留原初值。例如 `REAL[2,2]` 改为 `REAL[2,3]` 时，旧值列入移除，目标成员采用默认值。
+
+### 修改 D 区结构数组的单个成员初值
+
+AutoShop V4.12.0.3 Easy522 保存并关闭工程后，用 `offline-export/check/build/apply`。把操作放入已登记 GVT 的 `variable_operations`。用 `index` 指定零基下标，`member` 使用相对于该元素的点路径。支持已识别的 BOOL／INT／DINT／REAL 标量成员。
+
+```json
+{"op":"set","name":"StationSettings","field":"initial_value","index":[1,0],"member":"Child.Counter","expected":"55","value":null}
+```
+
+`expected:null` 指当前原生初值省略该成员，文本指当前原生显式值。`value:null` 清除显式值并使用定义默认值。写入显式值时传文本，BOOL 用 `ON` 或 `OFF`。可同批先调整数组类型或尺寸，再按调整后的坐标编辑。预检和构建回执的 `gvt_structure_initial_changes` 列出按请求顺序核对的坐标、成员、旧值与新值。写后可用 `gvt-device-read` 回读根记录和成员地址，再重开 F7 验证。
+
+编辑器使用 `table-export` 创建工作区，在 `changes.json` 的 `operations` 中填写相同结构。打开准确的工程及 GVT，附上项目登记基线，通过 `table-editor-edit --dry-run` 预检，再传 `--experimental --save`。DINT 成员的 `expected:null` 可对默认值设置显式初值，`value:null` 可清除现有初值。AutoShop 保存被清除的 DINT 时会保留成员名和注释，初值留空。Bridge 核对完整成员名、实际单元格及写后原生记录，收起为本次操作新展开的分支。若 AutoShop 保存时新增监视行，回执中的 `editor_generated_files` 列出已核对的新增路径。
+
+#### 修改成员数组里的一个元素
+
+在同一操作增加 `inner_index`。`index` 选择外层结构元素，`member` 定位到数组成员，`inner_index` 选择内层单元格。两层的下标各自使用零基 `[项]` 或 `[行,列]`。例如在 `StructureMatrix[0,0]` 的 `Child.History[1,1]` 设置初值。
+
+```json
+{"op":"set","name":"StructureMatrix","field":"initial_value","index":[0,0],"member":"Child.History","inner_index":[1,1],"expected":null,"value":"-2.125000"}
+```
+
+为内层单元格传 `expected:null` 可匹配省略的默认槽或 AutoShop 显示的等价默认值。`value:null` 恢复该元素的默认初值，BOOL 为 `OFF`，数值为零。预检分别回显 `index`、`member` 和 `inner_index`。显式值使用文本，例如 `"21"` 或 `"ON"`。读取整个 GVT 初值和绑定地址时用 `gvt-device-read`。写入会核对该根的其他初值以及整表的其余记录。
+
+编辑器在同一变量的连续标量成员操作或连续内层元素操作之间复用已经展开的分支。每条实际编辑依次核对完整单元格名称和旧值，一组结束时收起本次打开的分支并核对整表缓冲。`gvt_member_editor_readback` 保留实际编辑顺序和每条操作新展开后恢复的分支计数。
+
 ### 已有标量和一维数组绑定 D 或 M 区
 
 AutoShop V4.12.0.3 Easy522 可用上节的同一组 `gvt-device-read`、`gvt-device-plan` 和 `gvt-device-apply` 设置、换址和解除。`INT` 占一个 D 字，`DINT` 和 `REAL` 各占两个 D 字，`BOOL` 占一位 M。一维数组按元素数连续展开。`last` 是整项占用末址，`members` 按零基下标列出数组元素起址。用准确的变量名和旧地址，编辑器仍须显式 `--save`。
@@ -928,7 +1031,49 @@ AutoShop V4.12.0.3 Easy522 可用上节的同一组 `gvt-device-read`、`gvt-dev
 
 若 `FloatsD` 为 `REAL[4]`，占用 D650～D657，末元素从 D656 开始。若 `BitsM` 为 `BOOL[8]`，占用 M610～M617。独立 GVT 变量在同一区的重叠会阻止应用，已识别的 Modbus 行共享在 `shared_modbus` 中单列。D0～D999 和 M0～M999 为不保持区，D1000～D7999 和 M1000～M7999 为保持区。跨区预检返回 `mixed_d_retention_area` 或 `mixed_m_retention_area`。例如从 M610 移到 M1000，需要在这一条请求中确认 `allow_retention_change:true`。解除后保留该变量当前的保持属性。
 
-重开执行 F7，再关闭回读 `native.uninterpreted_metadata.address_raw` 和 `VarNameAndAddr.csv`。二维数组、D 字位、STRING 及其他软元件区需要单独验证。
+重开执行 F7，再关闭回读 `native.uninterpreted_metadata.address_raw` 和 `VarNameAndAddr.csv`。STRING 及其他软元件区需要单独验证。
+
+### 已有二维数值数组绑定 D 区
+
+使用同一组 `gvt-device-read/plan/apply`，支持 V4.12.0.3 Easy522 的 `INT[n,m]`、`DINT[n,m]` 和 `REAL[n,m]`。按零基 `[行,列]` 展开，第二维先递增。独立声明即使只占用数组最后一个字也会阻止应用。编辑器模式须显式保存。
+
+```json
+{"changes":[{"name":"RetentionRealMatrix","expected":"","value":"D2850"}]}
+```
+
+例如 `REAL[2,3]` 在 D2850～D2861 占 192 位，`[0,1]` 从 D2852 开始，`[1,0]` 从 D2856 开始，`[1,2]` 从 D2860 开始。预检及回读中的元素位址是由原生维数和根地址计算的，F7 后按 `VarNameAndAddr.csv` 核对根地址及总位宽。换址使用精确的旧地址，解除时传空字符串，跨保持分界的完整区间由预检拒绝。
+
+### 已有二维 BOOL 数组绑定 M 区
+
+V4.12.0.3 Easy522 的 `BOOL[n,m]` 可通过同一组 `gvt-device-read/plan/apply` 绑定 M 区。每个元素占一位，并按零基 `[行,列]` 顺序递增列下标。例中 `BOOL[2,3]` 覆盖 M740～M745，`[0,2]` 对应 M742，`[1,0]` 对应 M743。
+
+```json
+{"changes":[{"name":"MatrixBoolProbe","expected":"","value":"M740"}]}
+```
+
+由不保持区移到 M1260 时，在该条请求中传 `allow_retention_change:true` 并核对预检中的新保持值。跨 M999／M1000 的区间被拒绝，解除绑定保留当前保持属性。读回时将预览的 `members` 地址与数组维数核对，再用本次 F7 的地址清单核对根分配及总位宽。
+
+编辑器保存时，若 AutoShop 在同名监视 CSV 中为新增变量补上默认行，Bridge 核对已有组、历史名称、空监视槽和组顺序，并在回执中记录这次伴随变化。
+
+### 已有标量 BOOL 绑定 D 字内单个位
+
+V4.12.0.3 Easy522 的标量 `BOOL` 可用同一组读、预检、应用命令绑定 `D650.3` 这类 `D字.位`。字范围为 0～7999，位范围为 0～15。按当前回读填写 `expected`。例如把 `D650.3` 换到 `D1000.15` 时显式接受保持属性变化。
+
+```json
+{"changes":[{"name":"BridgeBitProbe","expected":"D650.3","value":"D1000.15","allow_retention_change":true}]}
+```
+
+同字的不同位可分别绑定。若目标位落在其他 GVT 变量占用的整字或位区内，预检返回冲突；同址的 Modbus 映射仍作为共享单列。`value` 为空字符串时解除并保留当前保持状态。`first` 与 `last` 都是完整的 D 字位，`bit_length` 为 1。F7 后，用 `VarNameAndAddr.csv` 和原生 `address_raw` 核对位址。实测覆盖标量自身的绑定、换址和解除。
+
+### 已有标量 BOOL 绑定 X 或 Y 单点
+
+V4.12.0.3 Easy522 的 `gvt-device-read/plan/apply` 支持标量 BOOL 绑定 X 输入位和 Y 输出位。地址使用规范八进制形式，范围为 X0～X1777 和 Y0～Y1777。例如 `X10` 表示从 X0 起算的第 8 位。[汇川编程手册 §7.2.1](https://portal-file.inovance.com/owfile/ProdDoc/SC/19012249-SC/A20/19012249-SC_A20_H5U%20and%20Easy%20Series%20Programmable%20Logic%20Controller%20Programming%20Guide_EN_20260616.pdf#page=118)
+
+```json
+{"changes":[{"name":"BridgeIoBit","expected":"M1000","value":"X1777","allow_retention_change":true}]}
+```
+
+填写准确的旧地址和目标地址，继续使用上面的文件或编辑器调用。X、Y 绑定为不保持，从保持区迁入需在对应项显式接受变化。解除绑定时 `value` 填空字符串。预检按 X、Y 各自的单点占用核对其他声明。编辑器重开后若显示与原生绑定精确匹配的地址预览，`allocation_previews` 记录界面值和磁盘待分配值。重开做 F7 后，用 `gvt-device-read` 的原生位址与本轮 `VarNameAndAddr.csv` 对照。此项验收范围为工程保存和离线编译。
 
 ### 已有全局变量的掉电保持
 
@@ -1072,3 +1217,15 @@ python backend/autoshop_bridge_cli.py device-comments-editor-edit --project .\Te
 ```
 
 `$DeviceTableSha256` 取自编辑器读取回执。显式保存时，先备份完整表，再核对写入的缓冲与尚未变化的磁盘基线，最后派发保存并完整回读 `VarList.gdt`。首次保存可能由 AutoShop 生成默认的 `ElemMemoryMgr.gdtx`，回执在 `generated_files` 单列。成功后可继续用同一登记基线读取当前注释，后续编辑使用新的表哈希。其他要求对全部登记文件执行旧哈希校验的命令继续使用新采集的登记基线。遇到 `partial` 时先核对 `phase`、`save_dispatched`、`observed_sha256` 及备份，再决定是否另起操作。
+
+## 撤回结构体草稿的最后一条追加注释
+
+保持活动 STRU 表为唯一未保存标签，要求已有其他成员的注释差异。目标成员的当前注释必须仍与磁盘一致。预览核对整表 before 和 after，再把 draft_sha256 用作 $draftHash。执行后记录 receipt 和 receipt_sha256，分别作为 $receipt 和 $undoHash。两次写入各自留备份，均不保存工程。
+
+```powershell
+python -B $bridge table-draft-comment --project $project --table $table --pid $pidValue --registration-baseline $registration --member $member --expected $oldComment --value $newComment
+python -B $bridge table-draft-comment --project $project --table $table --pid $pidValue --registration-baseline $registration --member $member --expected $oldComment --value $newComment --experimental --backup-root $backups --expect-draft-sha256 $draftHash
+python -B $bridge table-draft-undo --project $project --table $table --pid $pidValue --registration-baseline $registration --receipt $receipt --expect-undo-sha256 $undoHash --experimental --backup-root $backups
+```
+
+仅限同一会话、原登记文件和相同表格窗口。保留登记旁的 .table-draft-* 历史目录及备份。只能撤回最后一笔已核实的追加，不支持连续回退。已消费回执、工程哈希变化和草稿变化均须停止。发生不确定派发时先检查现状，不重放旧命令。无法识别编辑器外部修改后又恢复完全相同内容的历史。

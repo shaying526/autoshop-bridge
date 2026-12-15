@@ -20,6 +20,7 @@ require = layout.require
 PLAN_FIELDS = {"schema", "profile", "mode", "project", "program", "target", "request",
                "files", "candidate_sha256", "network", "registration", "editor"}
 STANDALONE_EDITS = {
+    layout.MC_RUNG_PROFILE: (layout.insert_mc_rung, layout.verify_mc_rung),
     layout.CALL_PROFILE: (layout.append_call, layout.verify_call),
     layout.INSERT_NETWORK_PROFILE: (layout.insert_network, layout.verify_insert_network),
     layout.NETWORK_TITLE_PROFILE: (layout.set_network_title, layout.network_title_readback),
@@ -30,32 +31,86 @@ STANDALONE_EDITS = {
     layout.OPERAND_PROFILE: (layout.set_operand, layout.operand_readback),
     layout.EMBEDDED_PROFILE: (layout.replace_embedded_st, layout.embedded_readback),
     layout.COIL_PROFILE: (layout.insert_coil_rung, layout.verify_coil_rung),
+    layout.TONR_PROFILE: (layout.insert_timer_rung, layout.verify_insert_timer),
+    layout.TONR_PIN_PROFILE: (layout.set_timer_pin, layout.verify_timer_pin),
+    layout.TIMER_PROFILE: (layout.insert_timer_rung, layout.verify_insert_timer),
+    layout.TIMER_PIN_PROFILE: (layout.set_timer_pin, layout.verify_timer_pin),
+    layout.WORD_RUNG_PROFILE: (layout.insert_word_rung, layout.verify_word_rung),
+    layout.WORD_OPERAND_PROFILE: (layout.set_word_operand, layout.verify_word_operand),
+    layout.COMPARISON_PROFILE: (layout.insert_comparison_rung, layout.verify_comparison_rung),
+    layout.COMPARISON_OPERAND_PROFILE: (layout.set_comparison_operand, layout.verify_comparison_operand),
+    layout.SERIES_COMPARISON_PROFILE: (layout.insert_series_comparison, layout.verify_series_comparison),
+    layout.SERIES_CONTACT_INSERT_PROFILE: (layout.insert_series_contact, layout.verify_series_contact_insert),
+    layout.SERIES_CONTACT_DELETE_PROFILE: (layout.delete_series_contact, layout.verify_series_contact_deletion),
+    layout.PARALLEL_CONTACTS_PROFILE: (layout.set_parallel_contacts, layout.verify_parallel_contacts),
     layout.PROJECT_CALL_PROFILE: (layout.insert_project_call, layout.verify_project_call),
     layout.PROJECT_PIN_PROFILE: (layout.set_project_pin, layout.project_pin_readback),
     layout.PROJECT_PIN_NAMES_PROFILE: (layout.set_project_pin_names, layout.project_pin_names_readback),
+    layout.PROJECT_INPUT_PROFILE: (layout.add_project_input, layout.project_input_readback),
     layout.NETWORK_REUSE_PROFILE: (layout.reuse_network, layout.verify_network_reuse),
 }
 RESTORE_PROFILE = "ld-standalone-native-restore-v1"
 RESTORE_EXECUTE_PROFILE = "ld-62-restore-execute-insert-v1"
+PARALLEL_RESTORE_BACKUP = "ld-62-restore-parallel-with-execute-v1"
 RESTORE_EXECUTE_OPS = {"restore_execute_insert": ("insert_execute",), "restore_execute_delete": ("delete",),
                        "restore_execute_insert_network": ("insert_network",),
-                       "restore_execute_network_reuse": ("move_network", "copy_network")}
+                       "restore_execute_network_reuse": ("move_network", "copy_network"),
+                       "restore_execute_tonr": ("insert_tonr_rung", "restore_execute_tonr"),
+                       "restore_execute_timer": ("insert_timer_rung", "restore_execute_timer"),
+                       "restore_execute_word": ("insert_word_rung", "restore_execute_word"),
+                       "restore_execute_comparison": ("insert_comparison_rung", "restore_execute_comparison"),
+                       "restore_execute_series_comparison": ("insert_series_comparison", "restore",
+                                                             "restore_execute_series_comparison"),
+                       "restore_execute_parallel_contacts": ("set_parallel_contacts", "restore",
+                                                             "restore_execute_parallel_contacts")}
 PAIRED_EDIT_BACKUPS = {layout.DELETE_PROFILE: "ld-62-delete-execute-networks-v1",
                        layout.INSERT_NETWORK_PROFILE: "ld-62-insert-network-with-execute-v1",
-                       layout.NETWORK_REUSE_PROFILE: "ld-62-reuse-network-with-execute-v1"}
+                       layout.NETWORK_REUSE_PROFILE: "ld-62-reuse-network-with-execute-v1",
+                       layout.TONR_PROFILE: "ld-62-tonr-insertion-with-execute-v1",
+                       layout.TIMER_PROFILE: "ld-62-timer-insertion-with-execute-v1",
+                       layout.WORD_RUNG_PROFILE: "ld-62-word-insertion-with-execute-v1",
+                       layout.COMPARISON_PROFILE: "ld-62-comparison-insertion-with-execute-v1",
+                       layout.SERIES_COMPARISON_PROFILE: "ld-62-series-comparison-with-execute-v1",
+                       layout.PARALLEL_CONTACTS_PROFILE: "ld-62-parallel-expansion-with-execute-v1"}
 RESTORE_BY_BACKUP_REASON = {layout.INSERT_EXECUTE_PROFILE: "restore_execute_insert",
                             RESTORE_EXECUTE_PROFILE: "restore_execute_insert",
                             PAIRED_EDIT_BACKUPS[layout.DELETE_PROFILE]: "restore_execute_delete",
                             PAIRED_EDIT_BACKUPS[layout.INSERT_NETWORK_PROFILE]: "restore_execute_insert_network",
-                            PAIRED_EDIT_BACKUPS[layout.NETWORK_REUSE_PROFILE]: "restore_execute_network_reuse"}
+                            PAIRED_EDIT_BACKUPS[layout.NETWORK_REUSE_PROFILE]: "restore_execute_network_reuse",
+                            PAIRED_EDIT_BACKUPS[layout.TONR_PROFILE]: "restore_execute_tonr",
+                            PAIRED_EDIT_BACKUPS[layout.TIMER_PROFILE]: "restore_execute_timer",
+                            PAIRED_EDIT_BACKUPS[layout.WORD_RUNG_PROFILE]: "restore_execute_word",
+                            PAIRED_EDIT_BACKUPS[layout.COMPARISON_PROFILE]: "restore_execute_comparison",
+                            PAIRED_EDIT_BACKUPS[layout.SERIES_COMPARISON_PROFILE]: "restore_execute_series_comparison",
+                            PAIRED_EDIT_BACKUPS[layout.PARALLEL_CONTACTS_PROFILE]: "restore_execute_parallel_contacts",
+                            PARALLEL_RESTORE_BACKUP: "restore_execute_parallel_contacts"}
 PAIRED_PROFILES = {layout.INSERT_EXECUTE_PROFILE, RESTORE_EXECUTE_PROFILE}
 FILE_PROGRAM_PROFILES = frozenset(STANDALONE_EDITS) | {RESTORE_PROFILE}
 CALL_PROFILES = {layout.CALL_PROFILE, layout.INSERT_CALL_PROFILE, layout.SET_CALL_TARGET_PROFILE}
 DEVICE_REPLACEMENT_PROFILES = {layout.CONTACT_PROFILE, layout.OPERAND_PROFILE}
-EXISTING_ELEMENT_PROFILES = DEVICE_REPLACEMENT_PROFILES | {layout.NETWORK_TITLE_PROFILE, layout.DELETE_PROFILE}
+EXISTING_ELEMENT_PROFILES = DEVICE_REPLACEMENT_PROFILES | {layout.NETWORK_TITLE_PROFILE, layout.DELETE_PROFILE,
+                                                         layout.SERIES_CONTACT_DELETE_PROFILE}
 PROJECT_EDITOR_PROFILES = {layout.PROJECT_CALL_PROFILE, layout.PROJECT_PIN_PROFILE}
+TIMER_INSERT_BINDINGS = {layout.TONR_PROFILE: "selected_tonr", layout.TIMER_PROFILE: "selected_timer"}
+TIMER_PIN_BINDINGS = {layout.TONR_PIN_PROFILE: "selected_tonr_pin", layout.TIMER_PIN_PROFILE: "selected_timer_pin"}
+TIMER_PROFILES = {*TIMER_INSERT_BINDINGS, *TIMER_PIN_BINDINGS}
+SELECTED_TIMER_BINDINGS = {*TIMER_INSERT_BINDINGS.values(), *TIMER_PIN_BINDINGS.values()}
+WORD_BINDINGS = {layout.WORD_RUNG_PROFILE: "selected_word", layout.WORD_OPERAND_PROFILE: "selected_word_operand"}
+SELECTED_WORD_BINDINGS = set(WORD_BINDINGS.values())
+MIXED_SELECTED_PROFILES = {*TIMER_PROFILES, *WORD_BINDINGS, layout.COMPARISON_OPERAND_PROFILE}
+COMPARISON_PROFILES = {layout.COMPARISON_PROFILE, layout.COMPARISON_OPERAND_PROFILE, layout.SERIES_COMPARISON_PROFILE}
+SERIES_INSERT_PROFILES = {layout.SERIES_COMPARISON_PROFILE, layout.SERIES_CONTACT_INSERT_PROFILE}
+RELOCATABLE_RUNGS = {"insert_tonr_rung": layout.insert_timer_rung,
+                     "insert_timer_rung": layout.insert_timer_rung,
+                     "insert_word_rung": layout.insert_word_rung,
+                     "insert_comparison_rung": layout.insert_comparison_rung,
+                     "insert_series_comparison": layout.insert_series_comparison}
+RELOCATABLE_RUNG_PROFILES = {*TIMER_INSERT_BINDINGS, layout.COMPARISON_PROFILE,
+                             layout.SERIES_COMPARISON_PROFILE, layout.WORD_RUNG_PROFILE}
 STANDALONE_EDITOR_PROFILES = (CALL_PROFILES | EXISTING_ELEMENT_PROFILES | PROJECT_EDITOR_PROFILES
-                              | {layout.COIL_PROFILE, layout.INSERT_NETWORK_PROFILE, layout.NETWORK_REUSE_PROFILE})
+                              | TIMER_PROFILES | WORD_BINDINGS.keys() | COMPARISON_PROFILES | SERIES_INSERT_PROFILES
+                              | {layout.COIL_PROFILE, layout.PARALLEL_CONTACTS_PROFILE,
+                                 layout.INSERT_NETWORK_PROFILE, layout.NETWORK_REUSE_PROFILE})
 EDITOR_PROFILES = STANDALONE_EDITOR_PROFILES | {layout.PROFILE, layout.EMBEDDED_PROFILE, layout.INSERT_EXECUTE_PROFILE}
 
 
@@ -93,12 +148,40 @@ def _request(value):
         return layout.EMBEDDED_PROFILE, layout.embedded_intent(value)
     if type(value) is dict and value.get("op") == "insert_coil_rung":
         return layout.COIL_PROFILE, layout.coil_intent(value)
+    if type(value) is dict and value.get("op") == "insert_tonr_rung":
+        return layout.TONR_PROFILE, layout.timer_insert_intent(value)
+    if type(value) is dict and value.get("op") == "set_tonr_pin":
+        return layout.TONR_PIN_PROFILE, layout.timer_pin_intent(value)
+    if type(value) is dict and value.get("op") == "insert_timer_rung":
+        return layout.TIMER_PROFILE, layout.timer_insert_intent(value)
+    if type(value) is dict and value.get("op") == "set_timer_pin":
+        return layout.TIMER_PIN_PROFILE, layout.timer_pin_intent(value)
+    if type(value) is dict and value.get("op") == "insert_mc_rung":
+        return layout.MC_RUNG_PROFILE, layout.mc_rung_intent(value)
+    if type(value) is dict and value.get("op") == "insert_word_rung":
+        return layout.WORD_RUNG_PROFILE, layout.word_rung_intent(value)
+    if type(value) is dict and value.get("op") == "set_word_operand":
+        return layout.WORD_OPERAND_PROFILE, layout.word_operand_intent(value)
+    if type(value) is dict and value.get("op") == "insert_comparison_rung":
+        return layout.COMPARISON_PROFILE, layout.comparison_intent(value)
+    if type(value) is dict and value.get("op") == "set_comparison_operand":
+        return layout.COMPARISON_OPERAND_PROFILE, layout.comparison_operand_intent(value)
+    if type(value) is dict and value.get("op") == "insert_series_comparison":
+        return layout.SERIES_COMPARISON_PROFILE, layout.series_comparison_intent(value)
+    if type(value) is dict and value.get("op") == "insert_series_contact":
+        return layout.SERIES_CONTACT_INSERT_PROFILE, layout.series_contact_insert_intent(value)
+    if type(value) is dict and value.get("op") == "delete_series_contact":
+        return layout.SERIES_CONTACT_DELETE_PROFILE, layout.series_contact_delete_intent(value)
+    if type(value) is dict and value.get("op") == "set_parallel_contacts":
+        return layout.PARALLEL_CONTACTS_PROFILE, layout.parallel_contacts_intent(value)
     if type(value) is dict and value.get("op") == "insert_project_call":
         return layout.PROJECT_CALL_PROFILE, layout.project_call_intent(value)
     if type(value) is dict and value.get("op") == "set_project_call_pin":
         return layout.PROJECT_PIN_PROFILE, layout.project_pin_intent(value)
     if type(value) is dict and value.get("op") == "rename_project_call_pins":
         return layout.PROJECT_PIN_NAMES_PROFILE, layout.project_pin_names_intent(value)
+    if type(value) is dict and value.get("op") == "add_project_call_input":
+        return layout.PROJECT_INPUT_PROFILE, layout.project_input_intent(value)
     return layout.PROFILE, layout.intent(value)
 
 
@@ -173,14 +256,14 @@ def _native_edit_graph(raw, target):
 
 
 def _project_call_dependencies(hcp, hcp_raw, request, files, *, allow_unassigned=False, host=None,
-                               include_pin_types=False):
+                               include_pin_types=False, frozen=None):
     row = _fb_registration(hcp, hcp_raw, request["block"])
     definition = hcp.parent.joinpath(*inventory.member_path(row["file"]))
 
     def read_frozen(path):
         name = path.relative_to(hcp.parent).as_posix()
-        data = _read_target(path)
-        require(files.get(name) == storage.sha256(data), "Project call dependency changed: " + name)
+        data = _read_target(path) if frozen is None else frozen.get(name)
+        require(data is not None and files.get(name) == storage.sha256(data), "Project call dependency changed: " + name)
         return data, dict(file=name, sha256=files[name])
 
     definition_raw, definition_evidence = read_frozen(definition)
@@ -228,11 +311,22 @@ def _project_call_dependencies(hcp, hcp_raw, request, files, *, allow_unassigned
     return interface, dependencies
 
 
+def _verify_project_call_interface(hcp, hcp_raw, request, files, network, *, host=None, frozen=None):
+    pins = network["call"]["pins"]
+    interface, dependencies = _project_call_dependencies(
+        hcp, hcp_raw, dict(request, pins={pin["name"]: pin["actual"] for pin in pins}), files,
+        allow_unassigned=True, host=host, frozen=frozen)
+    require(interface == [(pin["name"], pin["direction_code"]) for pin in pins],
+            "Existing project call pins differ from the registered FB declaration order or direction.")
+    network["dependencies"] = dependencies
+
+
 def _build_edit(profile, raw, target, request, interface=None):
     build, _ = STANDALONE_EDITS[profile]
-    if profile in EXISTING_ELEMENT_PROFILES or profile in {
-            layout.COIL_PROFILE, layout.PROJECT_PIN_PROFILE, layout.NETWORK_REUSE_PROFILE, layout.EMBEDDED_PROFILE,
-            layout.INSERT_NETWORK_PROFILE}:
+    if profile in (EXISTING_ELEMENT_PROFILES | TIMER_PROFILES | WORD_BINDINGS.keys() | COMPARISON_PROFILES
+                   | SERIES_INSERT_PROFILES | {layout.COIL_PROFILE, layout.PROJECT_PIN_PROFILE,
+                                               layout.NETWORK_REUSE_PROFILE, layout.EMBEDDED_PROFILE,
+                                               layout.INSERT_NETWORK_PROFILE, layout.PARALLEL_CONTACTS_PROFILE}):
         return build(raw, request, fb=target.suffix.lower() == ".fb")
     if profile == layout.PROJECT_CALL_PROFILE:
         return build(raw, request, interface, fb=target.suffix.lower() == ".fb")
@@ -243,8 +337,9 @@ def _editor_network_reuse_steps(raw, target, request, report):
     function_block = target.suffix.lower() == ".fb"
     native = _native_edit_graph(raw, target)
     source = request["network"]
-    parallel = layout.parallel_network_intent(native, source)
-    commands = [] if parallel else layout.editor_network_rebuild(native, source)
+    parallel = layout.parallel_network_intent(native, source, allow_three=True)
+    mixed = layout.mixed_parallel_members(native, source)
+    commands = [] if parallel or mixed else layout.editor_network_rebuild(native, source)
     moving = request["op"] == "move_network"
     if moving:
         _, insertion = layout.reuse_network(raw, dict(request, op="copy_network"), fb=function_block,
@@ -268,15 +363,26 @@ def _editor_network_reuse_steps(raw, target, request, report):
                  title=placed["title"], commands=commands,
                  retired_connections=insertion["connections_allocated"] if moving else 0)
     if parallel:
-        # The native editor adds one drawing row (two archive rows) to the
-        # three-row header. Any wider stored gap needs a separate layout.
+        branches = len(parallel["parallel_contacts"])
         if not append:
             successor, = (entry for entry in insertion["execution_order"] if entry["after"] == insert_number + 1)
-            require(successor["row_raw"] == row + 5,
-                    "Editor parallel reuse requires a five-row network footprint.")
+            require(successor["row_raw"] == row + 2 * branches + 1,
+                    "Editor parallel reuse requires the observed network footprint for its branch count.")
         steps["parallel_rung"] = dict(row_raw=row + 1, parallel_contacts=parallel["parallel_contacts"],
                                       coil=dict(operand=parallel["coil"]))
-        steps["retired_connections"] += 2 if moving else 1
+        steps["retired_connections"] += 2 if moving else int(branches == 2)
+    if mixed:
+        branches, _ = mixed
+        if not append:
+            successor, = (entry for entry in insertion["execution_order"] if entry["after"] == insert_number + 1)
+            require(successor["row_raw"] == row + 2 * branches + 1,
+                    "Editor mixed network reuse requires the observed drawing height for its branch count.")
+        steps["mixed_parallel_branches"] = branches
+        if moving:
+            common = {node["network_marker_ordinal"] for node, _, contacts in layout._parallel_common_rungs(native)
+                      if len(contacts) == 2} if not function_block and branches == 2 else set()
+            common_pair = source in common and request["anchor_network"] in common
+            steps["retired_connections"] += 1 if common_pair else 2
     if moving:
         previous, = (entry for entry in insertion["execution_order"] if entry["before"] == source and not entry["copied"])
         steps["remove_after_insert"] = dict(marker_ordinal=previous["after"], row_raw=previous["row_raw"])
@@ -307,6 +413,9 @@ def _editor_reuse_binding(raw, target, request, report, candidate):
                        expected_title=neighbor["title"], expected_anchor_title=execute["title"])
         next_raw, move_report = layout.reuse_network(raw, inverse, fb=fb, allow_execute=True)
         step = _editor_network_reuse_steps(raw, target, inverse, move_report)
+        require(len(step.get("parallel_rung", {}).get("parallel_contacts", ())) != 3
+                and "mixed_parallel_branches" not in step,
+                "Moving an EXECUTE across a three-branch or mixed parallel neighbor requires closed file mode.")
         final = _native_edit_graph(next_raw, target)
         step.update(source=neighbor, execute_after=final["networks"][current + direction - 1])
         iterations.append(step)
@@ -318,8 +427,11 @@ def _editor_reuse_binding(raw, target, request, report, candidate):
 
 def _editor_reuse_numbering(steps):
     operations = steps.get("iterations", [steps])
-    return dict(retired=steps["retired_connections"],
-                parallel_move=any("parallel_rung" in step and "remove_after_insert" in step for step in operations))
+    result = dict(retired=steps["retired_connections"],
+                  parallel_move=any("parallel_rung" in step and "remove_after_insert" in step for step in operations))
+    if "mixed_parallel_branches" in steps and "remove_after_insert" in steps:
+        result["mixed_move"] = True
+    return result
 
 
 def _approved(path, digest):
@@ -340,17 +452,16 @@ def _read_target(path):
     return inventory.bounded_read(path)
 
 
-def _restoration_summary(original, candidate, saved, target):
-    def counts(raw):
-        document = _native_edit_graph(raw, target)
+def _restoration_summary(before, after, saved, target):
+    def counts(document):
         if target.suffix.lower() == ".fb":
             require(document["program_name"] == target.stem, "Native LD FB identity differs from the registered target.")
         return {key: len(document[key]) for key in ("networks", "elements", "connections")}
 
-    return dict(operation="restore", source_backup=str(saved), before=counts(original), after=counts(candidate))
+    return dict(operation="restore", source_backup=str(saved), before=counts(before), after=counts(after))
 
 
-def _restore_candidate(hcp, target, original, request):
+def _restore_candidate(hcp, hcp_raw, target, original, request):
     saved = _outside(request["backup"], hcp.parent)
     meta_path = saved / "backup.json"
     _no_links(meta_path)
@@ -364,7 +475,17 @@ def _restore_candidate(hcp, target, original, request):
     candidate = _read_target(saved / "original.native")
     require(metadata.get("sha256") == storage.sha256(candidate) and metadata.get("size") == len(candidate),
             "LD backup integrity check failed.")
-    return candidate, _restoration_summary(original, candidate, saved, target)
+    before = _native_edit_graph(original, target)
+    after = _native_edit_graph(candidate, target)
+    network = _restoration_summary(before, after, saved, target)
+    registration = None
+    if layout.execute_locations(before) != layout.execute_locations(after):
+        require(reason in (layout.PARALLEL_CONTACTS_PROFILE, layout.SERIES_CONTACT_DELETE_PROFILE),
+                "This backup would change EXECUTE registration. A matching paired restore is required.")
+        registration = _coordinate_registration(hcp, hcp_raw, target, before, after, network)
+        if reason == layout.SERIES_CONTACT_DELETE_PROFILE:
+            network["restore_operation"] = "restore_execute_series_comparison"
+    return candidate, registration, network
 
 
 def _execute_parent(hcp, hcp_raw, target):
@@ -400,6 +521,52 @@ def _prepare_execute_delete(hcp, hcp_raw, target, original, before, request):
     registration = _coordinate_registration(hcp, hcp_raw, target, before, _native_edit_graph(candidate, target),
                                             network, allow_removal=True)
     return candidate, registration, network
+
+
+def _prepare_relocatable_rung(hcp, hcp_raw, target, original, before, request):
+    insert = RELOCATABLE_RUNGS[request["op"]]
+    candidate, network = insert(original, request, fb=target.suffix.lower() == ".fb", allow_execute_relocation=True)
+    after = _native_edit_graph(candidate, target)
+    registration = None
+    if layout.execute_locations(after) != layout.execute_locations(before):
+        registration = _coordinate_registration(hcp, hcp_raw, target, before, after, network)
+    return candidate, registration, network
+
+
+def _prepare_series_delete(hcp, hcp_raw, target, original, before, request):
+    fb = target.suffix.lower() == ".fb"
+    candidate, network = layout.delete_series_contact(original, request, fb=fb, allow_execute_relocation=True)
+    if "compile_execute_relocation" in network:
+        root, parent = _execute_parent(hcp, hcp_raw, target)
+        role = "7" if fb else "1"
+        require(root.findtext("ProjVersion") == "AutoShop V4.12.0.3" and parent.findtext("ProgType") == role,
+                "EXECUTE comparison removal requires the observed V4.12.0.3 registration.")
+        litest_registration.verify_execute_rows(root, parent.get("id"), layout.execute_locations(before),
+                                                 program_type=role)
+    return candidate, None, network
+
+
+def _prepare_parallel_edit(hcp, hcp_raw, target, original, before, request):
+    candidate, network = layout.set_parallel_contacts(original, request, fb=target.suffix.lower() == ".fb",
+                                                       allow_execute_relocation=True)
+    after = _native_edit_graph(candidate, target)
+    locations = layout.execute_locations(before)
+    if layout.execute_locations(after) != locations:
+        return candidate, _coordinate_registration(hcp, hcp_raw, target, before, after, network), network
+    number = request["network"]
+    if len(request["value"]) < len(request["expected"]) and number < len(before["networks"]):
+        cut = before["networks"][number]["row_raw"]
+        references = sorted(ref for ref, position in locations.items() if position[0] >= cut)
+        if references:
+            require(cut - before["networks"][number-1]["row_raw"] == 2*len(request["expected"])+1,
+                    "EXECUTE branch removal requires the observed network height.")
+            root, parent = _execute_parent(hcp, hcp_raw, target)
+            role = "7" if target.suffix.lower() == ".fb" else "1"
+            require(root.findtext("ProjVersion") == "AutoShop V4.12.0.3" and parent.findtext("ProgType") == role,
+                    "EXECUTE branch removal requires the observed V4.12.0.3 registration.")
+            litest_registration.verify_execute_rows(root, parent.get("id"), locations, program_type=role)
+            network["compile_execute_relocation"] = dict(references=references, row_shift=-2)
+    return candidate, None, network
 
 
 @contextmanager
@@ -454,7 +621,11 @@ def _network_copy_source(hcp, hcp_raw, target, request, files, external=None):
 
 def _prepare_cross_object_copy(target, original, before, request, source_graph, source_object):
     number = request["network"]
-    parallel = layout.parallel_network_intent(source_graph, number)
+    mixed = layout.mixed_parallel_members(source_graph, number)
+    if mixed is not None:
+        return _prepare_mixed_cross_object_copy(target, original, before, request, source_graph, source_object, mixed)
+    parallel = layout.parallel_network_intent(source_graph, number, allow_three=True)
+    branch_count = len(parallel["parallel_contacts"]) if parallel else 0
     rung = parallel or layout.serial_network_intent(source_graph, number)
     mapping = request.get("operand_map", {})
     operands = set()
@@ -471,7 +642,8 @@ def _prepare_cross_object_copy(target, original, before, request, source_graph, 
     fb = target.suffix.lower() == ".fb"
     header = dict(op="insert_network", network=request["anchor_network"], position=request["position"],
                   expected_title=request["expected_anchor_title"], title=request["expected_title"])
-    candidate, report = layout.insert_network(original, header, fb=fb, span=5 if parallel is not None else 3)
+    span = 2 * branch_count + 1 if parallel is not None else 3
+    candidate, report = layout.insert_network(original, header, fb=fb, span=span)
     ordinal = report["ordinal"]
     commands, written = [], None
     if rung is not None:
@@ -488,12 +660,34 @@ def _prepare_cross_object_copy(target, original, before, request, source_graph, 
     append = report["successor_title"] is None
     anchor = before["networks"][-1 if append else ordinal - 1]
     steps = dict(anchor=anchor, append=append, inserted_ordinal=ordinal, inserted_row=report["row_raw"],
-                 title=report["title"], commands=commands, retired_connections=int(parallel is not None))
+                 title=report["title"], commands=commands, retired_connections=int(branch_count == 2))
     if parallel is not None:
         report["parallel_rung"] = written
     report.update(operation="copy_network", source_ordinal=request["network"], source_object=source_object,
                   operand_bindings=bindings,
                   editor_steps=steps)
+    return candidate, report
+
+
+def _prepare_mixed_cross_object_copy(target, original, before, request, source_graph, source_object, mixed):
+    branches, members = mixed
+    operands = {node["text"] for node in members if node["text"]}
+    mapping = request.get("operand_map", {})
+    require(mapping.keys() <= operands, "Operand mapping contains a name absent from the source network.")
+    bindings = {operand: mapping.get(operand, operand) for operand in sorted(operands)}
+    fb = target.suffix.lower() == ".fb"
+    header = dict(op="insert_network", network=request["anchor_network"], position=request["position"],
+                  expected_title=request["expected_anchor_title"], title=request["expected_title"])
+    header_raw, report = layout.insert_network(original, header, fb=fb, span=2 * branches + 1)
+    ordinal = report["ordinal"]
+    candidate = layout.insert_mixed_parallel_rung(header_raw, _native_edit_graph(header_raw, target), source_graph,
+                                                 request["network"], ordinal, bindings, fb=fb)
+    append = report["successor_title"] is None
+    steps = dict(anchor=before["networks"][-1 if append else ordinal - 1], append=append, inserted_ordinal=ordinal,
+                 inserted_row=report["row_raw"], title=report["title"], commands=[], retired_connections=0,
+                 mixed_parallel_branches=branches)
+    report.update(operation="copy_network", source_ordinal=request["network"], source_object=source_object,
+                  operand_bindings=bindings, mixed_parallel_branches=branches, editor_steps=steps)
     return candidate, report
 
 
@@ -708,9 +902,10 @@ def _prepare(hcp, hcp_raw, program, request, *, mode, registration=None, editor=
         require(dependency != target, "MAIN.LD cannot call itself.")
     elif profile in PAIRED_PROFILES:
         target = _device_target(hcp, hcp_raw, program, program_roles=("1",))
-    elif (profile in EXISTING_ELEMENT_PROFILES or profile in PROJECT_EDITOR_PROFILES
+    elif (profile in EXISTING_ELEMENT_PROFILES | PROJECT_EDITOR_PROFILES | TIMER_PROFILES | WORD_BINDINGS.keys()
+          | COMPARISON_PROFILES | SERIES_INSERT_PROFILES
           or profile in {RESTORE_PROFILE, layout.NETWORK_REUSE_PROFILE, layout.EMBEDDED_PROFILE,
-                         layout.INSERT_NETWORK_PROFILE, layout.COIL_PROFILE}):
+                         layout.INSERT_NETWORK_PROFILE, layout.COIL_PROFILE, layout.PARALLEL_CONTACTS_PROFILE}):
         target = _device_target(hcp, hcp_raw, program)
     elif profile in FILE_PROGRAM_PROFILES:
         target = storage.writable_target(_ld_program(hcp, hcp_raw, program, "0", "1"), allow_ld=True)
@@ -763,6 +958,38 @@ def _prepare(hcp, hcp_raw, program, request, *, mode, registration=None, editor=
         if editor is not None:
             network["mirror_sha256"] = files.get(hcp.with_suffix(".hcpp").name)
             require(network["mirror_sha256"] is not None, "Missing native project registration mirror.")
+    elif profile in RELOCATABLE_RUNG_PROFILES | {layout.PARALLEL_CONTACTS_PROFILE, layout.SERIES_CONTACT_DELETE_PROFILE}:
+        original_graph = _native_edit_graph(original, target)
+        fb = target.suffix.lower() == ".fb"
+        require(not fb or original_graph["program_name"] == program, "Native LD FB identity differs from HCP.")
+        require(not fb or editor is None or original.endswith(st.ARCHIVE_62_TRAILER + bytes(4)),
+                "The LD FB editor requires an observed 6.2 native archive.")
+        if profile == layout.PARALLEL_CONTACTS_PROFILE:
+            prepare_rung = _prepare_parallel_edit
+        elif profile == layout.SERIES_CONTACT_DELETE_PROFILE:
+            prepare_rung = _prepare_series_delete
+        else:
+            prepare_rung = _prepare_relocatable_rung
+        candidate, registration_candidate, network = prepare_rung(
+            hcp, hcp_raw, target, original, original_graph, request)
+        if editor is not None and registration_candidate is not None:
+            network["mirror_sha256"] = files.get(hcp.with_suffix(".hcpp").name)
+            require(network["mirror_sha256"] is not None, "Missing native project registration mirror.")
+            if profile == layout.COMPARISON_PROFILE:
+                # Paired insert uses only selected cells and a saved native graph.
+                # Goto can materialize intervening EXECUTEs between plan and apply.
+                editor.allow_materialized_embedded = True
+            network["editor_binding"] = {
+                **TIMER_INSERT_BINDINGS,
+                **WORD_BINDINGS,
+                layout.COMPARISON_PROFILE: "selected_comparison",
+                layout.SERIES_COMPARISON_PROFILE: "selected_series_comparison",
+                layout.PARALLEL_CONTACTS_PROFILE: "selected_parallel_expand",
+            }[profile]
+        elif editor is not None and "compile_execute_relocation" in network:
+            network["editor_binding"] = ("selected_series_comparison_delete"
+                                         if profile == layout.SERIES_CONTACT_DELETE_PROFILE
+                                         else "selected_parallel_remove")
     elif profile in (layout.INSERT_NETWORK_PROFILE, layout.NETWORK_REUSE_PROFILE):
         original_graph = _native_edit_graph(original, target)
         candidate, registration_candidate, network = _prepare_header_or_reuse(
@@ -780,12 +1007,15 @@ def _prepare(hcp, hcp_raw, program, request, *, mode, registration=None, editor=
                     for node in original_graph["elements"]):
                 network["editor_binding"] = "selected_tail"
     elif profile == RESTORE_PROFILE:
-        candidate, network = _restore_candidate(hcp, target, original, request)
+        candidate, registration_candidate, network = _restore_candidate(hcp, hcp_raw, target, original, request)
     elif profile in STANDALONE_EDITS:
+        if profile == layout.MC_RUNG_PROFILE:
+            require(editor is None and target.suffix.lower() == ".ld", "MC insertion requires closed LD file mode.")
         interface = None
         host = (target, original) if target.suffix.lower() == ".fb" else None
         if profile == layout.PROJECT_CALL_PROFILE:
             interface, dependencies = _project_call_dependencies(hcp, hcp_raw, request, files, host=host)
+            require(len(interface) != 29 or editor is None, "The 21/8 LiteST call requires closed file mode.")
         if target.suffix.lower() == ".fb":
             native = _native_edit_graph(original, target)
             require(native["program_name"] == program, "Native LD FB identity differs from HCP.")
@@ -799,14 +1029,8 @@ def _prepare(hcp, hcp_raw, program, request, *, mode, registration=None, editor=
         if profile == layout.PROJECT_CALL_PROFILE:
             network["dependencies"] = dependencies
             network["interface"] = [list(pin) for pin in interface]
-        elif profile in (layout.PROJECT_PIN_PROFILE, layout.PROJECT_PIN_NAMES_PROFILE):
-            pins = network["call"]["pins"]
-            interface, dependencies = _project_call_dependencies(
-                hcp, hcp_raw, dict(request, pins={pin["name"]: pin["actual"] for pin in pins}), files,
-                allow_unassigned=True, host=host)
-            require(interface == [(pin["name"], pin["direction_code"]) for pin in pins],
-                    "Existing project call pins differ from the registered FB declaration order or direction.")
-            network["dependencies"] = dependencies
+        elif profile in (layout.PROJECT_PIN_PROFILE, layout.PROJECT_PIN_NAMES_PROFILE, layout.PROJECT_INPUT_PROFILE):
+            _verify_project_call_interface(hcp, hcp_raw, request, files, network, host=host)
         if callee is not None:
             network["callee"] = callee
     else:
@@ -823,15 +1047,39 @@ def _prepare(hcp, hcp_raw, program, request, *, mode, registration=None, editor=
         locations = layout.execute_locations(embedded_native)
         litest_registration.verify_execute_rows(root, parent.get("id"), locations, program_type=role)
         network["parent_registration_id"] = parent.get("id")
-    if editor is not None and profile == layout.NETWORK_TITLE_PROFILE:
+    if editor is not None and profile in MIXED_SELECTED_PROFILES | {layout.NETWORK_TITLE_PROFILE}:
         original_graph = _native_edit_graph(original, target)
         blocks = layout.execute_locations(original_graph)
-        if blocks:
+        if blocks and "execute_registration" not in network:
             root, parent = _execute_parent(hcp, hcp_raw, target)
             role = parent.findtext("ProgType")
             require(role in ("0", "1", "7"), "Unsupported LD EXECUTE parent registration.")
             litest_registration.verify_execute_rows(root, parent.get("id"), blocks, program_type=role)
-            network.update(editor_binding="selected_title", parent_registration_id=parent.get("id"))
+            binding = {layout.NETWORK_TITLE_PROFILE: "selected_title",
+                       layout.COMPARISON_OPERAND_PROFILE: "selected_comparison_operand",
+                       **TIMER_INSERT_BINDINGS, **TIMER_PIN_BINDINGS, **WORD_BINDINGS}[profile]
+            network.update(editor_binding=binding, parent_registration_id=parent.get("id"))
+        elif profile in WORD_BINDINGS:
+            network["editor_binding"] = WORD_BINDINGS[profile]
+        elif profile in TIMER_INSERT_BINDINGS and network.get("shifted_rows"):
+            network["editor_binding"] = TIMER_INSERT_BINDINGS[profile]
+        if blocks and profile in MIXED_SELECTED_PROFILES:
+            # These paths use the bound network, native hash and named controls instead of copying a live graph.
+            editor.allow_materialized_embedded = True
+    series = network.get("series", {})
+    if "parallel_branch_ids" in series or "branch_inlets" in series:
+        original_graph = _native_edit_graph(original, target)
+        locations = layout.execute_locations(original_graph)
+        if locations:
+            root, parent = _execute_parent(hcp, hcp_raw, target)
+            role = parent.findtext("ProgType")
+            require(role in ("0", "1", "7"), "Unsupported LD EXECUTE parent registration.")
+            litest_registration.verify_execute_rows(root, parent.get("id"), locations, program_type=role)
+            network["parent_registration_id"] = parent.get("id")
+        if editor is not None:
+            editor.allow_materialized_embedded = bool(locations)
+            network["editor_binding"] = ("selected_parallel_leg_contact" if "branch_inlets" in series
+                                         else "selected_parallel_common_contact")
     if editor_execute:
         _, state = editor.deletion_view(dirty=False)
         editor.select_network_for_deletion(native["networks"][request["network"] - 1], files, state)
@@ -856,6 +1104,13 @@ def _prepare(hcp, hcp_raw, program, request, *, mode, registration=None, editor=
         _, state = editor.deletion_view(dirty=False)
         ordinal = network["anchor_ordinal"] if network["editor_binding"] == "selected_tail" else network["ordinal"]
         editor.select_network_for_deletion(original_graph["networks"][ordinal - 1], files, state)
+    elif network.get("editor_binding") in SELECTED_TIMER_BINDINGS | SELECTED_WORD_BINDINGS | {
+        "selected_parallel_expand", "selected_parallel_remove", "selected_comparison", "selected_series_comparison",
+        "selected_series_comparison_delete", "selected_parallel_common_contact", "selected_parallel_leg_contact",
+        "selected_comparison_operand",
+    }:
+        _, state = editor.deletion_view(dirty=False)
+        editor.select_network_for_deletion(original_graph["networks"][network["ordinal"] - 1], files, state)
     elif editor is not None and profile == layout.DELETE_PROFILE and (execute_delete or request.get("include_logic")):
         _, state = editor.deletion_view(dirty=False)
         editor.select_network_for_deletion(delete_graph["networks"][request["last"] - 1], files, state)
@@ -871,7 +1126,11 @@ def _prepare(hcp, hcp_raw, program, request, *, mode, registration=None, editor=
             steps = _editor_reuse_binding(original, target, request, network, candidate)
             first = steps["iterations"][0] if "iterations" in steps else steps
             editor.select_network_for_deletion(first["anchor"], files, state)
-            if "project_call" in network:
+            parallel = network.get("parallel_rung", first.get("parallel_rung", {}))
+            three = len(parallel.get("parallel_contacts", ())) == 3
+            require(not (three and request["op"] == "move_network" and layout.execute_locations(native)),
+                    "Moving a three-branch rung with EXECUTE requires closed file mode for whole-graph verification.")
+            if "project_call" in network or three or "mixed_parallel_branches" in first:
                 editor.check_rung_clipboard()
             network["editor_steps"] = steps
     elif editor is not None:
@@ -981,7 +1240,21 @@ def _apply_execute_pair(hcp, value, backup_root, result, *, external=None):
             run.mkdir(parents=True)
             result.update(phase="backup", backup=str(run), pair_verified=False)
             targets = [("native", target, ld_handle, original, native), ("hcp", hcp, hcp_handle, raw, hcp_candidate)]
+            restoring = value["profile"] in (RESTORE_EXECUTE_PROFILE, RESTORE_PROFILE)
             reason = PAIRED_EDIT_BACKUPS.get(value["profile"], value["profile"])
+            restore_operation = value["network"].get("restore_operation", value["request"]["op"])
+            if restore_operation == "restore_execute_series_comparison":
+                reason = PAIRED_EDIT_BACKUPS[layout.SERIES_COMPARISON_PROFILE]
+            elif value["profile"] == RESTORE_PROFILE or restore_operation == "restore_execute_parallel_contacts":
+                reason = PARALLEL_RESTORE_BACKUP
+            elif restore_operation == "restore_execute_comparison":
+                reason = PAIRED_EDIT_BACKUPS[layout.COMPARISON_PROFILE]
+            elif restore_operation == "restore_execute_tonr":
+                reason = PAIRED_EDIT_BACKUPS[layout.TONR_PROFILE]
+            elif restore_operation == "restore_execute_timer":
+                reason = PAIRED_EDIT_BACKUPS[layout.TIMER_PROFILE]
+            elif restore_operation == "restore_execute_word":
+                reason = PAIRED_EDIT_BACKUPS[layout.WORD_RUNG_PROFILE]
             backups = {kind: storage.create_backup(path, prior, run, reason, storage.sha256(after)).name
                        for kind, path, _, prior, after in targets}
             intent = dict(schema=1, operation=value["request"]["op"], project=str(hcp), target=str(target), backups=backups,
@@ -1005,7 +1278,7 @@ def _apply_execute_pair(hcp, value, backup_root, result, *, external=None):
                 require(observed == {hcp.name: hcp_candidate, relative: native}, "Paired EXECUTE readback differs.")
                 expected = {**value["files"], hcp.name: intent["after"]["hcp"], relative: intent["after"]["native"]}
                 require(_snapshot(hcp, observed) == expected, "Non-target files changed after the paired EXECUTE write.")
-                result.update(status="ladder_network_file_restored" if value["profile"] == RESTORE_EXECUTE_PROFILE
+                result.update(status="ladder_network_file_restored" if restoring
                               else "ladder_network_file_verified", phase="complete", network=current["network"],
                               observed_native_sha256=intent["after"]["native"], disk_content_changed=True,
                               non_target_files_verified=True, pair_verified=True)
@@ -1092,7 +1365,15 @@ def _apply_reviewed(hcp, value, backup_root, result, save, buffer_receipt, exter
         require(after == candidate, "Native bytes differ from the exact reviewed candidate.")
         original = (backup / "original.native").read_bytes()
         if restoring:
-            network = _restoration_summary(original, after, current["network"]["source_backup"], target)
+            network = _restoration_summary(_native_edit_graph(original, target), _native_edit_graph(after, target),
+                                           current["network"]["source_backup"], target)
+        elif "compile_execute_relocation" in current["network"]:
+            prepare_removal = (_prepare_series_delete if current["profile"] == layout.SERIES_CONTACT_DELETE_PROFILE
+                               else _prepare_parallel_edit)
+            rebuilt, registration, network = prepare_removal(
+                hcp, raw, target, original, _native_edit_graph(original, target), current["request"])
+            require(registration is None and rebuilt == after and network == current["network"],
+                    "Saved branch removal or its expected compiler relocation differs from preflight.")
         elif "source_object" in current["network"] or "project_call" in current["network"]:
             network = current["network"]
         elif current["profile"] in STANDALONE_EDITS:
@@ -1188,11 +1469,20 @@ def confirm_execute(receipt_file, expected_receipt_sha256):
             if relocating:
                 if value["profile"] == layout.DELETE_PROFILE:
                     candidate, _, predicted = _prepare_execute_delete(hcp, previous, target, original, original_graph, value["request"])
+                elif value["profile"] == layout.PARALLEL_CONTACTS_PROFILE:
+                    candidate, _, predicted = _prepare_parallel_edit(hcp, previous, target, original, original_graph,
+                                                                     value["request"])
+                elif value["profile"] in RELOCATABLE_RUNG_PROFILES:
+                    candidate, _, predicted = _prepare_relocatable_rung(hcp, previous, target, original, original_graph,
+                                                                       value["request"])
                 else:
                     candidate, _, predicted = _prepare_header_or_reuse(hcp, previous, target, original, original_graph,
                                                                        value["request"], files=value["files"],
                                                                        external=external)
-                numbering = dict(retired=len(predicted.get("removed_connections", ())))
+                retired = 1 if value["profile"] == layout.PARALLEL_CONTACTS_PROFILE else len(predicted.get("removed_connections", ()))
+                numbering = dict(retired=retired)
+                if value["profile"] == layout.SERIES_COMPARISON_PROFILE:
+                    numbering["series_insert"] = True
                 if value["profile"] == layout.NETWORK_REUSE_PROFILE:
                     steps = _editor_reuse_binding(original, target, value["request"], predicted, candidate)
                     numbering = _editor_reuse_numbering(steps)
@@ -1256,7 +1546,9 @@ def _editor(hcp, program, pid, receipt, profile):
         target = _device_target(hcp, raw, program)
         return ExecuteInsertionEditor(hcp, program, pid, receipt, target)
     if profile in STANDALONE_EDITOR_PROFILES:
-        if profile in EXISTING_ELEMENT_PROFILES or profile in PROJECT_EDITOR_PROFILES or profile == layout.COIL_PROFILE:
+        if (profile in EXISTING_ELEMENT_PROFILES | PROJECT_EDITOR_PROFILES | TIMER_PROFILES | WORD_BINDINGS.keys()
+            | COMPARISON_PROFILES | SERIES_INSERT_PROFILES
+                or profile in {layout.COIL_PROFILE, layout.PARALLEL_CONTACTS_PROFILE}):
             target = _device_target(hcp, raw, program)
         else:
             role = "0" if profile in CALL_PROFILES else "1"
@@ -1414,7 +1706,7 @@ def _insert_coil_buffer(editor, value, result, state, candidate):
         graph, token = editor.read(dirty=True)
         layout.verify_standalone_editor_graph(expected, graph)
         result["buffer_changed"] = True
-        return layout.coil_readback(graph, network), token
+        return layout.coil_readback(graph, network, live=True), token
 
     contacts = network["contacts"] if "contacts" in network else [network["contact"]]
     token = state
@@ -1588,6 +1880,187 @@ def _replace_project_pin_buffer(editor, value, result, state, candidate):
     return layout.project_call_result(graph, network), token
 
 
+def _set_parallel_contacts_buffer(editor, value, result, state, raw, candidate):
+    report, files = value["network"], value["files"]
+    if min(len(report["previous_contacts"]), len(report["parallel_contacts"])) == 1:
+        return _first_parallel_branch_buffer(editor, value, result, state, raw, candidate)
+    expected = _native_edit_graph(candidate, editor.target)
+    adding = len(report["parallel_contacts"]) == 3
+    three = expected if adding else _native_edit_graph(raw, editor.target)
+    staged = layout.detached_parallel_contact_stage(three, report)
+
+    def dispatching():
+        result.update(buffer_changed=None, buffer_dispatch_attempted=True)
+
+    result["phase"] = "editor_parallel_contact_insert" if adding else "editor_parallel_branch_split"
+    if adding:
+        if report.get("shifted_rows"):
+            before = _native_edit_graph(raw, editor.target)
+            _, expanded = layout.expand_third_parallel_branch(
+                raw, before, value["request"], fb=editor.target.suffix.lower() == ".fb")
+            result["phase"] = "editor_parallel_expand_network"
+            editor.expand_parallel_network(report["row_successor"], files, state, dispatching)
+            graph, state = editor.read(dirty=True)
+            layout.verify_standalone_editor_graph(expanded, graph)
+            result.update(phase="editor_parallel_contact_insert", buffer_changed=True,
+                          last_verified_buffer_stage="expanded_network")
+        contact = report["parallel_contacts"][-1]
+        opcode = layout.CONTACT_SPECS[contact["type"]][1]
+        editor.insert_inline(report["row_raw"]+4, 0, opcode + " " + contact["operand"], files, state,
+                             dirty=state["dirty"], on_dispatch=dispatching)
+    else:
+        editor.parallel_branch_command(report, "split", files, state, dispatching)
+    graph, token = editor.read(dirty=True)
+    layout.verify_standalone_editor_graph(staged, graph)
+    result.update(buffer_changed=True, last_verified_buffer_stage="detached_contact")
+    result["phase"] = "editor_parallel_branch_join" if adding else "editor_parallel_contact_delete"
+    editor.parallel_branch_command(report, "join" if adding else "delete_contact", files, token, dispatching)
+    graph, token = editor.read(dirty=True)
+    layout.verify_standalone_editor_graph(expected, graph)
+    result["buffer_changed"] = True
+    return layout.coil_readback(graph, report, live=True), token
+
+
+def _first_parallel_branch_buffer(editor, value, result, state, raw, candidate):
+    report, files, request = value["network"], value["files"], value["request"]
+    fb = editor.target.suffix.lower() == ".fb"
+    detached = layout.first_parallel_editor_stage(raw, request, fb=fb, stage="detached")
+    expected = _native_edit_graph(candidate, editor.target)
+    token = state
+
+    def dispatching():
+        result.update(buffer_changed=None, buffer_dispatch_attempted=True)
+
+    adding = len(report["parallel_contacts"]) == 2
+    if adding:
+        if report["shifted_rows"]:
+            expanded = layout.first_parallel_editor_stage(raw, request, fb=fb, stage="expanded")
+            result["phase"] = "editor_parallel_expand_network"
+            editor.expand_parallel_network(report["row_successor"], files, token, dispatching)
+            graph, token = editor.read(dirty=True)
+            layout.verify_standalone_editor_graph(expanded, graph)
+            result.update(buffer_changed=True, last_verified_buffer_stage="expanded_network")
+        contact = report["parallel_contacts"][1]
+        command = layout.CONTACT_SPECS[contact["type"]][1] + " " + contact["operand"]
+        result["phase"] = "editor_parallel_contact_insert"
+        editor.insert_inline(report["row_raw"]+2, 0, command, files, token,
+                             dirty=token["dirty"], on_dispatch=dispatching)
+    else:
+        result["phase"] = "editor_parallel_branch_split"
+        editor.split_first_parallel_branch(report, files, token, dispatching)
+    graph, token = editor.read(dirty=True)
+    layout.verify_standalone_editor_graph(detached, graph)
+    result.update(buffer_changed=True, last_verified_buffer_stage="detached_contact")
+    if adding:
+        result["phase"] = "editor_parallel_branch_join"
+        editor.join_parallel_coil(report["row_raw"], report["coil"]["operand"], files, token, dispatching)
+    else:
+        result["phase"] = "editor_parallel_contact_delete"
+        editor.delete_first_parallel_contact(report, files, token, dispatching)
+    graph, token = editor.read(dirty=True)
+    layout.verify_standalone_editor_graph(expected, graph)
+    result["buffer_changed"] = True
+    return layout.coil_readback(graph, report, live=True), token
+
+
+def _timer_buffer(editor, value, result, state, candidate):
+    request, network, files = value["request"], value["network"], value["files"]
+    expected = _native_edit_graph(candidate, editor.target)
+    stage = "tonr" if value["profile"] in (layout.TONR_PROFILE, layout.TONR_PIN_PROFILE) else "timer"
+
+    def dispatching():
+        result.update(buffer_changed=None, buffer_dispatch_attempted=True)
+
+    if value["profile"] in TIMER_PIN_BINDINGS:
+        result["phase"] = f"editor_{stage}_pin"
+        editor.set_timer_pin(network, files, state, dispatching)
+    else:
+        result["phase"] = f"editor_{stage}_contact"
+        row = network["row_raw"]
+        editor.insert_inline(row, 0, "LD " + request["contact"], files, state,
+                             dirty=False, on_dispatch=dispatching)
+        graph, token = editor.read(dirty=True)
+        contact_stage = layout._standalone_editor_stage(expected, network["ordinal"], {network["timer"]["id"]})
+        layout.verify_standalone_editor_graph(contact_stage, graph)
+        result.update(phase=f"editor_{stage}_insert", buffer_changed=True, last_verified_buffer_stage="contact")
+        command = layout.timer_command(request["pins"], request.get("instruction", "TONR"))
+        editor.insert_inline(row, 1, command, files, token, on_dispatch=dispatching)
+    graph, token = editor.read(dirty=True)
+    layout.verify_standalone_editor_graph(expected, graph)
+    result["buffer_changed"] = True
+    return layout.timer_readback(graph, network, live=True), token
+
+
+def _comparison_buffer(editor, value, result, state, candidate):
+    network, files = value["network"], value["files"]
+    expected = _native_edit_graph(candidate, editor.target)
+
+    def dispatching():
+        result.update(buffer_changed=None, buffer_dispatch_attempted=True)
+
+    if value["profile"] == layout.COMPARISON_OPERAND_PROFILE:
+        result["phase"] = "editor_comparison_operand"
+        editor.set_comparison_operand(network, files, state, dispatching)
+    else:
+        result["phase"] = "editor_comparison_insert"
+        row = network["row_raw"]
+        editor.insert_inline(row, 0, layout.comparison_command(network["comparison"]), files, state,
+                             dirty=False, on_dispatch=dispatching)
+        graph, token = editor.read(dirty=True)
+        staged = layout._standalone_editor_stage(expected, network["ordinal"], {network["coil"]["id"]})
+        layout.verify_standalone_editor_graph(staged, graph)
+        result.update(phase="editor_comparison_coil", buffer_changed=True, last_verified_buffer_stage="comparison")
+        editor.insert_inline(row, 1, "OUT " + network["coil"]["operand"], files, token, on_dispatch=dispatching)
+    graph, token = editor.read(dirty=True)
+    layout.verify_standalone_editor_graph(expected, graph)
+    result["buffer_changed"] = True
+    return layout.comparison_readback(graph, network, live=True), token
+
+
+def _series_insertion_buffer(editor, value, result, state, raw, candidate):
+    network, files, request = value["network"], value["files"], value["request"]
+    stage = layout.series_insertion_wire_stage(raw, request, fb=editor.target.suffix.lower() == ".fb")
+    expected = _native_edit_graph(candidate, editor.target)
+
+    def dispatching():
+        result.update(buffer_changed=None, buffer_dispatch_attempted=True)
+
+    comparison = value["profile"] == layout.SERIES_COMPARISON_PROFILE
+    result["phase"] = "editor_series_comparison_column" if comparison else "editor_series_contact_column"
+    editor.edit_series_column(network, request["expected"], files, state, dispatching)
+    graph, token = editor.read(dirty=True)
+    layout.verify_standalone_editor_graph(stage, graph)
+    result.update(phase="editor_series_comparison_insert" if comparison else "editor_series_contact_insert",
+                  buffer_changed=True, last_verified_buffer_stage="wire")
+    if comparison:
+        command = "AND" + layout.comparison_command(network["comparison"])[2:]
+        readback = layout.comparison_readback
+    else:
+        command = layout.CONTACT_SPECS[request["type"]][1] + " " + request["operand"]
+        readback = layout.series_contact_insert_readback
+    editor.insert_inline(network["row_raw"], network["series"]["cursor_steps"], command,
+                         files, token, on_dispatch=dispatching)
+    graph, token = editor.read(dirty=True)
+    layout.verify_standalone_editor_graph(expected, graph)
+    result["buffer_changed"] = True
+    return readback(graph, network, live=True), token
+
+
+def _delete_series_contact_buffer(editor, value, result, state, candidate):
+    network = value["network"]
+    result["phase"] = "editor_series_contact_delete"
+    expected = _native_edit_graph(candidate, editor.target)
+
+    def dispatching():
+        result.update(buffer_changed=None, buffer_dispatch_attempted=True)
+
+    editor.edit_series_column(network, value["request"]["expected"], value["files"], state, dispatching, delete=True)
+    graph, token = editor.read(dirty=True)
+    layout.verify_standalone_editor_graph(expected, graph)
+    result["buffer_changed"] = True
+    return layout.series_contact_delete_readback(graph, network), token
+
+
 def _insert_project_call_buffer(editor, value, result, state, candidate):
     network = value["network"]
     expected = _native_edit_graph(candidate, editor.target)
@@ -1633,6 +2106,14 @@ def apply_editor(hcp, value, backup_root, result, *, save, buffer_receipt, exter
                        or (profile == layout.NETWORK_TITLE_PROFILE and binding == "selected_title"))
     paired_delete = profile == layout.DELETE_PROFILE and "execute_registration" in value["network"]
     paired_insert = profile == layout.INSERT_NETWORK_PROFILE and "execute_registration" in value["network"]
+    paired_parallel = profile == layout.PARALLEL_CONTACTS_PROFILE and binding == "selected_parallel_expand"
+    paired_comparison = profile == layout.COMPARISON_PROFILE and binding == "selected_comparison"
+    selected_operand = (binding in ("selected_comparison_operand", "selected_word_operand")
+                        or binding in TIMER_PIN_BINDINGS.values())
+    selected_block = binding == "selected_word" or binding in TIMER_INSERT_BINDINGS.values()
+    selected_series = binding in ("selected_series_comparison", "selected_series_comparison_delete",
+                                  "selected_parallel_common_contact", "selected_parallel_leg_contact")
+    selected_parallel_remove = profile == layout.PARALLEL_CONTACTS_PROFILE and binding == "selected_parallel_remove"
     selection_delete = profile == layout.DELETE_PROFILE and (paired_delete or value["request"].get("include_logic"))
     buffered_delete = selection_delete and not paired_delete and not save and buffer_receipt is not None
     selection_reuse = profile == layout.NETWORK_REUSE_PROFILE
@@ -1647,6 +2128,27 @@ def apply_editor(hcp, value, backup_root, result, *, save, buffer_receipt, exter
     if selected_header:
         require(save and buffer_receipt is None,
                 "The selected editor header operation requires explicit --save and complete native readback.")
+    if paired_parallel:
+        require(save and buffer_receipt is None,
+                "Editor branch expansion before EXECUTE requires explicit --save and project registration confirmation.")
+    if paired_comparison:
+        require(save and buffer_receipt is None,
+                "Editor comparison insertion before EXECUTE requires explicit --save and project registration confirmation.")
+    if binding == "selected_comparison_operand":
+        require(save and buffer_receipt is None,
+                "A comparison operand edit with EXECUTE requires explicit --save and native readback.")
+    if binding in SELECTED_TIMER_BINDINGS:
+        require(save and buffer_receipt is None,
+                "The selected timer edit requires explicit --save and native readback.")
+    if binding in SELECTED_WORD_BINDINGS:
+        require(save and buffer_receipt is None,
+                "The selected word instruction edit requires explicit --save and native readback.")
+    if selected_series:
+        require(save and buffer_receipt is None,
+                "The selected serial contact or comparison edit requires explicit --save and native readback.")
+    if selected_parallel_remove:
+        require(save and buffer_receipt is None,
+                "Editor branch removal before EXECUTE requires explicit --save and native readback.")
     editor = _session(hcp, value)
     require(str(editor.target) == value["target"], "Approved LD path changed.")
     with storage.target_lock(editor.target), editor.scope.entered():
@@ -1654,7 +2156,9 @@ def apply_editor(hcp, value, backup_root, result, *, save, buffer_receipt, exter
                               mode="editor", registration=value["registration"], editor=editor,
                               ignored=(editor.lock,), external=external)
         require(current == value, "Editor, native or protected project baseline changed after preflight.")
-        if selection_delete or selection_reuse or insert_execute or selected_header:
+        if (selection_delete or selection_reuse or insert_execute or selected_header or paired_parallel
+                or selected_parallel_remove or paired_comparison or selected_series
+                or selected_operand or selected_block):
             _, state = editor.deletion_view(dirty=False)
         elif profile == layout.EMBEDDED_PROFILE:
             _, state = editor.read_body(dirty=False, network=value["editor"].get("network"))
@@ -1670,12 +2174,32 @@ def apply_editor(hcp, value, backup_root, result, *, save, buffer_receipt, exter
         if paired_insert:
             paired_backup = _backup_editor_execute(editor, value, result, raw, backup_root)
             return _edit_and_save_selected_header(editor, value, result, state, raw, candidate, paired_backup=paired_backup)
+        if paired_parallel:
+            paired_backup = _backup_editor_execute(editor, value, result, raw, backup_root)
+            return _expand_and_save_selected_parallel(editor, value, result, state, raw, candidate, paired_backup)
+        if paired_comparison:
+            paired_backup = _backup_editor_execute(editor, value, result, raw, backup_root)
+            return _insert_and_save_selected_comparison(editor, value, result, state, raw, candidate, paired_backup)
+        if selected_block and "execute_registration" in value["network"]:
+            paired_backup = _backup_editor_execute(editor, value, result, raw, backup_root)
+            return _insert_and_save_selected_block(editor, value, result, state, raw, candidate, paired_backup)
+        if selected_series and profile == layout.SERIES_COMPARISON_PROFILE:
+            paired_backup = _backup_editor_execute(editor, value, result, raw, backup_root)
+            return _edit_and_save_selected_series(editor, value, result, state, raw, candidate, paired_backup)
         if selection_reuse and "execute_registration" in value["network"]:
             paired_backup = _backup_editor_execute(editor, value, result, raw, backup_root)
             return _reuse_and_save_selected(editor, value, result, state, raw, candidate, paired_backup=paired_backup)
         result["phase"] = "backup"
         backup = storage.create_backup(editor.target, raw, backup_root, value["profile"])
         result["backup"] = str(backup)
+        if selected_operand:
+            return _edit_and_save_selected_operand(editor, value, result, state, raw, candidate)
+        if selected_block:
+            return _insert_and_save_selected_block(editor, value, result, state, raw, candidate)
+        if selected_series:
+            return _edit_and_save_selected_series(editor, value, result, state, raw, candidate)
+        if selected_parallel_remove:
+            return _remove_and_save_selected_parallel(editor, value, result, state, raw, candidate)
         if selected_header:
             return _edit_and_save_selected_header(editor, value, result, state, raw, candidate)
         if selection_delete and not buffered_delete:
@@ -1710,6 +2234,16 @@ def apply_editor(hcp, value, backup_root, result, *, save, buffer_receipt, exter
                                                     selected=buffered_delete)
         elif profile == layout.COIL_PROFILE:
             network, token = _insert_coil_buffer(editor, value, result, state, candidate)
+        elif profile == layout.PARALLEL_CONTACTS_PROFILE:
+            network, token = _set_parallel_contacts_buffer(editor, value, result, state, raw, candidate)
+        elif profile in TIMER_PROFILES:
+            network, token = _timer_buffer(editor, value, result, state, candidate)
+        elif profile in SERIES_INSERT_PROFILES:
+            network, token = _series_insertion_buffer(editor, value, result, state, raw, candidate)
+        elif profile in COMPARISON_PROFILES:
+            network, token = _comparison_buffer(editor, value, result, state, candidate)
+        elif profile == layout.SERIES_CONTACT_DELETE_PROFILE:
+            network, token = _delete_series_contact_buffer(editor, value, result, state, candidate)
         else:
             network, token = _insert_fb_buffer(editor, value, result, before, state)
         require(editor.files(locked=True) == value["files"], "Disk changed while editing the buffer.")
@@ -1883,6 +2417,243 @@ def _complete_paired_editor_save(editor, value, saved, token, paired_backup):
     return _save_editor_execute_registration(editor, value, saved, dict(token, dirty=False), after, *paired_backup)
 
 
+def _insert_and_save_selected_comparison(editor, value, result, state, raw, candidate, paired_backup):
+    files, network = value["files"], value["network"]
+    before = _native_edit_graph(raw, editor.target)
+    number = network["ordinal"]
+    successor = before["networks"][number]
+    editor.select_network_for_deletion(before["networks"][number - 1], files, state)
+    result.update(phase="editor_comparison_insert", network=network, buffer_graph_verified=False)
+
+    def dispatching():
+        result.update(buffer_changed=None, buffer_dispatch_attempted=True)
+
+    row = network["row_raw"]
+    editor.insert_inline(row, 0, layout.comparison_command(network["comparison"]), files, state,
+                         dirty=False, on_dispatch=dispatching)
+    _, token = editor.deletion_view(dirty=True)
+    require(token == dict(state, dirty=True), "The selected ladder document changed after inserting the comparison.")
+    editor.select_network_for_deletion(dict(successor, row_raw=successor["row_raw"]+network["shifted_rows"]), files, token)
+    result.update(phase="editor_comparison_coil", buffer_changed=True, buffer_dirty=True,
+                  last_verified_buffer_stage="shifted_successor")
+    coil = "OUT " + network["coil"]["operand"]
+    editor.insert_inline(row, 1, coil, files, token, on_dispatch=dispatching)
+    editor.verify_network_cell(row, 1, coil, files, token)
+    result.update(buffer_changed=True, last_verified_buffer_stage="new_comparison_coil")
+    saved = _save_selected_network_edit(editor, files, result, token, raw, candidate, retired=0, settle=True)
+    return _complete_paired_editor_save(editor, value, saved, token, paired_backup)
+
+
+def _insert_and_save_selected_block(editor, value, result, state, raw, candidate, paired_backup=None):
+    files, network = value["files"], value["network"]
+    number, row = network["ordinal"], network["row_raw"]
+    original = _native_edit_graph(raw, editor.target)
+    editor.select_network_for_deletion(original["networks"][number - 1], files, state)
+    stage = _editor_final_stage(value["profile"])
+    result.update(phase=f"editor_{stage}_contact", network=network, buffer_graph_verified=False)
+
+    def dispatching():
+        result.update(buffer_changed=None, buffer_dispatch_attempted=True)
+
+    source = network["contact"]
+    contact = layout.CONTACT_SPECS[source.get("type", "normally_open")][1] + " " + source["operand"]
+    editor.insert_inline(row, 0, contact, files, state, dirty=False, on_dispatch=dispatching)
+    _, token = editor.deletion_view(dirty=True)
+    require(token == dict(state, dirty=True), "The selected ladder document changed after inserting the contact.")
+    editor.verify_network_cell(row, 0, contact, files, token)
+    result.update(phase=f"editor_{stage}_insert", buffer_dirty=True, buffer_changed=True,
+                  last_verified_buffer_stage="contact")
+    word_rung = value["profile"] == layout.WORD_RUNG_PROFILE
+    block = network["word"] if word_rung else network["timer"]
+    comparison = network.get("comparison")
+    if comparison is not None:
+        result["phase"] = "editor_word_comparison"
+        editor.insert_inline(row, 1, "AND" + layout.comparison_command(comparison)[2:], files, token,
+                             on_dispatch=dispatching)
+        editor.verify_selected_comparison_inputs(comparison, files, token)
+        result.update(phase="editor_word_insert", last_verified_buffer_stage="comparison_pins",
+                      buffer_comparison_verified=True)
+    command = (layout.word_command(block) if word_rung
+               else layout.timer_command(block["pins"], block.get("instruction", "TONR")))
+    editor.insert_inline(row, block.get("cursor_steps", 1), command, files, token, on_dispatch=dispatching)
+    if network.get("shifted_rows"):
+        successor = original["networks"][number]
+        shifted = dict(successor, row_raw=successor["row_raw"] + network["shifted_rows"])
+        editor.select_network_for_deletion(shifted, files, token)
+        result["last_verified_buffer_stage"] = "shifted_successor"
+    editor.verify_selected_block_operands(block, files, token)
+    result.update(buffer_changed=True, last_verified_buffer_stage=f"{stage}_pins")
+    saved = _save_selected_network_edit(editor, files, result, token, raw, candidate, retired=0, settle=True,
+                                        readback=layout.word_readback if word_rung else layout.timer_readback)
+    if paired_backup is not None:
+        return _complete_paired_editor_save(editor, value, saved, token, paired_backup)
+    return dict(saved, native_graph_verified=True)
+
+
+def _edit_and_save_selected_series(editor, value, result, state, raw, candidate, paired_backup=None):
+    files, network, request = value["files"], value["network"], value["request"]
+    delete = value["profile"] == layout.SERIES_CONTACT_DELETE_PROFILE
+    before = _native_edit_graph(raw, editor.target)
+    number = network["ordinal"]
+    editor.select_network_for_deletion(before["networks"][number - 1], files, state)
+    node, _ = layout._anchored_node(before, request)
+    common = "parallel_branch_ids" in network["series"]
+    branch = "branch_inlets" in network["series"]
+    result.update(phase=("editor_parallel_leg_contact" if branch else "editor_parallel_common_column" if common else
+                        "editor_series_comparison_delete" if delete else "editor_series_comparison_column"),
+                  network=network, buffer_graph_verified=False)
+
+    def dispatching():
+        result.update(buffer_changed=None, buffer_dispatch_attempted=True)
+
+    if branch and delete:
+        editor.replace_series_contact_with_wire(network, request["expected"], files, state, dispatching)
+    else:
+        editor.edit_series_column(network, request["expected"], files, state, dispatching, delete=delete, native_node=node)
+    _, token = editor.deletion_view(dirty=True)
+    require(token == dict(state, dirty=True), "The selected ladder document changed during the series column edit.")
+    result.update(buffer_changed=True, buffer_dirty=True, last_verified_buffer_stage="series_column")
+    readback = None
+    if branch:
+        row, steps = network["row_raw"], network["series"]["cursor_steps"]
+        if delete:
+            command = ""
+            readback = layout.series_contact_delete_readback
+        else:
+            editor.verify_network_cell(row, steps + 1, "LD " + request["expected"], files, token)
+            contact = network["contact"]
+            command = layout.CONTACT_SPECS[contact["type"]][1] + " " + contact["operand"]
+            result["phase"] = "editor_parallel_leg_insert"
+            editor.insert_inline(row, steps, command, files, token, on_dispatch=dispatching)
+            readback = layout.series_contact_insert_readback
+        editor.verify_network_cell(row, steps, command, files, token)
+        result.update(buffer_changed=True, last_verified_buffer_stage="parallel_leg_contact")
+    elif common:
+        row, steps = network["row_raw"], network["series"]["cursor_steps"]
+        if delete:
+            command = "OUT " + network["series"]["following_text"]
+            readback = layout.series_contact_delete_readback
+        else:
+            contact = network["contact"]
+            command = layout.CONTACT_SPECS[contact["type"]][1] + " " + contact["operand"]
+            result["phase"] = "editor_parallel_common_insert"
+            editor.insert_inline(row, steps, command, files, token, on_dispatch=dispatching)
+            readback = layout.series_contact_insert_readback
+        editor.verify_network_cell(row, steps, command, files, token)
+        result.update(buffer_changed=True, last_verified_buffer_stage="parallel_common_contact")
+    elif not delete:
+        result["phase"] = "editor_series_comparison_insert"
+        command = "AND" + layout.comparison_command(network["comparison"])[2:]
+        editor.insert_inline(network["row_raw"], network["series"]["cursor_steps"], command,
+                             files, token, on_dispatch=dispatching)
+        successor = before["networks"][number]
+        shifted = dict(successor, row_raw=successor["row_raw"]+network["shifted_rows"])
+        editor.select_network_for_deletion(shifted, files, token)
+        result.update(buffer_changed=True, last_verified_buffer_stage="shifted_successor")
+    common_allocation = (before["next_connection_raw"], network["row_raw"], delete) if common else None
+    saved = _save_selected_network_edit(editor, files, result, token, raw, candidate, retired=0, settle=True,
+                                        series_insert=not delete and not (common or branch), readback=readback,
+                                        common_allocation=common_allocation)
+    if paired_backup is not None:
+        return _complete_paired_editor_save(editor, value, saved, token, paired_backup)
+    return dict(saved, native_graph_verified=True)
+
+
+def _edit_and_save_selected_operand(editor, value, result, state, raw, candidate):
+    files, request, network = value["files"], value["request"], value["network"]
+    before = _native_edit_graph(raw, editor.target)
+    editor.select_network_for_deletion(before["networks"][network["ordinal"] - 1], files, state)
+    original_node, _ = layout._anchored_node(before, request)
+    timer_pin = value["profile"] in TIMER_PIN_BINDINGS
+    word_operand = value["profile"] == layout.WORD_OPERAND_PROFILE
+    stage = _editor_final_stage(value["profile"])
+    result.update(phase=f"editor_{stage}", network=network, buffer_graph_verified=False)
+
+    def dispatching():
+        result.update(buffer_changed=None, buffer_dispatch_attempted=True)
+
+    if word_operand:
+        editor.set_instruction_operand(network, network["word"], files, state, dispatching, native_node=original_node)
+    else:
+        edit = editor.set_timer_pin if timer_pin else editor.set_comparison_operand
+        edit(network, files, state, dispatching, native_node=original_node)
+    _, token = editor.deletion_view(dirty=True)
+    require(token == dict(state, dirty=True), "The selected ladder document changed during the operand edit.")
+    result.update(buffer_dirty=True, buffer_changed=True)
+    if timer_pin or word_operand:
+        editor.verify_selected_block_operands(network["timer" if timer_pin else "word"], files, token)
+        result["last_verified_buffer_stage"] = stage + "s"
+    else:
+        changed_node, _ = layout._anchored_node(_native_edit_graph(candidate, editor.target), request)
+        editor.verify_selected_comparison_inputs(changed_node, files, token)
+        result["last_verified_buffer_stage"] = "comparison_inputs"
+    readback = layout.word_readback if word_operand else layout.timer_readback if timer_pin else None
+    saved = _save_selected_network_edit(editor, files, result, token, raw, candidate, retired=0, settle=True,
+                                        readback=readback)
+    return dict(saved, native_graph_verified=True)
+
+
+def _remove_and_save_selected_parallel(editor, value, result, state, raw, candidate):
+    files, network = value["files"], value["network"]
+    before = _native_edit_graph(raw, editor.target)
+    editor.select_network_for_deletion(before["networks"][network["ordinal"]-1], files, state)
+    result.update(network=network, buffer_graph_verified=False, phase="editor_parallel_branch_split")
+
+    def dispatching():
+        result.update(buffer_changed=None, buffer_dispatch_attempted=True)
+
+    three = len(network["previous_contacts"]) == 3
+    if three:
+        editor.parallel_branch_command(network, "split", files, state, dispatching)
+    else:
+        editor.split_first_parallel_branch(network, files, state, dispatching)
+    _, token = editor.deletion_view(dirty=True)
+    require(token == dict(state, dirty=True), "The selected ladder document changed after splitting the branch.")
+    result.update(buffer_changed=True, buffer_dirty=True, phase="editor_parallel_contact_delete")
+    if three:
+        editor.parallel_branch_command(network, "delete_contact", files, token, dispatching)
+    else:
+        editor.delete_first_parallel_contact(network, files, token, dispatching)
+    row = network["row_raw"]
+    editor.verify_network_cell(row + (4 if three else 2), 0, "", files, token)
+    editor.verify_network_cell(row, 1, "OUT " + network["coil"]["operand"], files, token)
+    result.update(buffer_changed=True, last_verified_buffer_stage="removed_branch_cell")
+    saved = _save_selected_network_edit(editor, files, result, token, raw, candidate, retired=1, settle=True)
+    return dict(saved, native_graph_verified=True)
+
+
+def _expand_and_save_selected_parallel(editor, value, result, state, raw, candidate, paired_backup):
+    files, network = value["files"], value["network"]
+    successor = network["row_successor"]
+    require(network["shifted_rows"] == 2 and successor is not None, "Expected an approved two-row expansion.")
+    result.update(phase="editor_parallel_expand_network", network=network, buffer_graph_verified=False)
+
+    def dispatching():
+        result.update(buffer_changed=None, buffer_dispatch_attempted=True)
+
+    editor.expand_parallel_network(successor, files, state, dispatching)
+    _, token = editor.deletion_view(dirty=True)
+    require(token == dict(state, dirty=True), "The selected ladder document changed after expanding its drawing rows.")
+    editor.select_network_for_deletion(dict(successor, row_raw=successor["row_raw"]+2), files, token)
+    result.update(phase="editor_parallel_contact_insert", buffer_changed=True, buffer_dirty=True,
+                  last_verified_buffer_stage="expanded_selection")
+    contact = network["parallel_contacts"][-1]
+    row = contact["id"] // 100
+    command = layout.CONTACT_SPECS[contact["type"]][1] + " " + contact["operand"]
+    editor.insert_inline(row, 0, command, files, token, on_dispatch=dispatching)
+    editor.verify_network_cell(row, 0, command, files, token)
+    result.update(phase="editor_parallel_branch_join", buffer_changed=True,
+                  last_verified_buffer_stage="new_contact_operand")
+    if len(network["previous_contacts"]) == 1:
+        editor.join_parallel_coil(network["row_raw"], network["coil"]["operand"], files, token, dispatching)
+    else:
+        editor.parallel_branch_command(network, "join", files, token, dispatching)
+    require(editor.deletion_view(dirty=True)[1] == token, "The selected ladder document changed after the branch join.")
+    result["buffer_changed"] = True
+    saved = _save_selected_network_edit(editor, files, result, token, raw, candidate, retired=1, settle=True)
+    return _complete_paired_editor_save(editor, value, saved, token, paired_backup)
+
+
 def _edit_and_save_selected_header(editor, value, result, state, raw, candidate, *, paired_backup=None):
     files, network = value["files"], value["network"]
     original = _native_edit_graph(raw, editor.target)
@@ -1911,6 +2682,34 @@ def _edit_and_save_selected_header(editor, value, result, state, raw, candidate,
     return dict(saved, native_graph_verified=True)
 
 
+def _three_branch_reuse_paste(raw, target, steps):
+    expected = _native_edit_graph(raw, target)
+    number = steps["inserted_ordinal"]
+    row = steps["inserted_row"] + 1
+    rung = layout.parallel_network_intent(expected, number, allow_three=True)
+    require(rung is not None and len(rung["parallel_contacts"]) == 3,
+            "The intermediate candidate lacks the planned three-branch rung.")
+    report = dict(ordinal=number, row_raw=row, coil=dict(id=row * 100 + 1, operand=rung["coil"], type="ordinary"),
+                  parallel_contacts=[dict(contact, id=(row + index * 2) * 100)
+                                     for index, contact in enumerate(rung["parallel_contacts"])])
+    return report, expected, layout.parallel_coil_clipboard(raw, expected, report)
+
+
+def _mixed_parallel_reuse_paste(raw, target, steps):
+    expected = _native_edit_graph(raw, target)
+    number, row = steps["inserted_ordinal"], steps["inserted_row"] + 1
+    mixed = layout.mixed_parallel_members(expected, number)
+    require(mixed is not None and mixed[0] == steps["mixed_parallel_branches"],
+            "The intermediate candidate lacks the planned mixed parallel network.")
+    branches, members = mixed
+    # A horizontal wire has no operand control. Its connectivity is checked
+    # by the native paste payload and the complete saved diagram.
+    cells = [dict(row=node["row_raw"], column=node["column_raw"], operand=node["text"])
+             for node in members if node["kind_raw"] not in (7, 8)]
+    report = dict(ordinal=number, row_raw=row, mixed_parallel_branches=branches, cells=cells)
+    return report, expected, layout.mixed_parallel_clipboard(raw, expected, number)
+
+
 def _reuse_and_save_selected(editor, value, result, state, raw, candidate, *, paired_backup=None):
     files, network = value["files"], value["network"]
     steps = network["editor_steps"]
@@ -1930,7 +2729,25 @@ def _reuse_and_save_selected(editor, value, result, state, raw, candidate, *, pa
         payload = layout.project_call_clipboard(candidate, expected, copied)
         token = _reuse_selected_step(editor, files, result, token, steps, project_call=(copied, expected, payload))
     else:
-        token = _reuse_selected_step(editor, files, result, token, steps, parallel=network.get("parallel_rung"))
+        parallel = network.get("parallel_rung", steps.get("parallel_rung", {}))
+        paste = None
+        mixed = "mixed_parallel_branches" in steps
+        if mixed or len(parallel.get("parallel_contacts", ())) == 3:
+            inserted = candidate
+            if "remove_after_insert" in steps:
+                insert_only = dict(value["request"], op="copy_network")
+                inserted, _ = layout.reuse_network(raw, insert_only, fb=editor.target.suffix.lower() == ".fb",
+                                                    allow_execute=True)
+            prepare_paste = _mixed_parallel_reuse_paste if mixed else _three_branch_reuse_paste
+            paste = prepare_paste(inserted, editor.target, steps)
+        token = _reuse_selected_step(editor, files, result, token, steps, parallel=parallel, parallel_paste=paste)
+        if paste is not None and "remove_after_insert" in steps and not layout.execute_locations(paste[1]):
+            result["phase"] = "editor_parallel_move_buffer_readback"
+            live, observed = editor.read(dirty=True)
+            require({k: v for k, v in observed.items() if k != "graph_sha256"} == token,
+                    "The ladder canvas changed while reading the moved rung.")
+            layout.verify_standalone_editor_graph(_native_edit_graph(candidate, editor.target), live)
+            result["buffer_graph_verified"] = True
     saved = _save_selected_network_edit(editor, files, result, token, raw, candidate,
                                         settle=paired_backup is not None, **_editor_reuse_numbering(steps))
     if paired_backup is None:
@@ -1938,8 +2755,10 @@ def _reuse_and_save_selected(editor, value, result, state, raw, candidate, *, pa
     return _complete_paired_editor_save(editor, value, saved, token, paired_backup)
 
 
-def _reuse_selected_step(editor, files, result, state, steps, *, parallel=None, project_call=None):
+def _reuse_selected_step(editor, files, result, state, steps, *, parallel=None, project_call=None, parallel_paste=None):
     parallel = parallel or steps.get("parallel_rung")
+    require(parallel is None or len(parallel["parallel_contacts"]) == 2 or parallel_paste is not None,
+            "The editor has no verified payload for the planned three-branch reconstruction.")
     window = editor.select_network_for_deletion(steps["anchor"], files, state)
 
     def dispatching_header():
@@ -1977,7 +2796,44 @@ def _reuse_selected_step(editor, files, result, state, steps, *, parallel=None, 
         result["phase"] = "editor_project_call_buffer_readback"
         editor.verify_copied_project_call(report, expected, files, token)
         result["buffer_call_verified"] = True
-    if parallel is not None:
+    if parallel_paste is not None:
+        report, expected, payload = parallel_paste
+        mixed = "mixed_parallel_branches" in report
+        if not steps["append"]:
+            def dispatching_row():
+                result["phase"] = "editor_parallel_insert_row"
+                result["drawing_rows_dispatched"] = result.get("drawing_rows_dispatched", 0) + 1
+
+            for expected_span in range(5, 2 * report.get("mixed_parallel_branches", 3) + 2, 2):
+                editor.insert_drawing_row(report["row_raw"], files, token, dispatching_row)
+                editor.select_network_for_deletion(dict(row_raw=row + expected_span,
+                                                         marker_ordinal=inserted["marker_ordinal"] + 1), files, token)
+                editor.select_network_for_deletion(inserted, files, token)
+            result["expanded_network_verified"] = inserted["marker_ordinal"]
+
+        def dispatching_parallel():
+            result.update(phase="editor_mixed_parallel_paste" if mixed else "editor_three_branch_paste",
+                          parallel_paste_dispatched=True)
+
+        result["clipboard_restoration"] = editor.paste_rung(report["row_raw"], payload, files, token, dispatching_parallel)
+        result["phase"] = "editor_parallel_buffer_readback" if mixed else "editor_three_branch_buffer_readback"
+        if layout.execute_locations(expected):
+            if mixed:
+                for cell in report["cells"]:
+                    result["attempted_cell"] = cell
+                    editor.verify_network_cell(cell["row"], cell["column"], "LD " + cell["operand"], files, token)
+                    result["verified_cells"].append(cell)
+            else:
+                editor.verify_copied_parallel_operands(report, files, token)
+            result["buffer_parallel_operands_verified"] = True
+        else:
+            live, observed = editor.read(dirty=True)
+            require({k: v for k, v in observed.items() if k != "graph_sha256"} == token,
+                    "The ladder canvas changed while reading the inserted parallel rung.")
+            layout.verify_standalone_editor_graph(expected, live)
+            result["buffer_graph_verified"] = "remove_after_insert" not in steps
+            result["buffer_parallel_rung_verified"] = True
+    elif parallel is not None:
         if not steps["append"]:
             def dispatching_row():
                 result.update(phase="editor_parallel_insert_row", row_insert_dispatch_attempted=True)
@@ -2027,12 +2883,13 @@ def _reuse_selected_step(editor, files, result, state, steps, *, parallel=None, 
 
 
 def _verify_saved_selected_network(candidate, saved, *, function_block, retired, parallel_move=False,
-                                   range_delete=False):
+                                   range_delete=False, series_insert=False, common_allocation=None, mixed_move=False):
     if layout.same_archive_records(candidate, saved, function_block=function_block):
         return {}
     changes = layout.compile_connection_changes(candidate, saved, function_block=function_block,
                                                 retired_connections=retired, editor_parallel_move=parallel_move,
-                                                editor_range_delete=range_delete)
+                                                editor_range_delete=range_delete, editor_series_insert=series_insert,
+                                                editor_common_contact=common_allocation, editor_mixed_move=mixed_move)
     require(changes is not None and not changes["added_active_rows"],
             "Saved network edit changed unexpected native fields beyond connection numbering.")
     result = dict(native_connection_renumbering=changes["connections"])
@@ -2042,7 +2899,8 @@ def _verify_saved_selected_network(candidate, saved, *, function_block, retired,
 
 
 def _save_selected_network_edit(editor, files, result, token, raw, candidate, *, retired, settle=False,
-                                parallel_move=False):
+                                parallel_move=False, series_insert=False, readback=None, common_allocation=None,
+                                mixed_move=False):
     editor.scope.observe()
     editor.scope._protected_files()
     editor.mutation_guard = lambda: editor._guard(files, token, dirty=True)
@@ -2061,7 +2919,10 @@ def _save_selected_network_edit(editor, files, result, token, raw, candidate, *,
     result.update(buffer_dirty=False, observed_native_sha256=observed)
     function_block = editor.target.suffix.lower() == ".fb"
     result.update(_verify_saved_selected_network(candidate, after, function_block=function_block, retired=retired,
-                                                 parallel_move=parallel_move))
+                                                 parallel_move=parallel_move, series_insert=series_insert,
+                                                 common_allocation=common_allocation, mixed_move=mixed_move))
+    if readback is not None:
+        result["network"] = readback(_native_edit_graph(after, editor.target), result["network"])
     actual = _execute_saved_files(editor, files) if settle else editor.files(locked=True)
     _verify_editor_saved_files({**files, editor.name: observed}, actual, editor.target,
                                result, standalone=True)
@@ -2076,7 +2937,14 @@ def _editor_final_stage(profile):
     if profile in CALL_PROFILES or profile == layout.PROJECT_CALL_PROFILE:
         return "call"
     return {layout.INSERT_NETWORK_PROFILE: "header", layout.NETWORK_TITLE_PROFILE: "title",
-            layout.DELETE_PROFILE: "delete", layout.COIL_PROFILE: "coil",
+            layout.DELETE_PROFILE: "delete", layout.COIL_PROFILE: "coil", layout.PARALLEL_CONTACTS_PROFILE: "parallel_contact",
+            layout.TONR_PROFILE: "tonr", layout.TONR_PIN_PROFILE: "tonr_pin",
+            layout.TIMER_PROFILE: "timer", layout.TIMER_PIN_PROFILE: "timer_pin",
+            layout.WORD_RUNG_PROFILE: "word", layout.WORD_OPERAND_PROFILE: "word_operand",
+            layout.COMPARISON_PROFILE: "comparison_coil", layout.COMPARISON_OPERAND_PROFILE: "comparison_operand",
+            layout.SERIES_COMPARISON_PROFILE: "series_comparison",
+            layout.SERIES_CONTACT_INSERT_PROFILE: "series_contact_insert",
+            layout.SERIES_CONTACT_DELETE_PROFILE: "series_contact_delete",
             layout.CONTACT_PROFILE: "contact", layout.OPERAND_PROFILE: "operand",
             layout.PROJECT_PIN_PROFILE: "pin", layout.EMBEDDED_PROFILE: "embedded_source"}.get(profile, "block")
 
@@ -2121,14 +2989,25 @@ def _save(editor, receipt, result, raw):
         require(after.endswith(trailer) and saved.get("pre_mapping_rows_raw") == expected_native.get("pre_mapping_rows_raw"),
                 "Saved LD archive trailer or auxiliary rows changed.")
         layout.verify_standalone_editor_graph(expected_native, saved)
-        if profile in {layout.NETWORK_TITLE_PROFILE, layout.DELETE_PROFILE}:
+        if profile in ({layout.NETWORK_TITLE_PROFILE, layout.DELETE_PROFILE, layout.PARALLEL_CONTACTS_PROFILE,
+                        layout.SERIES_CONTACT_DELETE_PROFILE}
+                       | TIMER_PROFILES | COMPARISON_PROFILES | SERIES_INSERT_PROFILES):
             function_block = editor.target.suffix.lower() == ".fb"
+            retired = 1 if profile == layout.PARALLEL_CONTACTS_PROFILE else len(network.get("removed_connections", ()))
             result.update(_verify_saved_selected_network(candidate, after, function_block=function_block,
-                                                         retired=len(network.get("removed_connections", ()))))
+                                                         retired=retired, series_insert=profile in SERIES_INSERT_PROFILES))
         if profile in CALL_PROFILES:
             network = layout.call_readback(saved, network)
-        elif profile == layout.COIL_PROFILE:
+        elif profile in {layout.COIL_PROFILE, layout.PARALLEL_CONTACTS_PROFILE}:
             network = layout.coil_readback(saved, network)
+        elif profile in TIMER_PROFILES:
+            network = layout.timer_readback(saved, network)
+        elif profile in COMPARISON_PROFILES:
+            network = layout.comparison_readback(saved, network)
+        elif profile == layout.SERIES_CONTACT_INSERT_PROFILE:
+            network = layout.series_contact_insert_readback(saved, network)
+        elif profile == layout.SERIES_CONTACT_DELETE_PROFILE:
+            network = layout.series_contact_delete_readback(saved, network)
         elif profile in PROJECT_EDITOR_PROFILES:
             network = layout.project_call_result(saved, network)
     else:

@@ -56,9 +56,14 @@ def first_body_record(source):
 
 def empty_interface_archive(name, inner_body, *, archive_62):
     """Frame the observed empty FB interface and an embedded 6.1 or 6.2 archive."""
-    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,126}", name):
+    if not isinstance(name, str):
+        raise BridgeError("FB creation requires an identifier.")
+    if archive_62 and not name.isascii():
+        from autoshop_bridge.projects.identifiers import require_new_identifier
+        require_new_identifier(name)
+    elif not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,126}", name):
         raise BridgeError("FB creation requires a short ASCII identifier.")
-    encoded = name.encode("ascii")
+    encoded = name.encode("utf-8")
     prefix = _NEW_INNER_62 if archive_62 else _NEW_INNER
     trailer = ARCHIVE_62_TRAILER if archive_62 else b""
     return (_NEW_OUTER + bytes([len(encoded)]) + encoded + struct.pack("<III", 256, 0, 0)

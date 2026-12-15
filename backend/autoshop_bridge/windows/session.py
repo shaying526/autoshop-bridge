@@ -229,6 +229,32 @@ def assert_native_variables(container, rows):
             raise BridgeError("FB editor/native scalar initial value differs.")
 
 
+def write_initializer_control(adapter, control, value):
+    cls=adapter.class_name(control)
+    count = adapter.window_message(control, 0x0146)  # CB_GETCOUNT
+    limit=adapter.window_message(control,0x00D5)  # EM_GETLIMITTEXT, read-only evidence.
+    adapter.last_initial_editor_profile=dict(class_name=cls,combo_count=count,text_limit=limit)
+    atl=isinstance(cls,str) and cls.startswith('ATL:')
+    text_editor=cls=='Edit' or (atl and count in (0,-1,0xffffffff,0xffffffffffffffff))
+    if text_editor:
+        adapter.last_initial_editor_profile['kind']='text'
+        payload=ctypes.create_unicode_buffer(value)
+        if not adapter.window_message(control,0x000C,0,ctypes.addressof(payload)):
+            raise BridgeError('Inline initializer text editor rejected text.')
+    elif (atl or cls=='ComboBox') and count==2:
+        choices=[]
+        for i in range(count):
+            length=adapter.window_message(control,0x0149,i)
+            if not 0<=length<=32:raise BridgeError('Unexpected BOOL initializer selector item.')
+            text=ctypes.create_unicode_buffer(length+1)
+            adapter.window_message(control,0x0148,i,ctypes.addressof(text));choices.append(text.value)
+        if set(choices)!={'ON','OFF'} or value not in choices:
+            raise BridgeError('Unsupported initializer selector choices/value.')
+        adapter.last_initial_editor_profile.update(kind='bool_combo',choices=choices)
+        adapter.window_message(control,0x014E,choices.index(value))
+    else:
+        raise BridgeError('Unsupported initializer editor class or selector profile.')
+
 class WindowsSession(Win32Editor):
     def __init__(self, project, program, pid=None):
         super().__init__(project, program, pid, require_open=False)
@@ -602,30 +628,7 @@ class WindowsSession(Win32Editor):
                                   "Requested data type is unavailable or ambiguous.")
             self.window_message(control, 0x014E, choices.index(selected_value))
         elif field == "initial_value":
-            cls=self.class_name(control)
-            count = self.window_message(control, 0x0146)  # CB_GETCOUNT
-            limit=self.window_message(control,0x00D5)  # EM_GETLIMITTEXT, read-only evidence.
-            self.last_initial_editor_profile=dict(class_name=cls,combo_count=count,text_limit=limit)
-            atl=isinstance(cls,str) and cls.startswith('ATL:')
-            text_editor=cls=='Edit' or (atl and count in (0,-1,0xffffffff,0xffffffffffffffff))
-            if text_editor:
-                self.last_initial_editor_profile['kind']='text'
-                payload=ctypes.create_unicode_buffer(value)
-                if not self.window_message(control,0x000C,0,ctypes.addressof(payload)):
-                    raise BridgeError('Inline initializer text editor rejected text.')
-            elif (atl or cls=='ComboBox') and count==2:
-                choices=[]
-                for i in range(count):
-                    length=self.window_message(control,0x0149,i)
-                    if not 0<=length<=32:raise BridgeError('Unexpected BOOL initializer selector item.')
-                    text=ctypes.create_unicode_buffer(length+1)
-                    self.window_message(control,0x0148,i,ctypes.addressof(text));choices.append(text.value)
-                if set(choices)!={'ON','OFF'} or value not in choices:
-                    raise BridgeError('Unsupported initializer selector choices/value.')
-                self.last_initial_editor_profile.update(kind='bool_combo',choices=choices)
-                self.window_message(control,0x014E,choices.index(value))
-            else:
-                raise BridgeError('Unsupported initializer editor class or selector profile.')
+            write_initializer_control(self, control, value)
         else:
             payload = ctypes.create_unicode_buffer(value)
             if not self.window_message(control, 0x000C, 0, ctypes.addressof(payload)):
@@ -633,7 +636,10 @@ class WindowsSession(Win32Editor):
         if self.control_text(control) != selected_value:
             raise BridgeError("Inline editor text readback differs.")
         columns = getattr(self, "columns", COLUMNS)
-        multiline_comment = field == "comment" and columns == FC_COLUMNS
+        # STRU may treat Enter as CRLF even for a one-line comment.
+        multiline_comment = field == "comment" and (
+            columns == FC_COLUMNS or getattr(self, "kind", None) == "stru"
+        )
         if field == "comment" and getattr(self, "kind", None) == "gvt":
             style = self.user.GetWindowLongW
             style.argtypes = [wintypes.HWND, ctypes.c_int]

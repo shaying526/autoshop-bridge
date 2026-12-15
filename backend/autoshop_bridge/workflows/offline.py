@@ -30,6 +30,7 @@ from autoshop_bridge.projects.offline_guard import exclusive_hcp, OfflineProject
 from autoshop_bridge.projects.identifiers import easy522_soft_element, precheck_addition_names, require_new_identifier
 
 NATIVE_SUFFIXES = {".st", ".fb", ".fc", ".ld", ".stru", ".gvt", ".fbi", ".fci", ".svt"}
+LADDER_OPERATIONS_LIMIT = 100
 
 
 def _digest(value):
@@ -359,9 +360,11 @@ def _changes(workspace, changes_file, manifest):
     entries, seen = [], set()
     for entry in value["targets"]:
         if (not isinstance(entry, dict) or not {"file"} <= set(entry)
-                or set(entry) - {"file", "source_file", "variable_operations"}
-                or not (set(entry) & {"source_file", "variable_operations"})):
-            raise BridgeError("Expected file and source_file or variable_operations.")
+                or set(entry) - {"file", "source_file", "source_patch", "variable_operations", "ladder_operations"}
+                or not (set(entry) & {"source_file", "source_patch", "variable_operations", "ladder_operations"})):
+            raise BridgeError("Expected file and source_file, source_patch, variable_operations or ladder_operations.")
+        if "source_patch" in entry and ("source_file" in entry or "ladder_operations" in entry):
+            raise BridgeError("An inline source_patch cannot share its target with source_file or ladder_operations.")
         if not isinstance(entry["file"], str) or ("source_file" in entry and not isinstance(entry["source_file"], str)):
             raise BridgeError("Target and source filenames must be text.")
         if "variable_operations" in entry and not isinstance(entry["variable_operations"], list):
@@ -369,8 +372,12 @@ def _changes(workspace, changes_file, manifest):
         name = "/".join(inventory.member_path(entry["file"]))
         if name not in manifest["registered"] or manifest["registered"][name]["state"] != "present" or name.casefold() in seen:
             raise BridgeError("Target must be uniquely registered with exact filename.")
-        if Path(name).suffix.lower() not in {".st", ".fb", ".fc", ".stru", ".gvt", ".fbi"}:
+        if Path(name).suffix.lower() not in {".st", ".fb", ".fc", ".stru", ".gvt", ".fbi", ".ld"}:
             raise BridgeError("Unsupported offline mutation target.")
+        if ("variable_operations" in entry and Path(name).suffix.lower() == ".fb"
+                and str(manifest["registered"][name]["file_type_raw"]) == "81"):
+            from autoshop_bridge.formats.offline_variables import declaration_defaults
+            entry = dict(entry, variable_operations=[declaration_defaults(op) for op in entry["variable_operations"]])
         seen.add(name.casefold())
         source = None
         if "source_file" in entry:
@@ -385,6 +392,37 @@ def _changes(workspace, changes_file, manifest):
     return entries
 
 
+def _source_patches(manifest, blobs, entries, *, frozen=False):
+    """Resolve inline body patches against the same originals used to rebuild the native batch."""
+    from autoshop_bridge.formats.native import parse
+    from autoshop_bridge.workflows.source import plan_patch
+
+    resolved, previews = [], []
+    for entry, source in entries:
+        if "source_patch" in entry:
+            name = entry["file"]
+            suffix = Path(name).suffix.lower()
+            row = manifest["registered"][name]
+            if (suffix not in (".st", ".fb", ".fc") or "ladder_operations" in entry
+                    or inventory.program_language(suffix, row["file_type_raw"], row["program_type_raw"])[0] == "LD"):
+                raise BridgeError("Inline source_patch requires a registered LiteST body: " + name)
+            patch = entry["source_patch"]
+            try:
+                original = parse(blobs[name], suffix[1:]).source
+                changed, preview = plan_patch(original, patch)
+            except BridgeError as exc:
+                raise FormatRejection("Source patch rejected for {}: {}".format(name, exc),
+                                      code="offline_source_patch_refused",
+                                      context=dict(file=name, stage="source_patch")) from exc
+            if frozen and source != changed:
+                raise ConflictError("Frozen source differs from replayed source patch: " + name)
+            source = changed
+            previews.append(dict(file=name, schema=patch["schema"], operation_count=len(patch["operations"]),
+                                 patch_sha256=_digest(patch), **preview))
+        resolved.append((entry, source))
+    return resolved, (dict(source_patches=previews) if previews else {})
+
+
 def check(workspace, changes_file, *, candidate_builder=None):
     workspace, manifest = _load(workspace)
     blobs = _assert_baseline(manifest)
@@ -393,11 +431,15 @@ def check(workspace, changes_file, *, candidate_builder=None):
 
 
 def _check_entries(manifest, blobs, entries, *, candidate_builder=None):
-    candidates = _qualify(manifest, blobs, entries, candidate_builder)
+    entries, patches = _source_patches(manifest, blobs, entries)
+    call_inputs = []
+    candidates = _qualify(manifest, blobs, entries, candidate_builder, call_inputs=call_inputs)
     _assert_baseline(manifest)
     result = dict(status="checked", targets=[name for name, _ in candidates],
                 protected_files=len(manifest["hashes"]), candidate_built=False,
-                qualification="format_type_source_and_namespace_checked")
+                qualification="format_type_source_and_namespace_checked", **patches)
+    if call_inputs:
+        result.update(project_call_inputs=call_inputs, compile_pending=True)
     choices = _instance_type_choices(manifest, entries)
     if choices:
         result.update(instance_type_choices=choices, compile_pending=True,
@@ -408,6 +450,7 @@ def _check_entries(manifest, blobs, entries, *, candidate_builder=None):
     type_changes = _gvt_type_changes(blobs, candidates, entries)
     if type_changes:
         result.update(gvt_type_changes=type_changes, compile_pending=True)
+    result.update(_gvt_member_initial_summary(entries))
     result.update(_gvt_rename_summary(entries))
     result.update(_gvt_order_summary(blobs, candidates, entries))
     result.update(_gvt_monitor_summary(manifest, blobs, candidates, entries))
@@ -444,6 +487,15 @@ def _gvt_rename_summary(entries):
                 explicit_source_targets=[entry['file'] for entry, source in entries if source is not None])
 
 
+def _gvt_member_initial_summary(entries):
+    from autoshop_bridge.formats.offline_globals import structure_initial_edits, structure_initial_review
+
+    changes = [dict(file=entry['file'], **structure_initial_review(op))
+               for entry, _ in entries if Path(entry['file']).suffix.casefold() == '.gvt'
+               for op in structure_initial_edits(entry.get('variable_operations', ()))]
+    return dict(gvt_structure_initial_changes=changes, compile_pending=True) if changes else {}
+
+
 def _gvt_placements(entry):
     if Path(entry['file']).suffix.lower() != '.gvt':
         return []
@@ -458,16 +510,47 @@ def _gvt_monitor_rename(entry):
             and any(op.get('field') == 'name' and op.get('expected') != op.get('value') for op in operations))
 
 
+def _watch_rank_changes(entry):
+    if Path(entry['file']).suffix.lower() != '.gvt':
+        return []
+    return [op['name'] for op in entry.get('variable_operations', [])
+            if 'initial_migration' in op]
+
+
+def _watch_rank_candidate(raw, old_table, new_table, names, definitions=None):
+    from autoshop_bridge.formats.array_types import from_gvt_row
+    before, after = [tables.parse(source, 'gvt').rows for source in (old_table, new_table)]
+    if [row.name for row in before] != [row.name for row in after]:
+        raise BridgeError('Apply watch migration separately from declaration order or name changes.')
+    shapes, changed = {}, {}
+    for old, new in zip(before, after):
+        if old.name in names:
+            source, target = from_gvt_row(old), from_gvt_row(new)
+            if source.element_type != target.element_type:
+                changed[old.name] = source.element_type, target.element_type
+            shapes[old.name] = (source.dimensions, target.dimensions)
+    if len(shapes) != len(names):
+        raise BridgeError('Cannot resolve all GVT watch migrations.')
+    return gvt_monitor.migrate_coordinates(raw, shapes, types=changed if definitions is not None else None,
+                                           definitions=definitions)
+
+
 def _gvt_monitor_summary(manifest, originals, candidates, entries):
     output = dict(candidates)
     renamed = {entry['file'] for entry, _ in entries if _gvt_monitor_rename(entry)}
+    ranks = {entry['file']: _watch_rank_changes(entry) for entry, _ in entries}
     changes = []
     for table, companion in manifest.get('gvt_monitor_companions', {}).items():
         if companion not in output:
             continue
         change = dict(table=table, companion=companion, before_sha256=storage.sha256(originals[companion]),
                       planned_sha256=storage.sha256(output[companion]))
-        if table in renamed:
+        if ranks.get(table):
+            planned, moves = _watch_rank_candidate(originals[companion], originals[table], output[table], ranks[table])
+            if planned != output[companion]:
+                raise BridgeError('Unexpected monitor contents after coordinate migration.')
+            change.update(operation='array_watch_migration', reviewed_rows=moves)
+        elif table in renamed:
             change['operation'] = 'rename_default_watch_groups'
         else:
             old = [row.name for row in tables.parse(originals[table], 'gvt').rows]
@@ -478,18 +561,19 @@ def _gvt_monitor_summary(manifest, originals, candidates, entries):
     return dict(gvt_monitor_changes=changes) if changes else {}
 
 
-def _gvt_monitor_candidates(manifest, originals, candidates, entries):
+def _gvt_monitor_candidates(manifest, originals, candidates, entries, definitions):
     companions = manifest.get('gvt_monitor_companions')
     registered_names = {name.casefold() for name in manifest['registered']}
     output = dict(candidates)
     for entry, _ in entries:
         rename = _gvt_monitor_rename(entry)
-        if not rename and not _gvt_placements(entry):
+        ranks = _watch_rank_changes(entry)
+        if not ranks and not rename and not _gvt_placements(entry):
             continue
         table = entry['file']
         old = [row.name for row in tables.parse(originals[table], 'gvt').rows]
         new = [row.name for row in tables.parse(output[table], 'gvt').rows]
-        if old == new:
+        if old == new and not ranks:
             continue
         if companions is None:
             live = _gvt_monitor_files(Path(manifest['project']), manifest['registered'])
@@ -504,7 +588,12 @@ def _gvt_monitor_candidates(manifest, originals, candidates, entries):
                                   + registered_companion)
             continue
         try:
-            contents = (gvt_monitor.renamed if rename else gvt_monitor.positioned)(originals[companion], old, new)
+            if ranks:
+                contents, moves = _watch_rank_candidate(originals[companion], originals[table], output[table], ranks, definitions)
+                if not moves or contents == originals[companion]:
+                    continue
+            else:
+                contents = (gvt_monitor.renamed if rename else gvt_monitor.positioned)(originals[companion], old, new)
         except BridgeError as exc:
             raise FormatRejection(str(exc), code='offline_gvt_monitor_layout',
                                   context=dict(getattr(exc, 'context', {}), target=table, companion=companion)) from exc
@@ -620,7 +709,7 @@ def _has_deletions(entries):
                for entry, _ in entries for op in entry.get("variable_operations", []))
 
 
-def _qualify(manifest, blobs, entries, candidate_builder=None):
+def _qualify(manifest, blobs, entries, candidate_builder=None, *, call_inputs=None):
     root = inventory.registration(blobs[manifest['hcp']])
     easy522 = (root.findtext('ProjVersion'), root.findtext('GCMModal')) == ('AutoShop V4.12.0.3', 'H6UA16')
     ladder_targets = {
@@ -631,6 +720,14 @@ def _qualify(manifest, blobs, entries, candidate_builder=None):
         and Path(entry["file"]).suffix.lower() == ".fb"
     }
     for entry, source in entries:
+        suffix = Path(entry["file"]).suffix.lower()
+        if suffix == ".ld" or "ladder_operations" in entry:
+            operations = entry.get("ladder_operations")
+            if (suffix != ".ld" or not isinstance(operations, list) or not 1 <= len(operations) <= LADDER_OPERATIONS_LIMIT
+                    or set(entry) != {"file", "ladder_operations"} or source is not None):
+                raise BridgeError("Offline LD targets require only a ladder_operations list of 1..100 operations.")
+            if candidate_builder is not None:
+                raise BridgeError("Offline ladder operations require the default candidate builder.")
         if entry["file"] in ladder_targets:
             operations = entry.get("variable_operations")
             if source is not None or not operations:
@@ -664,7 +761,9 @@ def _qualify(manifest, blobs, entries, candidate_builder=None):
     # native languages remain protected bytes for subsequent AutoShop compilation.
     field_only_fbi = (any(Path(entry["file"]).suffix.lower() == ".fbi" and any(
         isinstance(op, dict) and op.get("op") == "set" for op in entry.get("variable_operations", []))
-        for entry, _ in entries) and not any(isinstance(op, dict) and op.get("op") == "add"
+        for entry, _ in entries) and not any(isinstance(op, dict) and (op.get("op") == "add" or (
+            Path(entry["file"]).suffix.lower() == ".stru" and op.get("op") == "set"
+            and op.get("field") == "data_type"))
         for entry, _ in entries for op in entry.get("variable_operations", [])))
     for name in (() if deleting or field_only_fbi else manifest["registered"]):
         if Path(name).suffix.lower() == ".stru" and manifest["registered"][name]["state"] == "present":
@@ -820,6 +919,8 @@ def _qualify(manifest, blobs, entries, candidate_builder=None):
                 fbi_names[matches[0]] = value
     candidates = []
     for entry, source in entries:
+        if "ladder_operations" in entry:
+            continue
         ladder = entry["file"] in ladder_targets
         try:
             if candidate_builder is not None:
@@ -839,6 +940,10 @@ def _qualify(manifest, blobs, entries, candidate_builder=None):
             }) from exc
         if not isinstance(result, bytes) or len(result) > st.MAX_NATIVE_SIZE:
             raise BridgeError("Candidate builder must return bounded bytes.")
+        if "source_patch" in entry:
+            from autoshop_bridge.formats.native import parse
+            if parse(result, Path(entry["file"]).suffix.lower()[1:]).source != source:
+                raise ConflictError("Native candidate differs from the reviewed source patch: " + entry["file"])
         if ladder:
             fb.parse_ladder_declarations(result)
         elif Path(entry["file"]).suffix.lower() == ".fb":
@@ -852,21 +957,39 @@ def _qualify(manifest, blobs, entries, candidate_builder=None):
         elif Path(entry["file"]).suffix.lower() == ".fbi":
             instances.parse(result)
         candidates.append((entry["file"], result))
-    from autoshop_bridge.formats.offline_globals import require_d_retype_allocator, verify_d_retype_expansions
+    from autoshop_bridge.formats.offline_globals import (
+        check_bound_structure_retype_dependencies, name_edits, require_bound_retype_allocator, verify_bound_retype_expansions,
+    )
 
     bound_retypes = [change for change in _gvt_type_changes(blobs, candidates, entries) if "device_range" in change]
+    member_initials = _gvt_member_initial_summary(entries).get('gvt_structure_initial_changes', ())
+    if bound_retypes or member_initials:
+        require_bound_retype_allocator(root)
+        check_bound_structure_retype_dependencies(bound_retypes, definitions, changed_structures)
+    if member_initials and changed_structures:
+        output = dict(candidates)
+        for entry, _ in entries:
+            file = entry['file']
+            names = {change['name'] for change in member_initials if change['file'] == file}
+            if not names:
+                continue
+            renames = name_edits(entry.get('variable_operations', ()))
+            for rename in (*reversed(renames), *renames):
+                endpoints = {rename['name'], rename['value']}
+                if endpoints & names:
+                    names.update(endpoints)
+            rows = [row.document() for raw in (blobs[file], output[file])
+                    for row in tables.parse(raw, 'gvt').rows if row.name in names]
+            check_bound_structure_retype_dependencies(
+                [dict(before=row, after=row) for row in rows], definitions, changed_structures)
     if bound_retypes:
-        require_d_retype_allocator(root)
-        if any(change[stage]["type_code"] == 64 and change[stage]["data_type"].casefold() in changed_structures
-               for change in bound_retypes for stage in ("before", "after")):
-            raise BridgeError("Edit a D-bound structure's definition and its root type in separate batches.")
         all_tables = {name: raw for name, raw in {**blobs, **dict(candidates)}.items()
                       if Path(name).suffix.lower() == ".gvt" and name in manifest["registered"]}
         candidate_definitions = dict(definitions)
         for name, raw in candidates:
             if Path(name).suffix.lower() == ".stru":
                 candidate_definitions[tables.parse(raw, "stru").name] = raw
-        verify_d_retype_expansions(bound_retypes, all_tables, candidate_definitions)
+        verify_bound_retype_expansions(bound_retypes, all_tables, candidate_definitions)
     if deleting:
         deletion_preflight.check(manifest, blobs, candidates, entries)
     renamed_targets = [entry['file'] for entry, _ in entries if Path(entry['file']).suffix.casefold() == '.fb'
@@ -876,7 +999,57 @@ def _qualify(manifest, blobs, entries, candidate_builder=None):
         if candidate_builder is not None:
             raise BridgeError('FB declaration rename requires the default offline candidate builder.')
         candidates = _synchronize_port_initializers(manifest, blobs, dict(candidates), renamed_targets, ladder_targets)
-    return _gvt_monitor_candidates(manifest, blobs, candidates, entries)
+    ladder_steps = [(entry["file"], op) for entry, _ in entries for op in entry.get("ladder_operations", ())]
+    if ladder_steps:
+        if len(ladder_steps) > LADDER_OPERATIONS_LIMIT:
+            raise BridgeError("Expected at most 100 ladder operations per batch.")
+        candidates, reviewed = _project_input_candidates(manifest, blobs, candidates, ladder_steps)
+        if call_inputs is not None:
+            call_inputs.extend(reviewed)
+    return _gvt_monitor_candidates(manifest, blobs, candidates, entries, definitions)
+
+
+def _project_input_candidates(manifest, originals, candidates, steps):
+    from autoshop_bridge.formats.ladder_network import add_project_input, project_input_intent
+    from autoshop_bridge.workflows.ladder_network import _ld_program, _verify_project_call_interface
+
+    project = Path(manifest["project"])
+    hcp = project / manifest["hcp"]
+    raw_hcp = originals[manifest["hcp"]]
+    proposed = dict(candidates)
+    frozen = {**originals, **proposed}
+    hashes = {**manifest["hashes"], **{name: storage.sha256(raw) for name, raw in proposed.items()}}
+    reports, seen = [], set()
+    for file, op in steps:
+        report = dict(file=file, status="refused")
+        for key in ("network", "element_id"):
+            if isinstance(op, dict) and type(op.get(key)) is int:
+                report[key] = op[key]
+        try:
+            request = project_input_intent(op)
+            anchor = (file, request["network"], request["element_id"])
+            if anchor in seen:
+                raise BridgeError("Duplicate project call target in this batch.")
+            seen.add(anchor)
+            if _ld_program(hcp, raw_hcp, Path(file).stem, "0", "1") != project / file:
+                raise BridgeError("Ladder target does not match the exact registered program.")
+            candidate, review = add_project_input(frozen[file], request)
+            _verify_project_call_interface(hcp, raw_hcp, request, hashes, review, frozen=frozen)
+        except BridgeError as exc:
+            report['reason'] = str(exc)
+        else:
+            proposed[file] = frozen[file] = candidate
+            hashes[file] = storage.sha256(candidate)
+            report.update(status="ready", block=request["block"], instance=request["instance"],
+                          previous_pins=review["previous_pins"], pins=review["call"]["pins"],
+                          added_input=request["pin"], dependencies=review["dependencies"])
+        reports.append(report)
+    ready = sum(report["status"] == "ready" for report in reports)
+    if ready != len(reports):
+        raise FormatRejection("One or more requested LD call changes failed preflight.",
+                              code="offline_project_call_inputs_refused",
+                              context=dict(ready_count=ready, refused_count=len(reports) - ready, operations=reports))
+    return list(proposed.items()), reports
 
 
 def _synchronize_port_initializers(manifest, originals, candidates, targets, ladder_targets):
@@ -943,7 +1116,9 @@ def build(workspace, changes_file, *, candidate_builder=None):
     workspace, manifest = _load(workspace)
     blobs = _assert_baseline(manifest)
     entries = _changes(workspace, changes_file, manifest)
-    candidates = _qualify(manifest, blobs, entries, candidate_builder)
+    entries, patches = _source_patches(manifest, blobs, entries)
+    call_inputs = []
+    candidates = _qualify(manifest, blobs, entries, candidate_builder, call_inputs=call_inputs)
     _assert_baseline(manifest)
     directory = workspace / ("build-" + uuid.uuid4().hex)
     directory.mkdir()
@@ -971,7 +1146,9 @@ def build(workspace, changes_file, *, candidate_builder=None):
     storage.write_json_new(directory / "plan.json", plan)
     result = dict(status="built", plan=str(directory / "plan.json"), targets=targets,
                 plan_sha256=storage.sha256((directory / "plan.json").read_bytes()),
-                validation="candidate_only_reload_save_compile_pending")
+                validation="candidate_only_reload_save_compile_pending", **patches)
+    if call_inputs:
+        result.update(project_call_inputs=call_inputs, compile_pending=True)
     choices = _instance_type_choices(manifest, entries)
     if choices:
         result.update(instance_type_choices=choices, compile_pending=True,
@@ -979,6 +1156,7 @@ def build(workspace, changes_file, *, candidate_builder=None):
     type_changes = _gvt_type_changes(blobs, candidates, entries)
     if type_changes:
         result.update(gvt_type_changes=type_changes, compile_pending=True)
+    result.update(_gvt_member_initial_summary(entries))
     result.update(_gvt_rename_summary(entries))
     result.update(_gvt_order_summary(blobs, candidates, entries))
     result.update(_gvt_monitor_summary(manifest, blobs, candidates, entries))
@@ -1135,7 +1313,7 @@ def apply(plan_file, backup_root, *, guard_factory=None, candidate_builder=None,
     entries, seen = [], set()
     for request in plan["requests"]:
         if (not isinstance(request, dict) or "file" not in request
-                or set(request) - {"file", "variable_operations", "frozen_source", "source_sha256"}
+                or set(request) - {"file", "variable_operations", "frozen_source", "source_sha256", "source_patch", "ladder_operations"}
                 or not isinstance(request["file"], str)):
             raise BridgeError("Invalid frozen offline request.")
         name = request["file"]
@@ -1152,15 +1330,25 @@ def apply(plan_file, backup_root, *, guard_factory=None, candidate_builder=None,
                 raise ConflictError("Frozen offline source changed.")
         if "variable_operations" in entry and not isinstance(entry["variable_operations"], list):
             raise BridgeError("Frozen variable operations must be a list.")
-        if source is None and "variable_operations" not in entry:
+        if source is None and not ({"variable_operations", "ladder_operations"} & entry.keys()):
             raise BridgeError("Frozen request is empty.")
         entries.append((entry, source))
     originals = {name: inventory.bounded_read(_member(workspace, filename)) for name, filename in manifest["originals"].items()}
-    regenerated = dict(_qualify(manifest, originals, entries, candidate_builder))
+    entries, patches = _source_patches(manifest, originals, entries, frozen=True)
+    call_inputs = []
+    regenerated = dict(_qualify(manifest, originals, entries, candidate_builder, call_inputs=call_inputs))
     if regenerated != candidates:
         raise ConflictError("Candidate does not equal the fully rebuilt frozen request.")
     order_summary = _gvt_order_summary(originals, candidates, entries)
     result = _execute(manifest, candidates, backup_root, guard_factory=guard_factory or exclusive_hcp, reason="offline_apply")
+    if patches:
+        result["source_patches"] = [dict(file=p["file"], patch_sha256=p["patch_sha256"],
+                                         after_sha256=p["after_sha256"],
+                                         status="written" if p["file"] in result["written"] else "pending")
+                                    for p in patches["source_patches"]]
+    if call_inputs:
+        result.update(project_call_inputs=[dict(op, status="written" if op["file"] in result["written"] else "pending")
+                                           for op in call_inputs], compile_pending=True)
     result.update(_gvt_rename_summary(entries))
     result.update(order_summary)
     result.update(_gvt_monitor_summary(manifest, originals, candidates, entries))

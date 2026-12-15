@@ -11,9 +11,9 @@ only its body length and encoded body, retaining the entire old row table.
 The FB profile follows that evidence even when body/table counts differ. It
 never interprets or regenerates row metadata, or changes the stable writer.
 
-FC uses its independent 512 envelope and EOF boundary. Observed matching
-zero rows and 6.2 single-line bodies with a zero-record trailer keep the
-complete original row-table bytes.
+FC uses its independent 512 envelope and EOF boundary. Matched all-zero
+row fields and the observed 6.2 empty row table keep the complete original
+row-table bytes.
 """
 
 import struct
@@ -147,9 +147,9 @@ def rebuild_zero_row_fc(raw: bytes, source: bytes, *, profile: str) -> bytes:
     FC has its own 512 declaration envelope and ends with the embedded object,
     which also carries the 6.2 archive trailer when present. Normal samples contain
     sequential indices and three zero DWORDs in matched input snapshots. Normal
-    IDE insertion retains the old row count/records. A normal V4.12 rename
-    also preserves the zero-record trailer of a nonempty single-line body.
-    Other lagging inputs and nonzero fields remain unsupported.
+    IDE insertion retains the old row count/records. Normal V4.12 saves with
+    the 6.2 FC body prefix keep the empty row table while adding or removing
+    body lines. Other lagging inputs and nonzero fields remain unsupported.
     This pure candidate needs independent normal IDE reload/save acceptance.
     """
     if profile != FC_ZERO_ROWS_V1:
@@ -169,11 +169,8 @@ def rebuild_zero_row_fc(raw: bytes, source: bytes, *, profile: str) -> bytes:
                          value=value, byte_offset=byte_offset, reason=reason, **detail),
         )
 
-    compact_single_line = (bool(original.source) and bool(source)
-                           and original.line_count == 1 and b"\n" not in source
-                           and st.is_archive_62(original.inner.raw)
-                           and raw[table_offset:] == bytes(8) + st.ARCHIVE_62_TRAILER)
-    if not original.line_metadata_matches_source and not compact_single_line:
+    empty_rows_62 = original.program_name and original.has_empty_row_table_62
+    if not original.line_metadata_matches_source and not empty_rows_62:
         reject(min(original.line_table_count, original.line_count), "line_table_count",
                original.line_table_count, table_offset + 4,
                "source and FC row-table counts differ", expected=original.line_count)

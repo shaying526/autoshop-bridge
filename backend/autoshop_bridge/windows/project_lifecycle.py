@@ -216,15 +216,17 @@ def run(driver, action, expected_snapshot_sha256, evidence, *, experimental=Fals
                 result['observed_transitions'].append(view)
             _require(not last['duplicates'], 'target project is open in another window')
             if last['state'] == 'other':
-                # AutoShop can release the HCP before removing the abbreviated
-                # title. Keep observing the same process after the one close
-                # dispatch. This cannot qualify any open project or dispatch.
+                # Ownership can be temporarily unavailable while the abbreviated
+                # caption is visible. Matching fragments permit observation only;
+                # the success predicate still requires a verified opened/closed state.
                 releasing = (closing is not None and last['identity'] == closing['identity']
                              and last['project_file'] == closing['project_file']
-                             and abbreviated_title_matches(last['title'], Path(project_file).parent)
-                             and all(doc['hwnd'] in closing_documents for doc in last['documents'])
-                             and not (last['dirty'] or last['cell_edits']))
-                _require(releasing, 'target window changed to another project')
+                             and all(doc['hwnd'] in closing_documents for doc in last['documents']))
+                loading = (open_observation and last['identity'] == identity
+                           and last['project_file'] == project_file)
+                _require((releasing or loading) and not (last['dirty'] or last['cell_edits'])
+                         and abbreviated_title_matches(last['title'], Path(project_file).parent),
+                         'target window changed to another project')
             if initializing_dialog is not None:
                 _require([item['hwnd'] for item in last['dialogs']] == [initializing_dialog],
                          'file dialog changed while initializing; no response sent')

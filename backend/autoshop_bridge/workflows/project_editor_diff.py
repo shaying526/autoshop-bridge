@@ -1,5 +1,6 @@
 """Compare stable, unsaved AutoShop tabs with the same project's saved files."""
 
+import json
 from pathlib import Path
 import re
 
@@ -171,12 +172,90 @@ def _summary(tab):
     return result
 
 
-def compare(project, pid, registration, offset=0, limit=20, output=None, disk_changes=()):
+def _review_baseline(raw, hcp_name, receipt):
+    def unique(pairs):
+        names = {name.casefold() for name, _ in pairs}
+        if len(names) != len(pairs):
+            raise BridgeError('Duplicate native path in review baseline.')
+        return dict(pairs)
+
+    try:
+        files = json.loads(raw, object_pairs_hook=unique)
+    except (UnicodeError, ValueError) as exc:
+        raise BridgeError('Invalid review baseline JSON.') from exc
+    if not isinstance(files, dict):
+        raise BridgeError('Expected a closed relative-path SHA256 map.')
+    for name, digest in files.items():
+        if ('/'.join(inventory.member_path(name)) != name or not isinstance(digest, str)
+                or not re.fullmatch('[0-9a-fA-F]{64}', digest)):
+            raise BridgeError('Expected exact relative paths with / separators and SHA256 values.')
+        files[name] = digest.lower()
+    if files.get(hcp_name) != receipt['registration_sha256']:
+        raise BridgeError('Review baseline must include the closed registration HCP hash.')
+    return files
+
+
+def _review(receipt, state, reports, baseline, current, *, registered_only=False):
+    """Join all observed windows to disk evidence without opening clean documents."""
+    observed = {row['document']: row for row in reports}
+    if registered_only:
+        current = {name: current[name] for name in baseline if name in current}
+    registered = {}
+    for row in receipt['registration_rows']:
+        if row['file']:
+            name = '/'.join(inventory.member_path(row['file']))
+            for caption in {row['caption'], Path(name).stem}:
+                registered.setdefault(caption, []).append(name)
+    changes = {name: dict(file=name, before_sha256=baseline.get(name), after_sha256=current.get(name),
+                          change='added' if name not in baseline else 'removed' if name not in current else 'modified',
+                          open_documents=[])
+               for name in sorted(baseline.keys() | current.keys()) if baseline.get(name) != current.get(name)}
+    documents = []
+    for doc in state['documents']:
+        handle = doc['hwnd']
+        caption = _caption(doc['title'])
+        tab = observed.get(handle)
+        matches = registered.get(caption, [])
+        name = tab['file'] if tab else matches[0] if len(matches) == 1 else None
+        item = dict(document=handle, caption=caption, file=name,
+                    coverage='not_inspected', dirty=False, disk_change=None)
+        if tab:
+            if current.get(name) != tab['native_sha256']:
+                raise BridgeError('Tab native hash differs from project review snapshot: ' + name)
+            item.update(_summary(tab))
+            item['observation_sha256'] = _digest(tab)
+        elif name is None:
+            item.update(coverage='ambiguous_registration' if matches else 'unmatched_document',
+                        candidates=matches)
+        else:
+            item['native_sha256'] = current.get(name)
+        if name in changes:
+            changes[name]['open_documents'].append(handle)
+            item['disk_change'] = changes[name]['change']
+        item['dirty_and_disk_changed'] = item['dirty'] and name in changes
+        documents.append(item)
+    return dict(registration_receipt_sha256=receipt['receipt_sha256'], baseline_sha256=_digest(baseline),
+                disk_scope='registration_native_hashes' if registered_only else 'caller_full_project_map',
+                baseline_file_count=len(baseline), current_file_count=len(current),
+                current_sha256=_digest(current), hcp_source='closed_registration',
+                document_count=len(documents), disk_change_count=len(changes),
+                dirty_and_disk_changed_count=sum(row['dirty_and_disk_changed'] for row in documents),
+                unmatched_document_count=sum(row['file'] is None for row in documents),
+                documents=documents, disk_changes=list(changes.values()), save_authorized=False)
+
+
+def compare(project, pid, registration, offset=0, limit=20, output=None, disk_changes=(), review_baseline=None,
+            review=False):
     bounded_int(offset, 0, 100000, 'offset')
     bounded_int(limit, 1, 100, 'limit')
     hcp = inventory.select_project(project)
     scope = ProjectRegistrationScope(_outside(registration, hcp.parent), hcp, pid)
     changes = _disk_changes(scope.receipt, disk_changes)
+    include_review = review or review_baseline is not None
+    if review_baseline is not None:
+        path = storage.regular_file(_outside(review_baseline, hcp.parent))
+        raw = path.read_bytes()
+        baseline = _review_baseline(raw, hcp.name, scope.receipt)
     if output is not None:
         output = _outside(output, hcp.parent)
         if output.exists() or not output.parent.is_dir():
@@ -201,8 +280,21 @@ def compare(project, pid, registration, offset=0, limit=20, output=None, disk_ch
                   observed_disk_change_count=len(changes),
                   incomplete_count=sum(item['coverage'] != 'observed' for item in reports),
                   draft_sha256=_digest(reports), native_file_count=len(hashes), native_sha256=_digest(hashes))
+    if review_baseline is not None:
+        storage.assert_hash(path, storage.sha256(raw))
+    if include_review:
+        registered_only = review_baseline is None
+        if registered_only:
+            baseline = scope.receipt['native_hashes']
+        details = _review(scope.receipt, before, reports, baseline, hashes, registered_only=registered_only)
+        result.update(review=details, review_sha256=_digest(details))
     if output is not None:
         storage.write_json_new(output, dict(result, tabs=reports))
         result['output'] = str(output)
+    if include_review:
+        result['review'] = dict(details, documents=details['documents'][offset:end],
+                                disk_changes=details['disk_changes'][offset:end],
+                                next_review_offset=end if end < max(details['document_count'],
+                                                                    details['disk_change_count']) else None)
     return dict(result, offset=offset, limit=limit, tabs=[_summary(tab) for tab in reports[offset:end]],
                 next_offset=end if end < len(tabs) else None)

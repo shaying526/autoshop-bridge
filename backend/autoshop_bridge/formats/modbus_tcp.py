@@ -19,6 +19,7 @@ BIT_FUNCTIONS = {1, 2, 5, 15}
 # Limits for each function from the H5U and Easy series programming manual.
 FUNCTION_COUNTS = {1: 2000, 2: 2000, 3: 125, 4: 125, 5: 1, 6: 1, 15: 1968, 16: 123}
 _DIRECT_ADDRESS = re.compile(r'([DM])([0-9]{1,9})(?:\.([0-9]|1[0-5]))?', re.IGNORECASE | re.ASCII)
+_ARRAY_ELEMENT = re.compile(r'(.+)\[([0-9]{1,10})(?:,([0-9]{1,10}))?\]')
 
 
 def device_operand(operand):
@@ -43,15 +44,24 @@ def event_device(condition):
 
 
 def structure_member_operand(condition):
-    parts = condition.split('.')
-    return len(parts) > 1 and all(part.isidentifier() for part in parts)
+    components = condition.split('.')
+    return (len(components) > 1 and components[-1].isidentifier()
+            and all(part.isidentifier() or _indexed_component(part) is not None for part in components[:-1]))
+
+
+def _indexed_component(component):
+    match = _ARRAY_ELEMENT.fullmatch(component)
+    return match if match is not None and match[1].isidentifier() else None
 
 
 def array_element_operand(condition):
-    match = re.fullmatch(r'([^\[\]]+)\[([0-9]{1,10})\]', condition)
-    if match is not None and match[1].isidentifier():
-        return match[1], int(match[2])
-    return None
+    match = _ARRAY_ELEMENT.fullmatch(condition)
+    if match is None:
+        return None
+    name, row, column = match.groups()
+    if not (name.isidentifier() or structure_member_operand(name)):
+        return None
+    return name, int(row) if column is None else (int(row), int(column))
 
 
 def named_control_operand(condition):
@@ -118,6 +128,11 @@ class Mapping:
     length: int
     local_start: str
     fields: Tuple[int, int, int, int]
+
+
+def default_mapping():
+    """Settings produced by the native V4.12.0.3 mapping Add button."""
+    return Mapping(0, b'', 'slave', 255, 0, 0, '1000', 0, 1, 'D200', (1, 1, 255, 0))
 
 
 @dataclass(frozen=True)

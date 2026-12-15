@@ -253,7 +253,7 @@ def _observed_files(hcp, candidates, files, handles):
     return states
 
 
-def publish_registered_bodies(hcp, candidates, target_types, originals, files, handles, locks, result):
+def publish_registered_bodies(hcp, candidates, target_types, originals, files, handles, locks, result, *, edited_tables=()):
     """Publish new native bodies before their folder/HCP links on exclusive handles."""
     attempted = []
     try:
@@ -263,7 +263,7 @@ def publish_registered_bodies(hcp, candidates, target_types, originals, files, h
             handles[name] = locks.enter_context(exclusive_project_file(target))
             if read_locked(handles[name]) != candidates[name]:
                 raise ConflictError("New native object changed before registration: " + name)
-        for name in ("folder.txt", hcp.name):
+        for name in (*edited_tables, "folder.txt", hcp.name):
             attempted.append(name)
             _write_existing(handles[name], candidates[name])
         current = {name: read_locked(stream) for name, stream in handles.items()}

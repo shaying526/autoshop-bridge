@@ -5,7 +5,7 @@ from pathlib import Path
 
 from autoshop_bridge.errors import BridgeError, FormatRejection
 from autoshop_bridge.formats import fc, st, tables
-from autoshop_bridge.formats.declaration_types import resize_type, type_changes
+from autoshop_bridge.formats.declaration_types import declaration_resize, type_changes
 from autoshop_bridge.formats.fb import Reader
 from autoshop_bridge.formats.tables import identifier
 from autoshop_bridge.formats.scalar_types import STRING_DEFAULT_LENGTH
@@ -112,9 +112,9 @@ def validate(document, rows, types=None, *, project_names=(), easy522=False):
                 original_names.remove(op['name'])
                 original_names.add(op['value'])
             elif field == 'data_type' and matches[0]['data_type'] not in NUMERIC_SCALARS:
-                if op['name'] not in original_names or matches[0]['category'] != 'VAR':
-                    raise BridgeError('FC resize requires an existing local declaration.')
-                resize_type(op['expected'], op['value'])
+                if op['name'] not in original_names:
+                    raise BridgeError('FC resize requires an existing declaration.')
+                declaration_resize(op['expected'], op['value'], category=matches[0]['category'], host='fc')
             elif (matches[0]['data_type'] not in NUMERIC_SCALARS
                   or not isinstance(op['value'],str)
                   or op['value'] not in (NUMERIC_SCALARS if field=='data_type' else ('VAR','IN','OUT','INOUT'))
@@ -317,7 +317,16 @@ def edit_connected(adapter, target, opened, document, expected, save, close_afte
                 _check_rename_project_state(project, registration, protected, target, raw)
             if save:
                 phase = 'save_dispatch'
-                adapter.save()
+                if any('interface_category' in item for item in type_preview):
+                    def guard():
+                        check_body_and_disk()
+                        observed = snapshot(adapter, target)
+                        if any(observed[key] != value for key, value in after.items() if key != 'observed_at'):
+                            raise BridgeError('FC interface grid or body changed before save.')
+                        assert_hash(target, expected.lower())
+                    adapter.save(before_dispatch=guard)
+                else:
+                    adapter.save()
                 phase = 'saved_readback'
                 digest = verify_saved(adapter, target, after)
                 saved_raw=assert_hash(target,digest)

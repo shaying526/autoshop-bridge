@@ -101,7 +101,9 @@ def _preflight_members(adapter, raw, operations):
                 _assert_initial_root(observed[original], native_rows[original])
                 baselines[original] = copy.deepcopy(observed[original])
             row = _member_row(observed[original], original, op["member"])
-            ui.assert_initial_scalar(row, op["member"])
+            ui.assert_initial_scalar(row, op["member"],
+                                     allow_nested_string=getattr(adapter, "nested_string_initials_supported", False),
+                                     value=op["value"])
             if row["initial_value"] != op["expected"]:
                 raise BridgeError("Instance initial-value member baseline differs: " + op["member"])
             row["initial_value"] = op["value"]
@@ -337,7 +339,9 @@ def edit_connected(adapter, target, opened, document, expected, *, guard,
                     if members != expected_members[index]:
                         raise BridgeError("FBI complete initial-value member baseline changed before edit.")
                     member = _member_row(members, name, operation["member"])
-                    ui.assert_initial_scalar(member, operation["member"])
+                    ui.assert_initial_scalar(member, operation["member"],
+                                             allow_nested_string=getattr(adapter, "nested_string_initials_supported", False),
+                                             value=value)
                     if member["initial_value"] != old:
                         raise BridgeError("FBI initial member changed before edit.")
                     wanted = copy.deepcopy(expected_members[index])

@@ -35,6 +35,21 @@ python -B $bridge editor-goto --project $project --pid $pidValue --project-regis
 
 ST 引用和调用定位到实际行列，声明定位到名称格，结构定义激活对应标签。已观察的原生 LD 支持定义首网、无参 CALL 和直接触点／线圈操作数。LD 回执验证整网选中，`selected_match.element_id` 指明所查图元。对动态、间接和复杂引脚引用，索引覆盖仍有限，回执会返回证据类型及覆盖状态。
 
+### 查 FB 和子程序的调用点
+
+修改接口前，在已保存工程中按 FB 类型、实例名、`宿主名.实例名`、FC 名称或无参 CALL 的子程序名查询。结果合并 LiteST、已识别 LD 与 LD FB 的原生调用，以及这些图中 EXECUTE 的内嵌 LiteST。可用 `--limit` 和 `next_offset` 分页。
+
+```powershell
+python -B $bridge code-query --project $project --symbol 'FB_DeviceCycle' --relation callers --include-ladder-calls
+python -B $bridge code-query --project $project --symbol 'MAIN.fbDeviceCycle' --relation callers --include-ladder-calls
+```
+
+LD 项目 FB 调用返回网络号、图元 ID、原生哈希、类型、实例、匹配依据及各引脚的名称、方向和实际操作数。空实参保留为空字符串。方向码 `0` 为输入、`1` 为输出、`2` 为输入输出。无参 CALL 返回所在网络和目标。结合 `instances` 或 `type-users` 查询声明，并可把已核准的 LD 引脚改接交给 [对应的写入入口](ladder-writing.md#原位改项目-fb-引脚)。
+
+LiteST 中可解析的调用返回 `named_arguments`。每项列出参数名、一基行列、绑定符 `:=` 或 `=>` 与 `actual.text`，超长实参标为 `actual.truncated`。EXECUTE 命中还返回父文件的原生哈希、`embedded_reference`、`embedded_source_sha256`、网络号和图元 ID；行列相对于该块正文。已识别的 LD FB 本地声明优先于全局实例，同一个块可同时查到独立内外层调用。
+
+`ladder_files_scanned` 和 `ladder_files_skipped` 报告这次专门扫描的覆盖；`unsupported_program_objects` 仍反映通用索引。结果基于已保存的文件，保持 `coverage=partial`。位置参数、未识别的图、间接引用和编译器解析结果仍需核对。省略选项时沿用原调用查询。
+
 ### 查变量的读取和写入位置
 
 使用 `code-query` 查询已保存的工程。`accesses` 返回所有候选，包括 `unresolved`。`reads` 和 `writes` 分别筛出可判定的读取和写入，已识别的 `read_write` 同时进入两者。`access_counts` 给出筛选和分页前的各类计数，`ladder_files_scanned` 列出成功解析的 LD 文件。每条结果提供 `access_evidence`，供调用者核对判定依据。

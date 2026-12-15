@@ -884,6 +884,33 @@ public static class BridgeGridReader {
   return new CellAddress{Child=layout.Offset+sourceRow,DisplayChild=layout.Offset+displayRow,Column=column,KeyColumn=layout.Key,FullNameColumn=17};
  }
 
+ public static CellAddress GvtMemberCheckpoint(IBridgeGridSource source,int physicalRows,int rootRow,int row,int column,
+   string variable,string dataType,string fullName,string beforeFull,string afterFull,string[] expected,out string[] observed){
+  var layout=new Layout(source);
+  if(!layout.Watch || physicalRows!=layout.Rows || rootRow<1 || row<rootRow || row>=physicalRows-1 ||
+     (column!=1 && column!=4) || expected==null || expected.Length!=18 ||
+     String.IsNullOrEmpty(variable) || variable.IndexOfAny(new char[]{'.','[',']'})>=0)
+   throw new Exception("GVT member grid checkpoint bounds differ");
+  string rootName=layout.Cell(rootRow,1),rootType=layout.Cell(rootRow,2);
+  if(layout.Cell(rootRow,17)!=variable || (rootName!="" && rootName!=variable) || (rootType!="" && rootType!=dataType))
+   throw new Exception("GVT member root name or type differs");
+  if(row==rootRow?(fullName!=variable || column!=1):!fullName.StartsWith(variable+"[",StringComparison.OrdinalIgnoreCase))
+   throw new Exception("GVT member row is outside the qualified root");
+  if(layout.Cell(row,17)!=fullName || layout.Cell(row-1,17)!=beforeFull || layout.Cell(row+1,17)!=afterFull)
+   throw new Exception("GVT member name or adjacent row changed");
+  for(int previous=row-1;previous>rootRow;previous--){
+   if(!layout.Cell(previous,17).StartsWith(variable+"[",StringComparison.OrdinalIgnoreCase))
+    throw new Exception("GVT member is separated from its declared root");
+  }
+  observed=new string[18];
+  for(int c=0;c<observed.Length;c++){
+   observed[c]=layout.Cell(row,c);
+   if(observed[c]!=expected[c])throw new Exception("GVT member checkpoint changed at column "+c);
+  }
+  if(source.ChildCount!=layout.Count)throw new Exception("GVT member row count changed");
+  return new CellAddress{Child=layout.Offset+row,DisplayChild=layout.Offset+row,Column=column,KeyColumn=1,FullNameColumn=17};
+ }
+
  public static CellAddress Find(IBridgeGridSource source,string variable,string column,string expected){
   Layout layout=new Layout(source);List<string> names=layout.Declarations();
   List<int> roots=layout.Watch?layout.WatchRoots(names):null;int c=layout.Columns.IndexOf(column);

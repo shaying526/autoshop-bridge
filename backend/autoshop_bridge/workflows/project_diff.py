@@ -10,7 +10,7 @@ from pathlib import Path
 
 from autoshop_bridge import storage
 from autoshop_bridge.errors import BridgeError, ConflictError
-from autoshop_bridge.formats import instances, ladder_network, tables
+from autoshop_bridge.formats import device_comments, instances, ladder_network, modbus_tcp as native_modbus, tables
 from autoshop_bridge.formats.native import parse
 from autoshop_bridge.formats.st import MAX_NATIVE_SIZE
 from autoshop_bridge.projects import inventory
@@ -23,6 +23,8 @@ from tools.diagnostics.inspect_autoshop_ladder import inspect_bytes, inspect_pro
 
 _REGISTRATION_FIELDS = ('Caption', 'Alias', 'FileType', 'ProgType', 'POUID', 'Encrypted')
 _RECORD_POSITION_FIELDS = frozenset({'display_order', 'record_offset', 'record_bytes'})
+_DEVICE_COMMENT_PATH = device_comments.FILE_NAME.casefold()
+_MODBUS_TCP_PATH = native_modbus.FILE_NAME.casefold()
 
 
 def _digest(value):
@@ -169,6 +171,41 @@ def _decode_pair(left_raw, right_raw, left_entry, right_entry, suffix):
     return result
 
 
+def _configuration_delta(key, left, right):
+    comments = key == _DEVICE_COMMENT_PATH
+    decoder = device_comments.parse if comments else native_modbus.parse
+    projections, failures = {}, {}
+    for side, raw in (('left', left), ('right', right)):
+        try:
+            projections[side] = decoder(raw)
+        except (BridgeError, UnicodeError) as exc:
+            failures[side] = str(exc)
+    if failures:
+        return dict(coverage='hash_only', decode_errors=failures)
+    old, new = projections['left'], projections['right']
+    if comments:
+        changes = _changed_fields({row.address: row.comment for row in old}, {row.address: row.comment for row in new})
+        return dict(coverage='decoded_fields', native_kind='device_comments', details=dict(device_comments=changes))
+
+    from autoshop_bridge.workflows.modbus_tcp import compare_connections
+
+    try:
+        comparison = compare_connections(old, new)
+    except BridgeError as exc:
+        return dict(coverage='hash_only', decode_errors=dict(pair=str(exc)))
+    matched = comparison['matched']
+    ordinals = [entry['right']['connection'] for entry in matched]
+    comparison['connection_order_changed'] = ordinals != sorted(ordinals)
+    comparison['matched'] = [entry for entry in matched if entry['parameters_changed'] or entry['removed']
+                             or entry['added'] or entry['row_order_changed']
+                             or entry['left']['connection'] != entry['right']['connection']]
+    return dict(coverage='decoded_fields', native_kind='modbus_tcp', details=dict(modbus_tcp=comparison))
+
+
+def _registered_device_comments(entry):
+    return entry is not None and (entry['fields']['FileType'], entry['fields']['ProgType']) == ('3', '3')
+
+
 def _file_change(key, paths, entries, projects):
     left, right = (side.get(key) for side in paths)
     registered_left, registered_right = (side.get(key) for side in entries)
@@ -183,12 +220,17 @@ def _file_change(key, paths, entries, projects):
     if left['sha256'] == right['sha256']:
         return dict(row, kind='path_spelling_changed', coverage='path_and_hash')
     row['kind'] = 'modified'
-    if registered_left is None or registered_right is None:
+    if key == _DEVICE_COMMENT_PATH:
+        if not all(map(_registered_device_comments, (registered_left, registered_right))):
+            return dict(row, coverage='hash_only', reason='device_comments_registration_unobserved')
+    elif key != _MODBUS_TCP_PATH and (registered_left is None or registered_right is None):
         return dict(row, coverage='hash_only', reason='file_not_registered_on_both_sides')
     if any(_member(project.parent, item['path']).stat().st_size > MAX_NATIVE_SIZE
            for project, item in zip(projects, (left, right))):
         return dict(row, coverage='hash_only', reason='file_exceeds_native_decoder_size_limit')
     data = [_read_member(project, item) for project, item in zip(projects, (left, right))]
+    if key in (_DEVICE_COMMENT_PATH, _MODBUS_TCP_PATH):
+        return dict(row, **_configuration_delta(key, *data))
     return dict(row, **_decode_pair(*data, registered_left, registered_right, Path(key).suffix.lower()))
 
 
@@ -228,6 +270,15 @@ def _detail_counts(row):
         counts['declaration_changes'] = len(delta['changes'])
         if delta['relative_order'] is not None:
             counts['declaration_order_changed'] = True
+    if 'device_comments' in details:
+        counts['device_comment_changes'] = len(details['device_comments'])
+    if 'modbus_tcp' in details:
+        delta = details['modbus_tcp']
+        counts.update(modbus_changed_connections=len(delta['matched']),
+                      modbus_removed_connections=len(delta['unmatched_left']),
+                      modbus_added_connections=len(delta['unmatched_right']))
+        if delta['connection_order_changed']:
+            counts['modbus_connection_order_changed'] = True
     return counts
 
 

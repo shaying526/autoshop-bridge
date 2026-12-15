@@ -27,14 +27,33 @@ OPERAND_PROFILE = "ld-62-set-device-operand-v1"
 EMBEDDED_PROFILE = "ld-62-replace-embedded-st-v1"
 INSERT_EXECUTE_PROFILE = "ld-62-insert-execute-v1"
 COIL_PROFILE = "ld-62-insert-coil-rung-v1"
+TONR_PROFILE = "ld-62-insert-tonr-rung-v1"
+TONR_PIN_PROFILE = "ld-62-set-tonr-pin-v1"
+TIMER_PROFILE = "ld-62-insert-timer-rung-v1"
+TIMER_PIN_PROFILE = "ld-62-set-timer-pin-v1"
+WORD_RUNG_PROFILE = "ld-62-insert-word-rung-v1"
+WORD_OPERAND_PROFILE = "ld-62-set-word-operand-v1"
+COMPARISON_PROFILE = "ld-62-insert-comparison-rung-v1"
+COMPARISON_OPERAND_PROFILE = "ld-62-set-comparison-operand-v1"
+SERIES_COMPARISON_PROFILE = "ld-62-insert-series-comparison-v1"
+SERIES_CONTACT_INSERT_PROFILE = "ld-62-insert-series-contact-v1"
+SERIES_CONTACT_DELETE_PROFILE = "ld-62-delete-series-contact-v1"
+PARALLEL_CONTACTS_PROFILE = "ld-62-set-parallel-contacts-v1"
 PROJECT_CALL_PROFILE = "ld-62-insert-project-call-v1"
 PROJECT_PIN_PROFILE = "ld-62-set-project-call-pin-v1"
 PROJECT_PIN_NAMES_PROFILE = "ld-62-rename-project-call-pins-v1"
+PROJECT_INPUT_PROFILE = "ld-62-add-project-call-input-v1"
 NETWORK_REUSE_PROFILE = "ld-62-move-copy-network-v1"
 CONTACT_SPECS = {"normally_open": (0, "LD"), "normally_closed": (1, "LDI"),
                  "rising_edge": (2, "LDP"), "falling_edge": (3, "LDF")}
 CONTACT_KINDS = {name: spec[0] for name, spec in CONTACT_SPECS.items()}
 EDGE_CONTACT_KINDS = {CONTACT_KINDS["rising_edge"], CONTACT_KINDS["falling_edge"]}
+TIMER_INSTRUCTIONS = frozenset(("TPR", "TONR", "TOFR", "TACR"))
+TIMER_PINS = (("PT", 0), ("R", 0), ("Q", 1), ("ET", 1))
+TIMER_OPERANDS = {"PT": re.compile(r"K[0-9]{1,10}|D[0-9]{1,5}"),
+                 "R": re.compile(r"M[0-9]{1,5}"), "Q": re.compile(r"M[0-9]{1,5}"),
+                 "ET": re.compile(r"D[0-9]{1,5}")}
+COMPARISON_OPERAND = re.compile(r"D[0-9]{1,5}|K-?[0-9]{1,10}")
 COIL_SPECS = {"ordinary": (6, "OUT"), "set": (5, "SET"), "reset": (5, "RST")}
 OPERAND_KINDS = {**CONTACT_KINDS, **{name + "_coil": spec[0] for name, spec in COIL_SPECS.items()}}
 INSTRUCTION = "MC_ResetFollowingError"
@@ -215,12 +234,12 @@ def coil_intent(value):
     if "contacts" in value or "parallel_contacts" in value:
         parallel = "parallel_contacts" in value
         contacts = value["parallel_contacts"] if parallel else value["contacts"]
-        require(type(contacts) is list and (len(contacts) == 2 if parallel else 1 <= len(contacts) <= 3)
+        require(type(contacts) is list and (2 <= len(contacts) <= 3 if parallel else 1 <= len(contacts) <= 3)
                 and all(type(item) is dict and set(item) == {"type", "operand"}
                         and type(item["type"]) is str and item["type"] in CONTACT_KINDS
                         and type(item["operand"]) is str and len(item["operand"]) <= 13
                         and SYMBOL.fullmatch(item["operand"]) for item in contacts),
-                "Expected two short contacts in parallel, of type normally_open, normally_closed, rising_edge or falling_edge."
+                "Expected two or three short contacts in parallel, of type normally_open, normally_closed, rising_edge or falling_edge."
                 if parallel else "Expected one to three short contacts in series, of type normally_open, normally_closed, rising_edge or falling_edge.")
         max_width = 13
     else:
@@ -233,6 +252,11 @@ def coil_intent(value):
     return value
 
 
+def _project_symbol(value):
+    parts = value.split(".")
+    return len(parts) <= 2 and all(part.isidentifier() for part in parts)
+
+
 def project_call_intent(value):
     fields = {"op", "network", "block", "instance", "execute", "pins"}
     require(type(value) is dict and set(value) == fields and value["op"] == "insert_project_call",
@@ -241,7 +265,7 @@ def project_call_intent(value):
             "Expected an existing network ordinal.")
     for field, limit in (("block", 22), ("instance", 22), ("execute", 13)):
         operand = value[field]
-        require(type(operand) is str and len(operand) <= limit and SYMBOL.fullmatch(operand)
+        require(type(operand) is str and len(operand) <= limit and _project_symbol(operand)
                 and (field == "execute" or "." not in operand),
                 "Unsupported project FB " + field + " operand.")
     require(type(value["pins"]) is dict and all(
@@ -252,11 +276,11 @@ def project_call_intent(value):
 
 def _project_actual(value):
     return (type(value) is str and len(value) <= 22
-            and (SYMBOL.fullmatch(value) or re.fullmatch(r"K-?[0-9]+", value)))
+            and (_project_symbol(value) or re.fullmatch(r"K-?[0-9]+", value)))
 
 
 def _project_destination(value):
-    return SYMBOL.fullmatch(value) and not re.fullmatch(r"K[0-9]+", value)
+    return _project_symbol(value) and not re.fullmatch(r"K[0-9]+", value)
 
 
 def project_pin_intent(value):
@@ -266,7 +290,7 @@ def project_pin_intent(value):
     _validate_anchor(value)
     for field in ("block", "instance", "pin"):
         name = value[field]
-        require(type(name) is str and len(name) <= 22 and name.isascii() and name.isidentifier(),
+        require(type(name) is str and len(name) <= 22 and name.isidentifier(),
                 "Unsupported project FB " + field + " identifier.")
     require(_project_actual(value["expected"]) and _project_actual(value["value"])
             and value["expected"] != value["value"], "Expected distinct, simple pin operands.")
@@ -279,16 +303,18 @@ def project_call_interface(variables, pins, *, language="LD", allow_unassigned=F
     parameters = [var for var in variables if var["category"] != "VAR"]
     inputs = [var for var in parameters if var["category"] == "IN"]
     outputs = [var for var in parameters if var["category"] == "OUT"]
-    supported = {"LD": (2, 3), "LiteST": (1, 1)}
-    require((len(inputs), len(outputs)) == supported.get(language)
+    supported = {"LD": ((2, 3),), "LiteST": ((1, 1), (2, 1), (21, 8))}
+    require((len(inputs), len(outputs)) in supported.get(language, ())
             and len(parameters) == len(inputs) + len(outputs),
             "Unsupported " + language + " project FB interface. Expected two inputs and three outputs for LD, "
-            "or one input and one output for LiteST, without INOUT.")
+            "or 1/1, 2/1 or 21/8 LiteST IN/OUT, without INOUT.")
     ordered = inputs + outputs
     scalar_types = {"BOOL": 1} if language == "LiteST" else {"BOOL": 1, "INT": 4}
+    if (len(inputs), len(outputs)) == (21, 8):
+        scalar_types = {"BOOL": 1, "INT": 4, "DINT": 16, "REAL": 32}
     for var in ordered:
         name = var["name"]
-        require(len(name) <= 22 and name.isascii() and name.isidentifier()
+        require(len(name) <= 22 and name.isidentifier()
                 and var["data_type"] in scalar_types and var["type_code"] == scalar_types[var["data_type"]]
                 and var["type_text_raw"] in ("", var["data_type"]),
                 "Unsupported project FB pin declaration: " + name)
@@ -704,19 +730,50 @@ def same_archive_records(before, after, *, function_block):
     return parts(before) == parts(after)
 
 
-def _parallel_move_retired_ids(allocated, cursor):
-    if (not allocated or cursor != allocated[0] + len(allocated) + 4
-            or cursor != allocated[-1] + 3):
+def _parallel_move_retired_ids(allocated, cursor, *, three_branches=False):
+    if not allocated or cursor != allocated[-1] + 3:
         return []
-    internal = sorted(set(range(allocated[0], allocated[-1])) - set(allocated))
-    if len(internal) != 2 or internal[1] != internal[0] + 1:
+    start = cursor - len(allocated) - 4
+    if not 0 < start <= allocated[0]:
+        return []
+    internal = sorted(set(range(start, allocated[-1])) - set(allocated))
+    consecutive = len(internal) == 2 and allocated[0] == start and internal[1] == internal[0] + 1
+    # The ordinary LD three-branch move can retire the first and third
+    # allocations, where the displaced original's join and end are separated.
+    if not (consecutive or three_branches and internal == [start, start + 2]):
         return []
     return [*internal, cursor - 2, cursor - 1]
 
 
+def _common_move_retired_ids(document, allocated, cursor):
+    # Two adjacent two-way rungs with a shared series contact. The save
+    # retires one internal ID, a consecutive pair and the last ID.
+    if not allocated or allocated[0] <= 0 or cursor - allocated[0] != len(allocated) + 4:
+        return []
+    common = {node["network_marker_ordinal"] for node, _, branches in _parallel_common_rungs(document)
+              if len(branches) == 2}
+    if not any(number + 1 in common for number in common):
+        return []
+    gaps = sorted(set(range(allocated[0], cursor)) - set(allocated))
+    if (len(gaps) != 4 or gaps[0] != allocated[0] + 3 or gaps[1] <= gaps[0] + 1
+            or gaps[2] != gaps[1] + 1 or gaps[2] >= cursor - 2 or gaps[3] != cursor - 1):
+        return []
+    return gaps
+
+
+def _mixed_move_retired_ids(allocated, cursor, retired):
+    if not allocated or retired not in (5, 6, 7):
+        return []
+    start = cursor - len(allocated) - retired
+    if start <= 0 or allocated[0] != start or allocated[-1] != cursor - 3:
+        return []
+    return sorted(set(range(start, cursor)) - set(allocated))
+
+
 def compile_connection_changes(before, after, *, function_block=False, allow_active_row_rebuild=False,
                                retired_connections=0, allow_fb_archive_upgrade=False, editor_parallel_move=False,
-                               editor_range_delete=False):
+                               editor_range_delete=False, editor_series_insert=False, _compacted_branch=False,
+                               allow_execute_relocation=False, editor_common_contact=None, editor_mixed_move=False):
     """Verify native connection renumbering and the observed compiler row cache."""
     suffix = ARCHIVE_62_TRAILER + (bytes(4) if function_block else b"")
     upgraded = False
@@ -740,6 +797,8 @@ def compile_connection_changes(before, after, *, function_block=False, allow_act
             records[node['id']] = record[:prefix - 8] + record[prefix:]
         groups = {}
         for group in document['connections']:
+            if group['id'] in document.get('drawing_connection_ids', ()):
+                continue
             key = (group['id'] == 0, tuple(sorted(group['left_elements'])),
                    tuple(sorted(group['right_elements'])), group['flag_raw'])
             if key in groups:
@@ -754,6 +813,27 @@ def compile_connection_changes(before, after, *, function_block=False, allow_act
     old, prior_groups, original = parts(before)
     new, current_groups, persisted = parts(after)
     if original != persisted or prior_groups.keys() != current_groups.keys():
+        if allow_active_row_rebuild and not upgraded:
+            branches = _compiler_parallel_leg_layout(before, old, new)
+            if branches is not None:
+                normalized, proof = branches
+                if same_archive_records(normalized, after, function_block=function_block):
+                    return dict(connections=[], added_active_rows=[], compiler_parallel_leg_normalization=proof)
+                changes = compile_connection_changes(normalized, after, function_block=function_block,
+                                                     allow_active_row_rebuild=True)
+                if changes is not None:
+                    return dict(changes, compiler_parallel_leg_normalization=proof)
+            compacted = _compiler_network_compaction(before, old, new,
+                                                       allow_execute_relocation=allow_execute_relocation)
+            if compacted is not None:
+                normalized, proof = compacted
+                if same_archive_records(normalized, after, function_block=function_block):
+                    return dict(connections=[], added_active_rows=[], compiler_network_compaction=proof)
+                changes = compile_connection_changes(normalized, after, function_block=function_block,
+                                                     allow_active_row_rebuild=True,
+                                                     _compacted_branch=proof["row_span_before"] == 5)
+                if changes is not None:
+                    return dict(changes, compiler_network_compaction=proof)
         return None
     if not prior_groups:
         return None
@@ -765,7 +845,8 @@ def compile_connection_changes(before, after, *, function_block=False, allow_act
     parallel_retired = []
     prior_retired = []
     range_retired = []
-    if not recognized_cursors:
+    series_retired = []
+    if not recognized_cursors or editor_common_contact is not None:
         allocated = sorted(connection for connection in current_groups.values() if connection)
         observed_fresh_run = (cursor_before > max(prior_groups.values())
                               and allocated == list(range(cursor_before, cursor_before + len(allocated)))
@@ -788,11 +869,12 @@ def compile_connection_changes(before, after, *, function_block=False, allow_act
         if (allow_active_row_rebuild and not function_block and count > 0
                 and cursor_after == end and allocated == list(range(end - count, end))
                 and old_rows != new_rows):
-            branch_rows = _parallel_auxiliary_rows(new)
+            branch_rows = _parallel_auxiliary_rows(new, include_three=True)
             complete_or_parallel_rows = (new_rows == active_rows
                                          or bool(branch_rows) and new_rows == active_rows - branch_rows)
             if cursor_before == prior_ids[-1] + 3:
-                prior_retired = _parallel_move_retired_ids(prior_ids, cursor_before)
+                three_branches = next(_three_parallel_networks(old), None) is not None
+                prior_retired = _parallel_move_retired_ids(prior_ids, cursor_before, three_branches=three_branches)
                 if prior_retired:
                     rebuilt_after_deletion = bool(branch_rows) and new_rows == active_rows - branch_rows
                 else:
@@ -808,18 +890,89 @@ def compile_connection_changes(before, after, *, function_block=False, allow_act
                         and [current_groups[key] for key in prior_in_order] == allocated):
                     prior_retired = [*holes, cursor_before - 1]
                     rebuilt_after_deletion = True
+            elif (_one_retired_connection(old) and branch_rows and new_rows == active_rows - branch_rows):
+                # MAIN can keep one retired ID and refresh the coil or the
+                # entire cache suffix when adding the third contact.
+                coil_rows = {coil//100 for coil, _ in _three_parallel_networks(new)}
+                adds_coil_row = old_rows < new_rows and len(new_rows - old_rows) == 1 and new_rows - old_rows <= coil_rows
+                if adds_coil_row or _third_branch_shifted_cache(new, coil_rows, old_rows, new_rows):
+                    prior_retired = [cursor_before - 1]
+                    rebuilt_after_deletion = True
+        if (allow_active_row_rebuild and not function_block and count > 0 and _one_retired_connection(old)
+                and cursor_after == cursor_before + 2 * count
+                and allocated == list(range(cursor_after-count, cursor_after)) and old_rows == new_rows):
+            # Removing the third contact keeps the coil's cached row. The
+            # next F7 retires one complete window before the final allocation.
+            branch_rows = _parallel_auxiliary_rows(new)
+            if branch_rows and new_rows == active_rows - branch_rows:
+                prior_retired = [cursor_before - 1]
+                rebuilt_after_deletion = True
         if allow_active_row_rebuild and function_block and count > 0 and not (old_rows or new_rows):
             fb_end = cursor_before + 2 * count
             if cursor_after == fb_end and allocated == list(range(fb_end - count, fb_end)):
                 prior_retired = _parallel_move_retired_ids(prior_ids, cursor_before)
-                rebuilt_after_deletion = bool(prior_retired) and bool(_parallel_auxiliary_rows(new))
+                rebuilt_after_deletion = bool(prior_retired) and bool(_parallel_auxiliary_rows(new, include_three=True))
         # Editor reconstruction joins a fresh branch before removing the old
-        # one. The observed save retains two consecutive holes and two
-        # unused terminal IDs in the fresh allocation.
+        # one. The observed save retains two holes and two unused terminal
+        # IDs in the same fresh allocation window.
         if (editor_parallel_move and retired_connections == 4 and count > 0
-                and cursor_before > max(prior_groups.values()) and allocated[0] == cursor_before):
-            parallel_retired = _parallel_move_retired_ids(allocated, cursor_after)
-        if not (parallel_retired or range_retired or rebuilt_after_deletion
+                and cursor_before > max(prior_groups.values()) and cursor_after == cursor_before + count + 4):
+            three_branches = not function_block and next(_three_parallel_networks(new), None) is not None
+            parallel_retired = _parallel_move_retired_ids(allocated, cursor_after, three_branches=three_branches)
+        if (editor_mixed_move and cursor_before > max(prior_groups.values())
+                and cursor_after == cursor_before + count + retired_connections
+                and old_rows == new_rows and next(_mixed_parallel_networks(new), None) is not None):
+            # Paste and delete retire the source branch's groups and leave
+            # two unused terminal slots. The full archive comparison above
+            # already binds each surviving group to the same endpoints.
+            if not function_block and retired_connections == 4:
+                parallel_retired = _common_move_retired_ids(new, allocated, cursor_after)
+            else:
+                parallel_retired = _mixed_move_retired_ids(allocated, cursor_after, retired_connections)
+        if editor_series_insert and old_rows == new_rows:
+            # One closed-file connection was allocated in the model. The
+            # editor starts its fresh allocation at the original cursor.
+            series_retired = _series_expansion_retired_ids(new, start=cursor_before - 1)
+        if editor_common_contact is not None:
+            start, row, delete = editor_common_contact
+            if delete:
+                if (allocated and allocated[0] == start and cursor_after == start + count + 3
+                        and allocated[-1] == cursor_after - 1 and old_rows == new_rows):
+                    holes = sorted(set(range(start, cursor_after)) - set(allocated))
+                    terminal = next(node for node in new["connections"] if node["id"] == allocated[-1])
+                    if (len(holes) == 3 and holes[1] == holes[0] + 1 and holes[2] == cursor_after - 2
+                            and terminal["right_elements"] == [row * 100 + 1]
+                            and row * 100 + 1 in _parallel_coil_ids(new)):
+                        series_retired = holes
+            elif old_rows == new_rows:
+                series_retired = _common_contact_retired_ids(new, start=start, row=row)
+            if not series_retired:
+                return None
+        if allow_active_row_rebuild and count > 0:
+            serial_before = _series_expansion_retired_ids(old) or _common_contact_retired_ids(old)
+            epochs = 2 if function_block or old_rows == new_rows else 3
+            end = cursor_before + epochs * count
+            if serial_before and cursor_after == end and allocated == list(range(end - count, end)):
+                prior_retired = serial_before
+                rebuilt_after_deletion = True
+            elif (_one_retired_connection(old) and (_compacted_branch or next(_parallel_networks(old), None) is not None)
+                  and cursor_after == end and allocated == list(range(end - count, end))):
+                expected_rows = set() if function_block else active_rows - _parallel_auxiliary_rows(new, include_three=True)
+                if new_rows == expected_rows:
+                    prior_retired = [cursor_before - 1]
+                    rebuilt_after_deletion = True
+            elif (not function_block and old_rows == new_rows and cursor_after == end
+                  and allocated == list(range(end - count, end)) and prior_ids
+                  and cursor_before - prior_ids[0] == count + 4):
+                prior_retired = _common_move_retired_ids(old, prior_ids, cursor_before)
+                rebuilt_after_deletion = bool(prior_retired)
+            elif (function_block and not (old_rows or new_rows) and cursor_after == end
+                    and allocated == list(range(end - count, end)) and prior_ids
+                    and next(_mixed_parallel_networks(old), None) is not None):
+                holes = cursor_before - prior_ids[0] - len(prior_ids)
+                prior_retired = _mixed_move_retired_ids(prior_ids, cursor_before, holes)
+                rebuilt_after_deletion = bool(prior_retired)
+        if not (parallel_retired or range_retired or series_retired or rebuilt_after_deletion
                 or observed_fresh_run and (allow_active_row_rebuild or retired_connections)):
             return None
     added_rows, removed_rows = new_rows - old_rows, old_rows - new_rows
@@ -829,7 +982,7 @@ def compile_connection_changes(before, after, *, function_block=False, allow_act
         if new_rows != active_rows:
             # F7 records the coil row and omits the isolated lower contact.
             # Compiler allocation can separate the join and terminal IDs.
-            branch_rows = _parallel_auxiliary_rows(new)
+            branch_rows = _parallel_auxiliary_rows(new, include_three=not function_block)
             if not allow_active_row_rebuild or new_rows != active_rows - branch_rows:
                 return None
     changed = [{'before': prior, 'after': current_groups[key]} for key, prior in prior_groups.items()
@@ -837,7 +990,7 @@ def compile_connection_changes(before, after, *, function_block=False, allow_act
     if not (changed or upgraded or (allow_active_row_rebuild and (added_rows or removed_rows))):
         return None
     result = dict(connections=changed, added_active_rows=sorted(added_rows))
-    if not recognized_cursors:
+    if not recognized_cursors or editor_common_contact is not None:
         result["connection_cursor"] = dict(before=cursor_before, after=cursor_after,
                                            allocated=len(allocated), retired=retired_connections)
         if rebuilt_after_deletion:
@@ -849,8 +1002,13 @@ def compile_connection_changes(before, after, *, function_block=False, allow_act
         if range_retired:
             result["connection_cursor"]["retired_ids"] = range_retired
             result["connection_cursor"]["trailing_unused_id"] = cursor_after - 1
+        if series_retired:
+            result["connection_cursor"]["retired"] = len(series_retired)
+            result["connection_cursor"]["retired_ids"] = series_retired
     if removed_rows:
         result['removed_active_rows'] = sorted(removed_rows)
+    if new.get("drawing_connection_ids") != old.get("drawing_connection_ids"):
+        result["drawing_connection_ids"] = new.get("drawing_connection_ids", [])
     if upgraded:
         result["inner_archive_upgrade"] = dict(before="6.1", after="6.2")
     return result
@@ -863,13 +1021,14 @@ def _string(value):
 
 
 def _element(kind, row, column, width, height, text, left=0, right=0, ordinal=0, *,
-             extension_flag=0, vertical=False):
+             extension_flag=0, vertical=False, instruction_kind=None):
     identity = row * 100 + column
     return (
         ladder.ELEMENT_FIELDS.pack(identity, kind, 0, column, row, ordinal, identity,
                                    0, int(vertical), 0, left, right)
         + struct.pack("<H", width) + _string(text)
-        + struct.pack("<5I", kind, height, UNASSIGNED, extension_flag, kind if kind in (14, 15, 17) else 9999)
+        + struct.pack("<5I", kind if instruction_kind is None else instruction_kind,
+                      height, UNASSIGNED, extension_flag, kind if kind in (14, 15, 17) else 9999)
     )
 
 
@@ -1139,11 +1298,11 @@ def set_call_target(raw, request):
     return candidate, verify_call_target(before, after, request)
 
 
-def _matches_element_records(nodes, records):
+def _matches_element_records(nodes, records, *, verify_mapping=True):
     observed = [ladder.element_record(ladder.Reader(raw, 0, len(raw)), standalone_62=True) for raw in records]
     keys = ("prefix_fields_raw", "tail_fields_raw", "layout_u16_raw", "text", "block")
     return ([tuple(n.get(key) for key in keys) for n in nodes] == [tuple(n.get(key) for key in keys) for n in observed]
-            and all(n["mapping_value_raw"] == UNASSIGNED for n in nodes))
+            and (not verify_mapping or all(n["mapping_value_raw"] == UNASSIGNED for n in nodes)))
 
 
 def _call_tail_row(document, *, allow_embedded=False):
@@ -1266,19 +1425,32 @@ def _insert_network_tail_row(document):
         return _header_only(document, ordinal)["row_raw"] + 3
     members = sorted((node for node in document["elements"] if node["network_marker_ordinal"] == ordinal),
                      key=lambda node: (node["row_raw"], node["column_raw"]))
-    if len(members) == 4 and parallel_network_intent(document, ordinal) is not None:
-        return row + 5
+    if len(members) in (4, 6):
+        parallel = parallel_network_intent(document, ordinal, allow_three=True)
+        if parallel is not None:
+            return row + 2 * len(parallel["parallel_contacts"]) + 1
     if [node["kind_raw"] for node in members] == [11, 0, 5] and document["program_name"] is None:
         return _call_tail_row(document, allow_embedded=True)
-    require(len(members) == 3 and members[1]["kind_raw"] == 0 and members[2]["kind_raw"] in (6, 15, 17),
-            "Expected a final empty network or an observed single-contact coil, CALL or EXECUTE network.")
+    mc = (len(members) == 3 and members[2]["kind_raw"] == 14 and document["program_name"] is None
+          and members[2].get("block", {}).get("name") in MC_LAYOUTS)
+    require(len(members) == 3 and ((mc and members[1]["kind_raw"] in CONTACT_KINDS.values())
+            or (members[1]["kind_raw"] == 0 and members[2]["kind_raw"] in (6, 15, 17))),
+            "Expected a final empty network or an observed single-contact coil, MC, CALL or EXECUTE network.")
     _network_header(tail, members)
     _, contact, terminal = members
     contact_width = contact["layout_u16_raw"]
     middle, end = contact["right_connection"], terminal["right_connection"]
     kind = terminal["kind_raw"]
     layout_width, height = terminal["layout_u16_raw"], terminal["tail_fields_raw"][1]
-    if kind == 15:
+    if mc:
+        block = terminal["block"]
+        name = block["name"]
+        expected_dimensions = MC_LAYOUTS[name][:2]
+        pins = {pin["name"]: pin["actual"] for pin in block["pins"]}
+        require(pins.keys() == set(MC_LAYOUTS[name][3] + MC_LAYOUTS[name][4])
+                and _matches_element_records([terminal], [_mc_record(name, pins, row + 1, 1, middle, end)]),
+                "Unsupported final MC block layout.")
+    elif kind == 15:
         block = terminal.get("block", {})
         expected_dimensions = ladder.PROJECT_CALL_LAYOUTS_62.get((block.get("input_count"), block.get("output_count")))
     elif kind == 6:
@@ -1291,12 +1463,12 @@ def _insert_network_tail_row(document):
             "The final LD network has unsupported drawing dimensions or connections.")
     rung_row = row + 1
     identity = rung_row * 100 + contact_width
-    expected = _element(0, rung_row, 0, contact_width, 2, contact["text"], right=middle)
+    expected = _element(contact["kind_raw"], rung_row, 0, contact_width, 2, contact["text"], right=middle)
     require(_matches_element_records((contact,), (expected,))
             and terminal["prefix_fields_raw"] == [identity, kind, 0, contact_width, rung_row, 0, identity,
                                                    0, 0, 0, middle, end]
             and terminal["tail_fields_raw"] == [kind, height, UNASSIGNED, int(kind == 15),
-                                                 kind if kind in (15, 17) else 9999]
+                                                 kind if kind in (14, 15, 17) else 9999]
             and terminal["mapping_value_raw"] == UNASSIGNED,
             "The final LD network differs from the observed contact and terminal records.")
     groups = {group["id"]: group for group in document["connections"]}
@@ -1325,7 +1497,7 @@ def _insert_network_model(document, request, *, span=3):
     require(not any(node["row_raw"] < row < node["row_raw"] + node["tail_fields_raw"][1] for node in nodes),
             "An earlier LD element crosses the insertion row.")
     identities, changes = {}, {}
-    vertical_coils = {coil for coil, _ in _parallel_networks(document)} if suffix else set()
+    vertical_coils = _parallel_coil_ids(document) if suffix else set()
     for node in nodes:
         identity = node["id"]
         if node["row_raw"] < row or not suffix:
@@ -1436,15 +1608,81 @@ def _rung_cursor(document, count):
     require(groups and groups[0]["id"] == 0 and not groups[0]["right_elements"] and groups[0]["flag_raw"] == 0
             and cursor <= UNASSIGNED - count,
             "Unsupported left rail or connection allocation for the selected LD program.")
-    require(_observed_connection_cursor(document),
+    require(_observed_connection_cursor(document) or _series_expansion_retired_ids(document)
+            or _common_contact_retired_ids(document),
             "Unsupported left rail or connection allocation for the selected LD program.")
     return groups, cursor
 
 
 def _observed_connection_cursor(document):
-    highest = max(group["id"] for group in document["connections"])
+    terminal = max(document["connections"], key=lambda group: group["id"])
+    highest = terminal["id"]
     cursor = document["next_connection_raw"]
-    return cursor == highest + 1 or (cursor == highest + 2 and _parallel_terminal_branch_row(document, highest) is not None)
+    if cursor == highest + 1:
+        return True
+    if cursor != highest + 2:
+        return False
+    if _parallel_terminal_branch_row(document, highest) is not None:
+        return True
+    # After editing an existing branch, AutoShop can save an ordered allocation
+    # window with one retired ID and place the join before other rung groups.
+    return (len(terminal["right_elements"]) == 1 and _one_retired_connection(document)
+            and terminal["right_elements"][0] in _parallel_coil_ids(document))
+
+
+def _series_expansion_retired_ids(document, *, start=None):
+    """Recognize AutoShop's fresh allocation after expanding an inserted column."""
+    cursor = document["next_connection_raw"]
+    groups = {group["id"]: group for group in document["connections"]}
+    allocated = groups.keys() - {0}
+    if not allocated or max(allocated) != cursor - 2:
+        return []
+    nodes = {node["id"]: node for node in document["elements"]}
+    for node in nodes.values():
+        comparison = ((node.get("block") or {}).get("name") in ladder.COMPARISON_CONTACTS
+                      and node["left_connection"] != 0 and node["column_raw"] > 0)
+        wide_contact = (document["program_name"] is not None and node["kind_raw"] in (0, 1)
+                        and node["layout_u16_raw"] == 2 and node["tail_fields_raw"] == [node["kind_raw"], 2, UNASSIGNED, 0, 9999]
+                        and 13 < len(node["text"]) <= 30 and SYMBOL.fullmatch(node["text"]))
+        if not (comparison or wide_contact):
+            continue
+        tail = [node["right_connection"]]
+        current = node
+        while (0 < current["layout_u16_raw"] < 12 - current["column_raw"]
+               and current["right_connection"] in groups):
+            group = groups[current["right_connection"]]
+            if group["right_elements"] != [current["id"]] or len(group["left_elements"]) != 1:
+                break
+            following = nodes[group["left_elements"][0]]
+            if (following["row_raw"] != current["row_raw"]
+                    or following["column_raw"] != current["column_raw"] + current["layout_u16_raw"]):
+                break
+            tail.append(following["right_connection"])
+            current = following
+            if current["kind_raw"] == 6:
+                break
+            if (current["kind_raw"] not in CONTACT_KINDS.values()
+                    and (current.get("block") or {}).get("name") not in ladder.COMPARISON_CONTACTS):
+                break
+        terminal = groups.get(tail[-1])
+        if (current["kind_raw"] != 6 or terminal is None or terminal["left_elements"]
+                or terminal["right_elements"] != [current["id"]]):
+            continue
+        count = len(tail)
+        epoch = cursor - len(allocated) - 2 * count
+        if epoch < 1 or (start is not None and epoch != start) or min(allocated) < epoch:
+            continue
+        final = cursor - count - 1
+        if (set(tail) == set(range(final, cursor - 1))
+                and not allocated.intersection(range(final - count, final))):
+            return sorted(set(range(epoch, cursor)) - allocated)
+    return []
+
+
+def _one_retired_connection(document):
+    cursor = document["next_connection_raw"]
+    allocated = sorted(group["id"] for group in document["connections"] if group["id"])
+    return bool(allocated) and allocated == list(range(cursor-len(allocated)-1, cursor-1))
 
 
 def _parallel_terminal_branch_row(document, terminal):
@@ -1476,7 +1714,7 @@ def _parallel_branch_row(coil, nodes, groups):
     end = groups.get(right)
     if (join is not None and join["left_elements"] == [coil["id"]] and join["flag_raw"] == 0
             and end == dict(id=right, left_elements=[], right_elements=[coil["id"]], flag_raw=0)
-            and _both_contacts_feed((top, bottom), join)
+            and _contacts_feed((top, bottom), join)
             and _matches_element_records((top, coil, bottom), (
                 _element(top["kind_raw"], row, 0, 1, 2, top["text"], right=left),
                 _element(6, row, 1, 1, 2, coil["text"], left, right, vertical=True),
@@ -1495,14 +1733,196 @@ def _parallel_networks(document):
                 yield coil["id"], row
 
 
-def _parallel_auxiliary_rows(document):
+def _three_parallel_networks(document):
+    """Identify the observed three-contact topology and its lower drawing rows."""
+    nodes = {node["id"]: node for node in document["elements"]}
+    groups = {group["id"]: group for group in document["connections"]}
+    rail = groups.get(0)
+    if rail is None or rail["flag_raw"] or rail["right_elements"]:
+        return
+    for network in document["networks"]:
+        row = network["row_raw"] + 1
+        contacts = [nodes.get((row + offset) * 100) for offset in (0, 2, 4)]
+        coil = nodes.get(row * 100 + 1)
+        continuation = nodes.get((row + 2) * 100 + 1)
+        if coil is None or coil["kind_raw"] != 6 or continuation is None:
+            continue
+        left, right = coil["left_connection"], coil["right_connection"]
+        join = groups.get(left)
+        if (not left or not right or left == right or join is None or join["flag_raw"]
+                or join["left_elements"] != [coil["id"]]
+                or not _contacts_feed(contacts, join)
+                or groups.get(right) != dict(id=right, left_elements=[], right_elements=[coil["id"]], flag_raw=0)):
+            continue
+        members = [*contacts, coil, continuation]
+        if (any(node["network_marker_ordinal"] != network["marker_ordinal"] for node in members)
+                or network["non_comment_element_count"] != len(members)
+                or any(node["id"] not in rail["left_elements"] for node in contacts)):
+            continue
+        records = _three_parallel_coil_records(row, [(node["kind_raw"], node["text"]) for node in contacts],
+                                               coil["text"], left, right)
+        if _matches_element_records((contacts[0], coil, contacts[1], continuation, contacts[2]), records):
+            yield coil["id"], (row + 2, row + 4)
+
+
+def _parallel_coil_ids(document):
+    return {coil for coil, _ in _parallel_networks(document)} | {coil for coil, _ in _three_parallel_networks(document)}
+
+
+def _parallel_common_rungs(document):
+    """Recognize a two- or three-contact merge feeding one common contact and a coil."""
+    nodes = {node["id"]: node for node in document["elements"]}
+    groups = {group["id"]: group for group in document["connections"]}
+    rail = groups.get(0)
+    if not rail or rail["flag_raw"] or rail["right_elements"]:
+        return
+    for network in document["networks"]:
+        count = network["non_comment_element_count"]
+        if count not in (4, 6):
+            continue
+        row, number = network["row_raw"] + 1, network["marker_ordinal"]
+        common, coil = (nodes.get(row * 100 + column) for column in (1, 2))
+        if common is None or coil is None or common["kind_raw"] not in (0, 1) or coil["kind_raw"] != 6:
+            continue
+        join, serial, end = common["left_connection"], common["right_connection"], coil["right_connection"]
+        if (not all((join, serial, end)) or len({join, serial, end}) != 3
+                or join not in groups or groups[join]["left_elements"] != [common["id"]] or groups[join]["flag_raw"]
+                or groups.get(serial) != dict(id=serial, left_elements=[coil["id"]],
+                                               right_elements=[common["id"]], flag_raw=0)
+                or groups.get(end) != dict(id=end, left_elements=[], right_elements=[coil["id"]], flag_raw=0)):
+            continue
+        contacts = [nodes.get((row + offset) * 100) for offset in ((0, 2) if count == 4 else (0, 2, 4))]
+        if not _contacts_feed(contacts, groups[join]) or any(node["id"] not in rail["left_elements"] for node in contacts):
+            continue
+        members = [*contacts, common, coil]
+        records = [_element(node["kind_raw"], node["row_raw"], 0, 1, 2, node["text"], right=join)
+                   for node in contacts]
+        if count == 6:
+            continuation = nodes.get((row + 2) * 100 + 1)
+            if continuation is None:
+                continue
+            members.append(continuation)
+        records.extend((_element(common["kind_raw"], row, 1, 1, 2, common["text"], join, serial, vertical=True),
+                        _element(6, row, 2, 1, 2, coil["text"], serial, end)))
+        if count == 6:
+            records.append(_element(8, row + 2, 1, 1, 2, ""))
+        if (all(node["network_marker_ordinal"] == number for node in members)
+                and len(common["text"]) <= 13 and SYMBOL.fullmatch(common["text"])
+                and _matches_element_records(members, records)):
+            yield common, coil, contacts
+
+
+def _common_contact_retired_ids(document, *, start=None, row=None):
+    cursor = document["next_connection_raw"]
+    allocated = {group["id"] for group in document["connections"]} - {0}
+    if not allocated or max(allocated) != cursor - 2:
+        return []
+    epoch = cursor - len(allocated) - 3
+    if epoch <= 0 or min(allocated) != epoch or (start is not None and start != epoch):
+        return []
+    holes = sorted(set(range(epoch, cursor)) - allocated)
+    if len(holes) != 3 or holes[1:] != [cursor - 4, cursor - 1]:
+        return []
+    if any((row is None or common["row_raw"] == row)
+           and common["right_connection"] == cursor - 3 and coil["right_connection"] == cursor - 2
+           for common, coil, _ in _parallel_common_rungs(document)):
+        return holes
+    return []
+
+
+def _parallel_leg_networks(document):
+    """Identify the two-cell branches of an observed ordinary coil rung."""
+    nodes = {node["id"]: node for node in document["elements"]}
+    groups = {group["id"]: group for group in document["connections"]}
+    rail = groups.get(0)
+    if not rail or rail["flag_raw"] or rail["right_elements"]:
+        return
+    for network in document["networks"]:
+        count = network["non_comment_element_count"]
+        if count not in (5, 8):
+            continue
+        row, number = network["row_raw"] + 1, network["marker_ordinal"]
+        coil = nodes.get(row * 100 + 2)
+        if coil is None or coil["kind_raw"] != 6 or coil["network_marker_ordinal"] != number:
+            continue
+        join, terminal = coil["left_connection"], coil["right_connection"]
+        if (not join or not terminal or join == terminal or join not in groups
+                or groups.get(terminal) != dict(id=terminal, left_elements=[], right_elements=[coil["id"]], flag_raw=0)
+                or not _matches_element_records([coil], [_element(6, row, 2, 1, 2, coil["text"], join, terminal,
+                                                                 vertical=True)])):
+            continue
+        branches = []
+        for offset in ((0, 2) if count == 5 else (0, 2, 4)):
+            first, second = (nodes.get((row + offset) * 100 + column) for column in (0, 1))
+            if first is None or second is None:
+                break
+            link = first["right_connection"]
+            pair = (first, second)
+            if (not link or link in (join, terminal) or first["id"] not in rail["left_elements"]
+                    or groups.get(link) != dict(id=link, left_elements=[second["id"]],
+                                                right_elements=[first["id"]], flag_raw=0)
+                    or any(node["network_marker_ordinal"] != number
+                           or node["kind_raw"] not in (*CONTACT_KINDS.values(), 7)
+                           or (node["text"] != "" if node["kind_raw"] == 7 else
+                               len(node["text"]) > 13 or not SYMBOL.fullmatch(node["text"])) for node in pair)
+                    or sum(node["kind_raw"] == 7 for node in pair) > 1
+                    or not _matches_element_records(pair, (_element(first["kind_raw"], row + offset, 0, 1, 2,
+                                                                    first["text"], right=link),
+                                                           _element(second["kind_raw"], row + offset, 1, 1, 2,
+                                                                    second["text"], link, join)))):
+                break
+            branches.append(pair)
+        else:
+            if (groups[join]["left_elements"] != [coil["id"]] or groups[join]["flag_raw"]
+                    or sorted(groups[join]["right_elements"]) != [pair[1]["id"] for pair in branches]
+                    or sum(all(node["kind_raw"] != 7 for node in pair) for pair in branches) > 1):
+                continue
+            if count == 8:
+                continuation = nodes.get((row + 2) * 100 + 2)
+                if (continuation is None or continuation["network_marker_ordinal"] != number
+                        or not _matches_element_records([continuation], [_element(8, row + 2, 2, 1, 2, "")])):
+                    continue
+            yield coil, branches
+
+
+def _parallel_auxiliary_rows(document, *, include_three=False):
     row_counts = defaultdict(int)
     for node in document["elements"]:
         row_counts[node["row_raw"]] += 1
-    return {row for _, row in _parallel_networks(document) if row_counts[row] == 1}
+    rows = {row for _, row in _parallel_networks(document) if row_counts[row] == 1}
+    if include_three:
+        rows.update(row for _, branches in _three_parallel_networks(document) for row in branches)
+    rows.update(node["row_raw"] for _, _, contacts in _parallel_common_rungs(document) for node in contacts[1:])
+    rows.update(pair[0]["row_raw"] for _, branches in _parallel_leg_networks(document) for pair in branches[1:])
+    return rows
 
 
-def _both_contacts_feed(contacts, group):
+def _mixed_parallel_networks(document):
+    for common, _, contacts in _parallel_common_rungs(document):
+        yield common["network_marker_ordinal"], len(contacts)
+    for coil, branches in _parallel_leg_networks(document):
+        yield coil["network_marker_ordinal"], len(branches)
+
+
+def mixed_parallel_members(document, number):
+    branches = dict(_mixed_parallel_networks(document)).get(number)
+    if branches is None:
+        return None
+    members = sorted((node for node in document["elements"]
+                      if node["network_marker_ordinal"] == number and node["kind_raw"] != 11),
+                     key=lambda node: node["id"])
+    return branches, members
+
+
+def _third_branch_shifted_cache(document, coil_rows, before, after):
+    markers = {network["row_raw"] for network in document["networks"]}
+    return before != after and any(
+        before == {row - 2 if row >= cut else row for row in after}
+        for cut in (row + 6 for row in coil_rows) if cut in markers
+    )
+
+
+def _contacts_feed(contacts, group):
     return (all(node is not None and node["kind_raw"] in CONTACT_KINDS.values()
                 and node["layout_u16_raw"] == 1 and node["left_connection"] == 0
                 and node["right_connection"] == group["id"] for node in contacts)
@@ -1546,6 +1966,646 @@ def _coil_delta(document, request):
     return row, ids, records, groups
 
 
+def _timer_actual(instruction, pin, value):
+    require(pin in TIMER_OPERANDS and type(value) is str and TIMER_OPERANDS[pin].fullmatch(value),
+            f"Unsupported {instruction} operand for {pin}. PT accepts K or D, R and Q accept M, and ET accepts D.")
+
+
+def _timer_request(value, fields, legacy, general):
+    op = value.get("op") if type(value) is dict else None
+    if op == legacy and set(value) == fields:
+        return "TONR"
+    require(op == general and set(value) == fields | {"instruction"},
+            f"Invalid fields for {legacy} or {general}. The latter requires an explicit instruction.")
+    instruction = value["instruction"]
+    require(type(instruction) is str and instruction in TIMER_INSTRUCTIONS,
+            "Expected a supported timer instruction: TPR, TONR, TOFR or TACR.")
+    return instruction
+
+
+def timer_insert_intent(value):
+    instruction = _timer_request(value, {"op", "network", "contact", "pins"}, "insert_tonr_rung", "insert_timer_rung")
+    require(type(value["network"]) is int and 1 <= value["network"] <= ladder.MAX_RECORDS,
+            "Expected one existing network ordinal.")
+    require(type(value["contact"]) is str and TIMER_OPERANDS["R"].fullmatch(value["contact"]),
+            f"{instruction} requires an M contact operand.")
+    pins = value["pins"]
+    require(type(pins) is dict and pins.keys() == TIMER_OPERANDS.keys(), "Supply PT, R, Q and ET explicitly.")
+    for pin, _ in TIMER_PINS:
+        _timer_actual(instruction, pin, pins[pin])
+    return value
+
+
+def timer_command(pins, instruction="TONR"):
+    return instruction + " " + " ".join(pins[pin] for pin, _ in TIMER_PINS)
+
+
+tonr_command = timer_command
+
+
+def _timer_record(row, column, pins, left, right, instruction="TONR"):
+    actuals = [pins[pin] for pin, _ in TIMER_PINS]
+    descriptors = [f"{pin}|1|{direction}" for pin, direction in TIMER_PINS]
+    return (_element(14, row, column, 4, 6, timer_command(pins, instruction), left, right)
+            + _string("0.02") + _string("IN") + struct.pack("<3H", 2, 2, 9)
+            + b"".join(map(_string, [instruction, *actuals, *descriptors])))
+
+
+_tonr_record = _timer_record
+
+
+def _timer_rung(document, request):
+    row, ids, groups = _empty_rung(document, request["network"], height=6)
+    records = _timer_rung_records(row, request, document["next_connection_raw"])
+    return row, ids, records, groups
+
+
+def _timer_rung_records(row, request, join):
+    return (_element(0, row, 0, 1, 2, request["contact"], right=join),
+            _timer_record(row, 1, request["pins"], join, join + 1, request.get("instruction", "TONR")))
+
+
+def timer_readback(document, report, *, live=False):
+    timer = report["timer"]
+    instruction = timer.get("instruction", "TONR")
+    node = next((node for node in document["elements"] if node["id"] == timer["id"]
+                 and node["network_marker_ordinal"] == report["ordinal"]), None)
+    require(node is not None, f"The planned {instruction} cell is missing from readback.")
+    record = _timer_record(timer["row_raw"], timer["column_raw"], timer["pins"],
+                           node["left_connection"], node["right_connection"], instruction)
+    require(_matches_element_records([node], [record], verify_mapping=not live),
+            f"The {instruction} position, instruction record or operands differ from the approved values.")
+    result = dict(report, timer=dict(timer, block=node["block"]))
+    if "contact" in report:
+        source = report["contact"]
+        contact = next((node for node in document["elements"] if node["id"] == source["id"]), None)
+        require(contact is not None and contact["network_marker_ordinal"] == report["ordinal"]
+                and contact["text"] == source["operand"] and contact["kind_raw"] == 0
+                and contact["left_connection"] == 0 and contact["right_connection"] == node["left_connection"] != 0,
+                f"The selected contact does not drive the {instruction} input.")
+        result["connection"] = node["left_connection"]
+    return result
+
+
+tonr_readback = timer_readback
+
+
+def verify_insert_timer(before, after, request):
+    number = request["network"]
+    geometry = execute_insert_geometry(before, number)
+    if geometry[2]:
+        model = _expanded_timer_model(before, request, geometry, allow_execute_relocation=True)
+        return _verify_rung_insertion(before, after, model)
+    row, ids, records, groups = _timer_rung(before, request)
+    _verify_rung(before, after, number, ids, records, groups)
+    return timer_readback(after, _timer_rung_report(before, request, row, ids))
+
+
+verify_insert_tonr = verify_insert_timer
+
+
+def _timer_entry(request, row, column, identity, pins):
+    timer = dict(id=identity, row_raw=row, column_raw=column, pins=pins)
+    if "instruction" in request:
+        timer["instruction"] = request["instruction"]
+    return timer
+
+
+def _timer_rung_report(before, request, row, ids):
+    number = request["network"]
+    return dict(operation=request["op"], ordinal=number, row_raw=row, title=before["networks"][number - 1]["title"],
+                contact=dict(id=ids[0], operand=request["contact"]),
+                timer=_timer_entry(request, row, 1, ids[1], request["pins"]))
+
+
+def insert_timer_rung(raw, request, *, fb=False, allow_execute_relocation=False):
+    request = timer_insert_intent(request)
+    if not fb:
+        require(is_archive_62(raw), "Timer insertion requires a standalone 6.2 LD archive.")
+    before = execute_insert_document(raw, fb=fb)
+    geometry = execute_insert_geometry(before, request["network"])
+    if geometry[2]:
+        model = _expanded_timer_model(before, request, geometry, allow_execute_relocation=allow_execute_relocation)
+        nodes, identities, inserted, connections, networks, auxiliary, _ = model
+        candidate = _write_relocated_rung(raw, before, nodes, identities, inserted, connections, networks, auxiliary)
+    else:
+        _, ids, records, groups = _timer_rung(before, request)
+        candidate = _write_rung(raw, before, ids, records, groups)
+    require(len(candidate) <= MAX_NATIVE_SIZE, "Timer candidate exceeds the native archive size limit.")
+    return candidate, verify_insert_timer(before, execute_insert_document(candidate, fb=fb), request)
+
+
+insert_tonr_rung = insert_timer_rung
+
+
+def timer_pin_intent(value):
+    instruction = _timer_request(value, {"op", "network", "element_id", "pin", "expected", "value"},
+                                 "set_tonr_pin", "set_timer_pin")
+    _validate_anchor(value)
+    pin = value["pin"]
+    require(type(pin) is str and pin in TIMER_OPERANDS, "Expected a named timer pin.")
+    for field in ("expected", "value"):
+        _timer_actual(instruction, pin, value[field])
+    require(value["expected"] != value["value"], "Timer pin change requires a different operand.")
+    return value
+
+
+def _timer_pin_before(document, request):
+    node, anchor = _anchored_node(document, request)
+    block = node.get("block", {})
+    instruction = request.get("instruction", "TONR")
+    require(node["kind_raw"] == 14 and block.get("name") == instruction,
+            f"Expected one {instruction} block at {anchor}.")
+    pins = {pin["name"]:pin["actual"] for pin in block["pins"]}
+    require(pins.keys() == TIMER_OPERANDS.keys(), f"The selected {instruction} does not have the observed pin set.")
+    for pin, actual in pins.items():
+        _timer_actual(instruction, pin, actual)
+    record = _timer_record(node["row_raw"], node["column_raw"], pins, node["left_connection"],
+                           node["right_connection"], instruction)
+    require(_matches_element_records([node], [record]), f"Unobserved {instruction} block layout or mapping at {anchor}.")
+    require(pins[request["pin"]] == request["expected"], f"Original {instruction} pin operand differs at {anchor}.")
+    index = next(i for i, (name, _) in enumerate(TIMER_PINS) if name == request["pin"])
+    changed_pins = dict(pins, **{request["pin"]:request["value"]})
+    return node, index, changed_pins
+
+
+def verify_timer_pin(before, after, request):
+    node, index, pins = _timer_pin_before(before, request)
+    definitions = list(node["block"]["pins"])
+    definitions[index] = dict(definitions[index], actual=request["value"])
+    changed = dict(node, text=timer_command(pins, request.get("instruction", "TONR")),
+                   block=dict(node["block"], pins=definitions))
+    _verify_element_replacement(before, after, node, changed)
+    return timer_readback(after, dict(operation=request["op"], ordinal=request["network"], pin=request["pin"],
+                                    pin_index=index, previous=request["expected"], current=request["value"],
+                                    pin_values_before=[pin["actual"] for pin in node["block"]["pins"]],
+                                    timer=_timer_entry(request, node["row_raw"], node["column_raw"], node["id"], pins)))
+
+
+verify_tonr_pin = verify_timer_pin
+
+
+def set_timer_pin(raw, request, *, fb=False):
+    request = timer_pin_intent(request)
+    if not fb:
+        require(is_archive_62(raw), "Timer pin edit requires a standalone 6.2 LD archive.")
+    before = execute_insert_document(raw, fb=fb)
+    node, index, pins = _timer_pin_before(before, request)
+    command = timer_command(pins, request.get("instruction", "TONR"))
+    candidate = _replace_block_pin_storage(raw, node, index, command, request, instance=False)
+    require(len(candidate) <= MAX_NATIVE_SIZE, "Timer candidate exceeds the native archive size limit.")
+    return candidate, verify_timer_pin(before, execute_insert_document(candidate, fb=fb), request)
+
+
+set_tonr_pin = set_timer_pin
+
+
+def _word_operand_names(instruction):
+    require(type(instruction) is str and instruction in ladder.WORD_INSTRUCTION_LAYOUTS_62,
+            "Expected a supported word instruction: " + ", ".join(ladder.WORD_INSTRUCTION_LAYOUTS_62) + ".")
+    _, _, counts, _ = ladder.WORD_INSTRUCTION_LAYOUTS_62[instruction]
+    return {(1, 1): ("source", "destination"), (1, 0): ("target",),
+            (2, 1): ("left", "right", "destination")}[counts]
+
+
+def _word_value(name, value):
+    require(type(value) is str and (COMPARISON_OPERAND.fullmatch(value) if name in ("source", "left", "right")
+                                    else TIMER_OPERANDS["ET"].fullmatch(value)),
+            f"Unsupported word operand for {name}. Use a D register, or a K constant for an input.")
+
+
+def word_rung_intent(value):
+    fields = {"op", "network", "instruction", "contact", "operands"}
+    require(type(value) is dict and fields <= value.keys() <= fields | {"contact_type", "comparison"}
+            and value["op"] == "insert_word_rung",
+            "Expected an instruction, network, contact and named operands for insert_word_rung.")
+    names = _word_operand_names(value["instruction"])
+    require(type(value["network"]) is int and 1 <= value["network"] <= ladder.MAX_RECORDS,
+            "Expected one existing network ordinal.")
+    require(type(value["contact"]) is str and TIMER_OPERANDS["R"].fullmatch(value["contact"]),
+            "A word rung requires an M contact operand.")
+    contact_type = value.get("contact_type", "normally_open")
+    require(type(contact_type) is str and contact_type in CONTACT_KINDS, "Expected a known word-rung contact type.")
+    if "comparison" in value:
+        comparison = value["comparison"]
+        require(type(comparison) is dict and comparison.keys() == {"instruction", "left", "right"}
+                and type(comparison["instruction"]) is str and comparison["instruction"] in ladder.COMPARISON_CONTACTS,
+                "Expected a comparison with an LD or LDD instruction and two operands.")
+        _comparison_values((comparison["left"], comparison["right"]))
+    operands = value["operands"]
+    require(type(operands) is dict and operands.keys() == set(names),
+            "Expected word operands named " + ", ".join(names) + ".")
+    for name in names:
+        _word_value(name, operands[name])
+    return value
+
+
+def word_operand_intent(value):
+    fields = {"op", "network", "element_id", "instruction", "operand", "expected", "value"}
+    require(type(value) is dict and set(value) == fields and value["op"] == "set_word_operand",
+            "Expected an anchored word instruction, operand and exact old and new values.")
+    _validate_anchor(value)
+    name = value["operand"]
+    require(name in _word_operand_names(value["instruction"]), "Unknown named operand for the word instruction.")
+    for field in ("expected", "value"):
+        _word_value(name, value[field])
+    require(value["expected"] != value["value"], "Word operand change requires a different value.")
+    return value
+
+
+# Ordinary LD 6.2 library records have no project FB instance field.
+MC_RUNG_PROFILE = "ld-62-insert-mc-rung-v1"
+MC_LAYOUTS = {
+    "MC_Power": (5, 10, "Enable", ("Axis",), ("Status", "Busy", "Error", "ErrorID")),
+    "MC_ReadActualPosition": (6, 10, "Enable", ("Axis",), ("Valid", "Busy", "Position", "Error", "ErrorID")),
+    "MC_MoveAbsolute": (5, 14, "Execute",
+                        ("Axis", "Position", "Velocity", "Acceleration", "Deceleration", "CurveType", "Direction"),
+                        ("Done", "Busy", "CommandAborted", "Error", "ErrorID")),
+}
+
+
+def mc_rung_intent(value):
+    required = {"op", "network", "instruction", "contact", "pins"}
+    require(type(value) is dict and required <= value.keys() <= required | {"contact_type"}
+            and value["op"] == "insert_mc_rung" and type(value["instruction"]) is str
+            and value["instruction"] in MC_LAYOUTS, "Expected insert_mc_rung with a supported MC instruction.")
+    require(type(value["network"]) is int and 1 <= value["network"] <= ladder.MAX_RECORDS,
+            "Expected one existing network ordinal.")
+    contact_type = value.get("contact_type", "normally_open")
+    require(type(contact_type) is str and contact_type in CONTACT_KINDS, "Unknown MC contact type.")
+    _, _, _, inputs, outputs = MC_LAYOUTS[value["instruction"]]
+    pins = value["pins"]
+    require(type(pins) is dict and pins.keys() == set(inputs + outputs),
+            "Expected explicit MC pins named " + ", ".join(inputs + outputs) + ".")
+    identifier = r"[^\W\d]\w*(?:\.[^\W\d]\w*)*"
+    for name, operand in [("contact", value["contact"]), *pins.items()]:
+        require(type(operand) is str and len(operand) <= 127
+                and (re.fullmatch(identifier, operand) or ((name in outputs or name == "Direction") and operand == "-")
+                     or (name in inputs[1:] and re.fullmatch(r"[EK]-?[0-9]+(?:\.[0-9]+)?", operand))),
+                "Invalid MC operand for " + name + ".")
+    return value
+
+
+def _mc_record(instruction, pins, row, column, left, right, *, vertical=False):
+    width, height, label, inputs, outputs = MC_LAYOUTS[instruction]
+    display = [instruction, *(pins[name] for name in inputs + outputs)]
+    fields = display + [f"{name}|1|{direction}" for direction, group in enumerate((inputs, outputs)) for name in group]
+    return (_element(14, row, column, width, height, " ".join(display), left, right, vertical=vertical)
+            + _string("0.02") + _string(label) + struct.pack("<3H", len(inputs), len(outputs), len(fields))
+            + b"".join(map(_string, fields)))
+
+
+def _mc_rung_model(before, request):
+    mc_rung_intent(request)
+    name, number = request["instruction"], request["network"]
+    row, cut, shift = execute_insert_geometry(before, number, height=MC_LAYOUTS[name][1])
+    require(not shift or not any(pos[0] >= cut for pos in execute_locations(before).values()),
+            "MC insertion would move an EXECUTE registration. Select a later empty network.")
+    _, cursor = _rung_cursor(before, 2)
+    contact = dict(id=row * 100, operand=request["contact"], type=request.get("contact_type", "normally_open"))
+    inserted = {
+        contact["id"]: _element(CONTACT_KINDS[contact["type"]], row, 0, 1, 2, contact["operand"], right=cursor),
+        contact["id"] + 1: _mc_record(name, request["pins"], row, 1, cursor, cursor + 1),
+    }
+    report = dict(operation=request["op"], ordinal=number, title=before["networks"][number - 1]["title"],
+                  row_raw=row, contact=contact, instruction=name, pins=request["pins"])
+    return _relocated_serial_rung(before, cut, shift, cursor, inserted, report)
+
+
+def verify_mc_rung(before, after, request):
+    return _verify_rung_insertion(before, after, _mc_rung_model(before, request))
+
+
+def insert_mc_rung(raw, request):
+    before = _project_call_graph(raw, False)
+    model = _mc_rung_model(before, request)
+    candidate = _write_relocated_rung(raw, before, *model[:-1])
+    require(len(candidate) <= MAX_NATIVE_SIZE, "MC candidate exceeds the native archive size limit.")
+    return candidate, _verify_rung_insertion(before, _project_call_graph(candidate, False), model)
+
+
+def word_command(word):
+    instruction = word["instruction"]
+    return " ".join([instruction, *(word["operands"][name] for name in _word_operand_names(instruction))])
+
+
+def _word_record(word, left, right):
+    instruction = word["instruction"]
+    names = _word_operand_names(instruction)
+    width, height, counts, descriptors = ladder.WORD_INSTRUCTION_LAYOUTS_62[instruction]
+    fields = [instruction, *(word["operands"][name] for name in names), *descriptors]
+    kind, _, _, extension, _ = ladder.word_instruction_tail_62(height)
+    return (_element(14, word["row_raw"], word["column_raw"], width, height, word_command(word), left, right,
+                     extension_flag=extension, instruction_kind=kind)
+            + _string("0.02") + _string("En") + struct.pack("<3H", *counts, len(fields))
+            + b"".join(map(_string, fields)))
+
+
+def word_readback(document, report):
+    word = report["word"]
+    node = next((node for node in document["elements"] if node["id"] == word["id"]
+                 and node["network_marker_ordinal"] == report["ordinal"]), None)
+    require(node is not None, "The planned word instruction is missing from readback.")
+    record = _word_record(word, node["left_connection"], node["right_connection"])
+    require(_matches_element_records([node], [record]), "The word instruction differs from the approved record.")
+    contact_output = node["left_connection"]
+    result = dict(report)
+    if "comparison" in report:
+        result = comparison_readback(document, report)
+        guard, _ = _anchored_node(document, dict(network=report["ordinal"], element_id=report["comparison"]["id"]))
+        require(guard["right_connection"] == node["left_connection"] != 0,
+                "The comparison does not drive the approved word instruction.")
+        contact_output = guard["left_connection"]
+    result["word"] = dict(word, block=node["block"])
+    if "contact" in report:
+        source = report["contact"]
+        contact = next((node for node in document["elements"] if node["id"] == source["id"]), None)
+        require(contact is not None and contact["network_marker_ordinal"] == report["ordinal"]
+                and contact["text"] == source["operand"]
+                and contact["kind_raw"] == CONTACT_KINDS[source.get("type", "normally_open")]
+                and contact["left_connection"] == 0 and contact["right_connection"] == contact_output != 0,
+                "The selected contact does not drive the approved word rung.")
+        result["connection"] = node["left_connection"]
+    return result
+
+
+def _word_rung_model(before, request, *, allow_execute_relocation=False):
+    number = request["network"]
+    _, height, _, _ = ladder.WORD_INSTRUCTION_LAYOUTS_62[request["instruction"]]
+    guarded = "comparison" in request
+    if guarded:
+        height = max(height, 6)
+        require(len(before["elements"]) < ladder.MAX_RECORDS - 2, "No record capacity for the comparison guard.")
+    row, cut, shift = execute_insert_geometry(before, number, height=height)
+    require(not shift or allow_execute_relocation
+            or not any(position[0] >= cut for position in execute_locations(before).values()),
+            "Word instruction insertion would move an EXECUTE block that requires paired HCP relocation.")
+    _, cursor = _rung_cursor(before, 3 if guarded else 2)
+    contact = dict(id=row * 100, operand=request["contact"])
+    if "contact_type" in request:
+        contact["type"] = request["contact_type"]
+    column = 5 if guarded else 1
+    word = dict(id=row * 100 + column, row_raw=row, column_raw=column, instruction=request["instruction"],
+                operands=request["operands"])
+    kind = CONTACT_KINDS[contact.get("type", "normally_open")]
+    inserted = {contact["id"]: _element(kind, row, 0, 1, 2, contact["operand"], right=cursor)}
+    report = dict(operation=request["op"], ordinal=number, row_raw=row, title=before["networks"][number - 1]["title"],
+                  contact=contact, word=word)
+    if guarded:
+        comparison = dict(request["comparison"], id=row * 100 + 1, row_raw=row, column_raw=1)
+        report["comparison"] = comparison
+        inserted[comparison["id"]] = _comparison_record(comparison, cursor, cursor + 1)
+        word["cursor_steps"] = 2
+    incoming = cursor + int(guarded)
+    inserted[word["id"]] = _word_record(word, incoming, incoming + 1)
+    return _relocated_serial_rung(before, cut, shift, cursor, inserted, report)
+
+
+def verify_word_rung(before, after, request):
+    model = _word_rung_model(before, request, allow_execute_relocation=True)
+    return _verify_rung_insertion(before, after, model)
+
+
+def insert_word_rung(raw, request, *, fb=False, allow_execute_relocation=False):
+    request = word_rung_intent(request)
+    require(fb or is_archive_62(raw), "Word rung insertion requires a standalone 6.2 LD archive.")
+    before = execute_insert_document(raw, fb=fb)
+    model = _word_rung_model(before, request, allow_execute_relocation=allow_execute_relocation)
+    nodes, identities, inserted, connections, networks, auxiliary, _ = model
+    candidate = _write_relocated_rung(raw, before, nodes, identities, inserted, connections, networks, auxiliary)
+    require(len(candidate) <= MAX_NATIVE_SIZE, "Word rung candidate exceeds the native archive size limit.")
+    return candidate, _verify_rung_insertion(before, execute_insert_document(candidate, fb=fb), model)
+
+
+def _word_edit_before(document, request):
+    node, anchor = _anchored_node(document, request)
+    instruction = request["instruction"]
+    block = node.get("block", {})
+    require(node["kind_raw"] == 14 and block.get("name") == instruction,
+            f"Expected one {instruction} instruction at {anchor}.")
+    names = _word_operand_names(instruction)
+    pins = [pin["actual"] for pin in block["pins"]]
+    operands = dict(zip(names, pins))
+    original = dict(id=node["id"], row_raw=node["row_raw"], column_raw=node["column_raw"],
+                    instruction=instruction, operands=operands)
+    if node["column_raw"] == 5:
+        preceding = sorted((candidate for candidate in document["elements"] if candidate["row_raw"] == node["row_raw"]
+                            and candidate["column_raw"] < node["column_raw"]), key=lambda item: item["column_raw"])
+        if (len(preceding) == 2 and [item["column_raw"] for item in preceding] == [0, 1]
+                and preceding[0]["kind_raw"] in CONTACT_KINDS.values()
+                and preceding[0]["right_connection"] == preceding[1]["left_connection"] != 0
+                and (preceding[1].get("block") or {}).get("name") in ladder.COMPARISON_CONTACTS
+                and preceding[1]["right_connection"] == node["left_connection"] != 0):
+            original["cursor_steps"] = 2
+    record = _word_record(original, node["left_connection"], node["right_connection"])
+    require(_matches_element_records([node], [record]), f"Unobserved {instruction} layout at {anchor}.")
+    name = request["operand"]
+    require(operands[name] == request["expected"], f"Original {instruction} operand differs at {anchor}.")
+    word = dict(original, operands={**operands, name: request["value"]})
+    return node, names.index(name), word
+
+
+def verify_word_operand(before, after, request):
+    node, index, word = _word_edit_before(before, request)
+    pins = list(node["block"]["pins"])
+    pins[index] = dict(pins[index], actual=request["value"])
+    changed = dict(node, text=word_command(word), block=dict(node["block"], pins=pins))
+    _verify_element_replacement(before, after, node, changed)
+    report = dict(operation=request["op"], ordinal=request["network"], operand=request["operand"],
+                  pin_index=index, previous=request["expected"], current=request["value"],
+                  pin_values_before=[pin["actual"] for pin in node["block"]["pins"]], word=word)
+    return word_readback(after, report)
+
+
+def set_word_operand(raw, request, *, fb=False):
+    request = word_operand_intent(request)
+    require(fb or is_archive_62(raw), "Word operand editing requires a standalone 6.2 LD archive.")
+    before = execute_insert_document(raw, fb=fb)
+    node, index, word = _word_edit_before(before, request)
+    candidate = _replace_block_pin_storage(raw, node, index, word_command(word), request, instance=False)
+    require(len(candidate) <= MAX_NATIVE_SIZE, "Word operand candidate exceeds the native archive size limit.")
+    return candidate, verify_word_operand(before, execute_insert_document(candidate, fb=fb), request)
+
+
+def _comparison_values(values):
+    require(all(type(value) is str and COMPARISON_OPERAND.fullmatch(value) for value in values),
+            "Comparison operands must be D word starts or signed decimal K constants.")
+
+
+def comparison_intent(value):
+    require(type(value) is dict and value.keys() == {"op", "network", "instruction", "left", "right", "coil"}
+            and value["op"] == "insert_comparison_rung",
+            "Expected network, instruction, left, right and coil for insert_comparison_rung.")
+    require(type(value["network"]) is int and 1 <= value["network"] <= ladder.MAX_RECORDS,
+            "Expected one existing network ordinal.")
+    require(type(value["instruction"]) is str and value["instruction"] in ladder.COMPARISON_CONTACTS,
+            "Expected a supported LD or LDD comparison instruction.")
+    _comparison_values((value["left"], value["right"]))
+    require(type(value["coil"]) is str and TIMER_OPERANDS["Q"].fullmatch(value["coil"]),
+            "Comparison rung requires an ordinary M coil.")
+    return value
+
+
+def comparison_operand_intent(value):
+    require(type(value) is dict and value.keys() == {"op", "network", "element_id", "operand", "expected", "value"}
+            and value["op"] == "set_comparison_operand",
+            "Expected network, element_id, operand, expected and value for set_comparison_operand.")
+    _validate_anchor(value)
+    require(value["operand"] in ("left", "right"), "Expected the left or right comparison operand.")
+    _comparison_values((value["expected"], value["value"]))
+    require(value["expected"] != value["value"], "Comparison operand change requires a different value.")
+    return value
+
+
+def series_comparison_intent(value):
+    fields = {"op", "network", "element_id", "expected", "instruction", "left", "right"}
+    require(type(value) is dict and value.keys() == fields and value["op"] == "insert_series_comparison",
+            "Expected network, element_id, expected, instruction, left and right for insert_series_comparison.")
+    _validate_anchor(value)
+    require(type(value["expected"]) is str and value["expected"],
+            "Expected the exact current display text of the right-hand element.")
+    require(type(value["instruction"]) is str and value["instruction"] in ladder.COMPARISON_CONTACTS,
+            "Expected a supported LD or LDD comparison instruction.")
+    _comparison_values((value["left"], value["right"]))
+    return value
+
+
+def series_contact_insert_intent(value):
+    fields = {"op", "network", "element_id", "expected", "type", "operand"}
+    require(type(value) is dict and value.keys() == fields and value["op"] == "insert_series_contact",
+            "Expected network, element_id, expected, type and operand for insert_series_contact.")
+    _validate_anchor(value)
+    require(type(value["expected"]) is str and value["expected"],
+            "Expected the exact current display text of the right-hand element.")
+    require(type(value["type"]) is str and value["type"] in CONTACT_KINDS, "Expected a known contact type.")
+    operand = value["operand"]
+    limit = 13 if value["type"] in ("rising_edge", "falling_edge") else 30
+    require(type(operand) is str and len(operand) <= limit and SYMBOL.fullmatch(operand),
+            "Expected one device, symbol or structure member within the supported contact width.")
+    return value
+
+
+def series_contact_delete_intent(value):
+    require(type(value) is dict and value.keys() == {"op", "network", "element_id", "expected"}
+            and value["op"] == "delete_series_contact",
+            "Expected network, element_id and exact saved display text for delete_series_contact.")
+    _validate_anchor(value)
+    require(type(value["expected"]) is str and value["expected"], "Expected the current display text of the contact.")
+    return value
+
+
+def comparison_command(comparison):
+    return " ".join(comparison[key] for key in ("instruction", "left", "right"))
+
+
+def _comparison_record(comparison, left, right):
+    row, column = comparison["row_raw"], comparison["column_raw"]
+    return (_element(14, row, column, 4, 6, comparison_command(comparison), left, right,
+                     extension_flag=1, instruction_kind=10)
+            + _string("0.02") + _string("En") + struct.pack("<3H", 2, 0, 5)
+            + b"".join(map(_string, [comparison["instruction"], comparison["left"], comparison["right"],
+                                    *ladder.COMPARISON_DESCRIPTORS])))
+
+
+def comparison_readback(document, report, *, live=False):
+    comparison = report["comparison"]
+    node, _ = _anchored_node(document, dict(network=report["ordinal"], element_id=comparison["id"]))
+    record = _comparison_record(comparison, node["left_connection"], node["right_connection"])
+    require(_matches_element_records([node], [record], verify_mapping=not live),
+            "The selected comparison contact differs from the approved native record.")
+    result = dict(report, comparison=dict(comparison, block=node["block"]))
+    if "coil" in report:
+        coil = report["coil"]
+        terminal, _ = _anchored_node(document, dict(network=report["ordinal"], element_id=coil["id"]))
+        expected = _element(6, node["row_raw"], 4, 1, 2, coil["operand"], node["right_connection"],
+                            terminal["right_connection"])
+        require(node["left_connection"] == 0 and node["right_connection"] != 0
+                and _matches_element_records([terminal], [expected], verify_mapping=not live),
+                "The selected comparison contact does not drive the approved M coil.")
+        result["connection"] = node["right_connection"]
+    if "series" in report:
+        result["series"] = _series_insertion_connections(document, report, node)
+    return result
+
+
+def _series_insertion_connections(document, report, node):
+    details = report["series"]
+    nodes = {item["id"]: item for item in document["elements"]
+             if item["network_marker_ordinal"] == report["ordinal"]}
+    following = nodes.get(details["following_id"])
+    require(following is not None and node["right_connection"] == following["left_connection"] != 0,
+            "The inserted contact does not drive the planned downstream element.")
+    if "parallel_branch_ids" in details:
+        _verify_parallel_series_merge(document, details, node)
+    elif details["previous_id"] is None:
+        require(node["left_connection"] == 0, "The inserted first contact is not connected to the left rail.")
+    else:
+        previous = nodes.get(details["previous_id"])
+        require(previous is not None and previous["right_connection"] == node["left_connection"] != 0,
+                "The inserted contact does not receive the planned upstream connection.")
+    return dict(details, left_connection=node["left_connection"], right_connection=node["right_connection"])
+
+
+def _verify_parallel_series_merge(document, series, target):
+    group = next((part for part in document["connections"] if part["id"] == target["left_connection"]), None)
+    require(target["prefix_fields_raw"][8] == 1 and group is not None and group["id"] != 0
+            and group["flag_raw"] == 0 and group["left_elements"] == [target["id"]]
+            and sorted(group["right_elements"]) == series["parallel_branch_ids"],
+            "The original parallel branches do not all feed the planned common connection.")
+
+
+def series_contact_insert_readback(document, report, *, live=False):
+    contact = report["contact"]
+    node, _ = _anchored_node(document, dict(network=report["ordinal"], element_id=contact["id"]))
+    record = _element(CONTACT_KINDS[contact["type"]], report["row_raw"], contact["column_raw"],
+                      contact["width"], 2, contact["operand"], node["left_connection"], node["right_connection"],
+                      vertical="parallel_branch_ids" in report["series"])
+    require(_matches_element_records([node], [record], verify_mapping=not live),
+            "The inserted contact differs from the reviewed device record.")
+    return dict(report, series=_series_insertion_connections(document, report, node))
+
+
+def _comparison_operand_delta(document, request):
+    node, anchor = _anchored_node(document, request)
+    block = node.get("block")
+    require(block and block["name"] in ladder.COMPARISON_CONTACTS,
+            "Expected one comparison contact at " + anchor + ".")
+    pins = [pin["actual"] for pin in block["pins"]]
+    _comparison_values(pins)
+    index = ("left", "right").index(request["operand"])
+    require(pins[index] == request["expected"], "Original comparison operand differs at " + anchor + ".")
+    comparison = dict(id=node["id"], row_raw=node["row_raw"], column_raw=node["column_raw"],
+                      instruction=block["name"], left=pins[0], right=pins[1])
+    record = _comparison_record(comparison, node["left_connection"], node["right_connection"])
+    require(_matches_element_records([node], [record]), "Unobserved comparison contact layout at " + anchor + ".")
+    comparison[request["operand"]] = request["value"]
+    report = dict(operation=request["op"], ordinal=request["network"], comparison=comparison,
+                  operand=request["operand"], pin_index=index, previous=request["expected"], current=request["value"],
+                  pin_values_before=pins)
+    return node, report
+
+
+def verify_comparison_operand(before, after, request):
+    node, report = _comparison_operand_delta(before, request)
+    pins = list(node["block"]["pins"])
+    index = report["pin_index"]
+    pins[index] = dict(pins[index], actual=request["value"])
+    changed = dict(node, text=comparison_command(report["comparison"]), block=dict(node["block"], pins=pins))
+    _verify_element_replacement(before, after, node, changed)
+    return comparison_readback(after, report)
+
+
+def set_comparison_operand(raw, request, *, fb=False):
+    request = comparison_operand_intent(request)
+    require(fb or is_archive_62(raw), "Comparison operand edit requires a standalone 6.2 LD archive.")
+    before = execute_insert_document(raw, fb=fb)
+    node, report = _comparison_operand_delta(before, request)
+    candidate = _replace_block_pin_storage(raw, node, report["pin_index"], comparison_command(report["comparison"]),
+                                           request, instance=False)
+    require(len(candidate) <= MAX_NATIVE_SIZE, "Comparison candidate exceeds the native archive size limit.")
+    return candidate, verify_comparison_operand(before, execute_insert_document(candidate, fb=fb), request)
+
+
 def _verify_rung(before, after, number, ids, records, groups, *, retired=0):
     networks = list(before["networks"])
     selected = networks[number - 1]
@@ -1567,12 +2627,12 @@ def verify_coil_rung(before, after, request):
     number = request["network"]
     if "parallel_contacts" in request:
         row, ids, records, groups = _parallel_coil_delta(before, request)
-        _verify_rung(before, after, number, ids, records, groups, retired=1)
+        _verify_rung(before, after, number, ids, records, groups, retired=int(len(ids) == 3))
         return dict(operation="insert_coil_rung", ordinal=number, row_raw=row,
                     title=before["networks"][number - 1]["title"],
                     coil=dict(id=ids[1], operand=request["coil"], type="ordinary"),
                     parallel_contacts=[dict(item, id=identity)
-                                       for item, identity in zip(request["parallel_contacts"], (ids[0], ids[2]))],
+                                       for item, identity in zip(request["parallel_contacts"], ids[::2])],
                     join_connection=before["next_connection_raw"])
     row, ids, records, groups = _coil_delta(before, request)
     _verify_rung(before, after, number, ids, records, groups)
@@ -1589,7 +2649,7 @@ def verify_coil_rung(before, after, request):
     return result
 
 
-def coil_readback(document, report):
+def coil_readback(document, report, *, live=False):
     parallel = "parallel_contacts" in report
     contacts = report.get("parallel_contacts") or report.get("contacts") or [report["contact"]]
     coil = report["coil"]
@@ -1605,17 +2665,33 @@ def coil_readback(document, report):
     require(terminal["kind_raw"] == OPERAND_KINDS[coil_kind]
             and terminal["text"] == operand_text(coil_kind, coil["operand"]),
             "Verified coil kind or operand differs at the requested network position.")
-    if parallel:
+    if parallel and len(contacts) > 1:
         linked = terminal["left_connection"]
         groups = {group["id"]: group for group in document["connections"]}
         require(terminal["prefix_fields_raw"][8] == 1 and linked != 0 and linked in groups
                 and groups[linked]["left_elements"] == [coil["id"]]
-                and _both_contacts_feed(tuple(nodes[item["id"]] for item in contacts), groups[linked]),
-                "The verified parallel contacts do not both drive the selected coil.")
+                and _contacts_feed(tuple(nodes[item["id"]] for item in contacts), groups[linked]),
+                "The verified parallel contacts do not all drive the selected coil.")
+        if len(contacts) == 3:
+            if live:
+                row = terminal["row_raw"] + 2
+                continuation = next((node for node in document["elements"]
+                                     if node["id"] == row * 100 + 1
+                                     and node["network_marker_ordinal"] == report["ordinal"]), None)
+                verified = continuation is not None and _matches_element_records(
+                    [continuation], [_element(8, row, 1, 1, 2, "")], verify_mapping=False)
+            else:
+                verified = any(identity == terminal["id"] for identity, _ in _three_parallel_networks(document))
+            require(verified,
+                    "The three-contact network lacks the expected native vertical continuation.")
         return dict(report, join_connection=linked)
     linked = [nodes[identity]["right_connection"] for identity in ids[:-1]]
     require(all(linked) and linked == [nodes[identity]["left_connection"] for identity in ids[1:]],
             "Verified contacts do not drive the selected coil in series in the readback.")
+    if parallel:
+        require(terminal["prefix_fields_raw"][8] == 0 and nodes[ids[0]]["left_connection"] == 0,
+                "The remaining contact and coil do not form the reviewed single serial rung.")
+        return dict(report, join_connection=linked[0])
     return dict(report, connections=linked) if "contacts" in report else dict(report, connection=linked[0])
 
 
@@ -1632,7 +2708,27 @@ def _write_rung(raw, before, ids, records, connections, *, retired=0):
                          *(struct.pack("<2I", identity, UNASSIGNED) for identity in ids), raw[end:]))
 
 
+def _three_parallel_coil_records(row, contacts, operand, join, terminal):
+    top, middle, bottom = (_element(kind, row + offset * 2, 0, 1, 2, actual, right=join)
+                           for offset, (kind, actual) in enumerate(contacts))
+    return (top, _element(6, row, 1, 1, 2, operand, join, terminal, vertical=True), middle,
+            _element(8, row + 2, 1, 1, 2, ""), bottom)
+
+
 def _parallel_coil_delta(document, request):
+    if len(request["parallel_contacts"]) == 3:
+        row = _rung_position(document, request["network"], count=5, height=6)
+        groups, cursor = _rung_cursor(document, 2)
+        first, middle, last = ((row + offset) * 100 for offset in (0, 2, 4))
+        coil = first + 1
+        rail = [first, middle, last]
+        records = _three_parallel_coil_records(row, [(CONTACT_KINDS[item["type"]], item["operand"])
+                                                    for item in request["parallel_contacts"]],
+                                               request["coil"], cursor, cursor + 1)
+        connections = [dict(groups[0], left_elements=groups[0]["left_elements"] + rail), *groups[1:],
+                       dict(id=cursor, left_elements=[coil], right_elements=rail, flag_raw=0),
+                       dict(id=cursor + 1, left_elements=[], right_elements=[coil], flag_raw=0)]
+        return row, (first, coil, middle, middle + 1, last), records, connections
     row = _rung_position(document, request["network"], count=3, height=4)
     groups, cursor = _rung_cursor(document, 3)
     upper, coil, lower = row * 100, row * 100 + 1, (row + 2) * 100
@@ -1661,9 +2757,38 @@ def insert_coil_rung(raw, request, *, fb=False):
     before = inspect(raw)
     parallel = "parallel_contacts" in request
     _, ids, records, groups = (_parallel_coil_delta(before, request) if parallel else _coil_delta(before, request))
-    candidate = _write_rung(raw, before, ids, records, groups, retired=int(parallel))
+    candidate = _write_rung(raw, before, ids, records, groups, retired=int(parallel and len(ids) == 3))
     after = inspect(candidate)
     return candidate, verify_coil_rung(before, after, request)
+
+
+def insert_mixed_parallel_rung(raw, before, source, source_number, number, bindings, *, fb):
+    mixed = mixed_parallel_members(source, source_number)
+    require(mixed is not None, "Expected a verified source network with a parallel merge and a serial contact.")
+    branches, members = mixed
+    row = _rung_position(before, number, count=len(members), height=branches * 2)
+    offset = row - source["networks"][source_number - 1]["row_raw"] - 1
+    identities = {node["id"]: node["id"] + offset * 100 for node in members}
+    source_groups = [group for group in source["connections"] if group["id"]
+                     and identities.keys() & set(group["left_elements"] + group["right_elements"])]
+    groups, cursor = _rung_cursor(before, len(source_groups))
+    links = {0: 0, **{group["id"]: cursor + index for index, group in enumerate(source_groups)}}
+    records = []
+    for node in members:
+        text = bindings.get(node["text"], node["text"])
+        require(not text or len(text) <= 13 and SYMBOL.fullmatch(text),
+                "Mixed parallel network operands must fit the observed single-column layout.")
+        records.append(_element(node["kind_raw"], node["row_raw"] + offset, node["column_raw"], 1, 2, text,
+                                links[node["left_connection"]], links[node["right_connection"]],
+                                vertical=node["prefix_fields_raw"][8] == 1))
+    rail = [identities[identity] for identity in source["connections"][0]["left_elements"] if identity in identities]
+    shifted = [dict(group, id=links[group["id"]]) for group in _relocated_groups(source_groups, identities)]
+    connections = [dict(groups[0], left_elements=groups[0]["left_elements"] + rail), *groups[1:], *shifted]
+    ids = tuple(identities.values())
+    candidate = _write_rung(raw, before, ids, records, connections)
+    require(len(candidate) <= MAX_NATIVE_SIZE, "Copied mixed network exceeds the native archive size limit.")
+    _verify_rung(before, execute_insert_document(candidate, fb=fb), number, ids, records, connections)
+    return candidate
 
 
 def verify_insert_call(before, after, request):
@@ -1750,7 +2875,22 @@ def project_call_network_intent(document, ordinal):
     return request, interface, height
 
 
+def _wide_call_model(before, request, interface):
+    ordinal = request["network"]
+    dimensions = ladder.PROJECT_CALL_LAYOUTS_62[(21, 8)]
+    row, cut, shift = execute_insert_geometry(before, ordinal, height=dimensions[1])
+    require(not shift or not any(position[0] >= cut for position in execute_locations(before).values()),
+            "The large FB call would move an EXECUTE registration. Select a later empty network.")
+    _, cursor = _rung_cursor(before, 2)
+    contact, block = _project_call_records(row, request, interface, dimensions, cursor, cursor + 1)
+    return _relocated_serial_rung(before, cut, shift, cursor, {row*100: contact, row*100+1: block},
+                                  dict(operation="insert_project_call", ordinal=ordinal, row_raw=row,
+                                       title=before["networks"][ordinal-1]["title"]))
+
+
 def verify_project_call(before, after, request, interface):
+    if len(interface) == 29:
+        return _verify_rung_insertion(before, after, _wide_call_model(before, request, interface))
     number = request["network"]
     row, ids, records, groups = _project_call_delta(before, request, interface)
     _verify_rung(before, after, number, ids, records, groups)
@@ -1772,6 +2912,11 @@ def insert_project_call(raw, request, interface, *, fb=False):
         require(tuple(direction for _, direction in interface) == (0, 1),
                 "LD FB local call insertion requires the observed one-input, one-output layout.")
     before = _project_call_graph(raw, fb)
+    if len(interface) == 29:
+        model = _wide_call_model(before, request, interface)
+        candidate = _write_relocated_rung(raw, before, *model[:-1])
+        require(len(candidate) <= MAX_NATIVE_SIZE, "Large FB call exceeds the archive size limit.")
+        return candidate, _verify_rung_insertion(before, _project_call_graph(candidate, False), model)
     _, ids, records, groups = _project_call_delta(before, request, interface)
     candidate = _write_rung(raw, before, ids, records, groups)
     after = _project_call_graph(candidate, fb)
@@ -1813,13 +2958,21 @@ def set_project_pin(raw, request, *, fb=False):
     request = project_pin_intent(request)
     before = _project_call_graph(raw, fb)
     node, index, changed = _project_pin_change(before, request)
+    candidate = _replace_block_pin_storage(raw,node,index,changed["text"],request,instance=True)
+    after = _project_call_graph(candidate, fb)
+    return candidate, project_pin_readback(before, after, request)
+
+
+def _replace_block_pin_storage(raw, node, index, new_text, request, *, instance):
     start = node["record_offset"] + ladder.ELEMENT_FIELDS.size + 2
     reader = ladder.Reader(raw, start, node["record_end"])
     reader.string()
     display_end = reader.pos
     reader.take(20)
-    for _ in range(3):
-        reader.string()  # Version, enable label, and instance name.
+    reader.string()  # Version.
+    reader.string()  # Enable label.
+    if instance:
+        reader.string()
     reader.take(6)
     reader.string()  # Block type.
     for _ in range(index):
@@ -1828,11 +2981,69 @@ def set_project_pin(raw, request, *, fb=False):
     reader.string()
     require(raw[start:display_end] == _string(node["text"])
             and raw[actual_start:reader.pos] == _string(request["expected"]),
-            "Project FB pin strings do not use the observed native encoding.")
-    candidate = (raw[:start] + _string(changed["text"]) + raw[display_end:actual_start]
-                 + _string(request["value"]) + raw[reader.pos:])
-    after = _project_call_graph(candidate, fb)
-    return candidate, project_pin_readback(before, after, request)
+            "Block operand strings do not use the observed native encoding.")
+    return (raw[:start] + _string(new_text) + raw[display_end:actual_start]
+            + _string(request["value"]) + raw[reader.pos:])
+
+
+def project_input_intent(value):
+    fields = {"op", "network", "element_id", "block", "instance", "pin", "value"}
+    require(type(value) is dict and set(value) == fields and value["op"] == "add_project_call_input",
+            "Expected an exact project FB call, a new input pin and its operand.")
+    _validate_anchor(value)
+    for field in ("block", "instance", "pin"):
+        name = value[field]
+        require(type(name) is str and len(name) <= 22 and name.isascii() and name.isidentifier(),
+                "Unsupported project FB " + field + " identifier.")
+    require(_project_actual(value["value"]), "Expected an explicit simple input operand.")
+    return value
+
+
+def _project_input_change(document, request):
+    node, anchor = _anchored_node(document, request)
+    block = node.get("block", {})
+    require(node["kind_raw"] == 15 and block.get("name") == request["block"]
+            and block.get("instance_name") == request["instance"],
+            "Existing project FB type or instance differs at " + anchor + ".")
+    call, interface, _ = project_call_network_intent(document, request["network"])
+    require([direction for _, direction in interface] == [0, 1],
+            "Adding an input requires the observed one-input, one-output project call.")
+    pin, value = request["pin"], request["value"]
+    require(pin.casefold() not in {name.casefold() for name, _ in interface}, "The new input already exists.")
+    dimensions = ladder.PROJECT_CALL_LAYOUTS_62[(2, 1)]
+    row = node["row_raw"]
+    limit = (document["networks"][request["network"]]["row_raw"] if request["network"] < len(document["networks"])
+             else document["row_extent_raw"])
+    require(row + dimensions[1] <= limit, "The additional input does not fit before the next network.")
+    _, record = _project_call_records(row, dict(call, pins={**call["pins"], pin: value}),
+                                      [interface[0], (pin, 0), interface[1]], dimensions,
+                                      node["left_connection"], node["right_connection"])
+    pins = [block["pins"][0], dict(name=pin, actual=value, direction_code=0, descriptor_raw=pin + "|1|0"),
+            block["pins"][1]]
+    changed = dict(node, text=" ".join(["CALL_FB", block["name"], block["instance_name"],
+                                        *(item["actual"] for item in pins)]),
+                   tail_fields_raw=[15, dimensions[1], *node["tail_fields_raw"][2:]],
+                   block=dict(block, input_count=2, pins=pins))
+    return node, changed, record
+
+
+def project_input_readback(before, after, request):
+    node, changed, _ = _project_input_change(before, request)
+    _verify_element_replacement(before, after, node, changed)
+    call = next(call for call in ladder.project_fb_calls(after) if call["id"] == node["id"])
+    return dict(operation=request["op"], ordinal=request["network"], call=call,
+                previous_pins=node["block"]["pins"], added_input=request["pin"])
+
+
+def add_project_input(raw, request):
+    request = project_input_intent(request)
+    before = _project_call_graph(raw, False)
+    node, _, new_record = _project_input_change(before, request)
+    start, end = node["record_offset"], node["record_end"]
+    require(raw[start:start + ladder.ELEMENT_FIELDS.size] == new_record[:ladder.ELEMENT_FIELDS.size],
+            "The additional input would alter protected project FB record fields.")
+    result = raw[:start] + new_record + raw[end:]
+    return result, project_input_readback(before, _project_call_graph(result, False), request)
 
 
 def rename_project_call_pins(raw, renames, *, element_id=None):
@@ -1975,14 +3186,26 @@ def project_call_clipboard(raw, document, report):
 
 def parallel_coil_clipboard(raw, document, report):
     row = report["row_raw"]
-    upper, lower = report["parallel_contacts"]
-    ids = [upper["id"], report["coil"]["id"], lower["id"]]
-    nodes = sorted((node for node in document["elements"] if node["id"] in ids), key=lambda node: node["id"])
-    require([node["id"] for node in nodes] == ids
-            and [(node["row_raw"], node["column_raw"]) for node in nodes] == [(row, 0), (row, 1), (row + 2, 0)],
-            "Expected the reviewed two-row parallel coil rung for clipboard insertion.")
+    contacts = report["parallel_contacts"]
+    positions = [(row + 2 * index, 0) for index in range(len(contacts))] + [(row, 1)]
+    if len(contacts) == 3:
+        positions.append((row + 2, 1))
+    nodes = sorted((node for node in document["elements"]
+                    if node["network_marker_ordinal"] == report["ordinal"] and node["kind_raw"] != 11),
+                   key=lambda node: (node["row_raw"], node["column_raw"]))
+    require(len(contacts) in (2, 3)
+            and [(node["row_raw"], node["column_raw"]) for node in nodes] == sorted(positions),
+            "Expected only the reviewed parallel contacts, coil and continuation for clipboard insertion.")
     coil_readback(document, report)
-    return _rung_clipboard(raw, nodes, row, row + 3, 1)
+    return _rung_clipboard(raw, nodes, row, row + 2 * len(contacts) - 1, 1)
+
+
+def mixed_parallel_clipboard(raw, document, number):
+    mixed = mixed_parallel_members(document, number)
+    require(mixed is not None, "Expected the planned mixed parallel network.")
+    branches, nodes = mixed
+    row = document["networks"][number - 1]["row_raw"] + 1
+    return _rung_clipboard(raw, nodes, row, row + 2 * branches - 1, 2)
 
 
 def execute_locations(graph):
@@ -1993,13 +3216,11 @@ def execute_locations(graph):
     return locations
 
 
-def _relocate_execute_suffix(raw, before, cut, shift):
-    nodes, records, identities = {}, [], {}
-    vertical_coils = {coil for coil, _ in _parallel_networks(before)} if shift else set()
+def _relocate_rung_suffix(before, cut, shift):
+    nodes, identities = {}, {}
+    vertical_coils = _parallel_coil_ids(before) if shift else set()
     for node in before["elements"]:
         old_id = node["id"]
-        start, end = node["record_offset"], node["record_end"]
-        chunk = raw[start:end]
         new_id = old_id
         if shift and node["row_raw"] >= cut:
             row, col = node["row_raw"], node["column_raw"]
@@ -2017,24 +3238,158 @@ def _relocate_execute_suffix(raw, before, cut, shift):
                         "Moved LD block exceeds the native row extent.")
             new_id = row * 100 + col
             prefix[0], prefix[4], prefix[6] = new_id, row, new_id
-            chunk = ladder.ELEMENT_FIELDS.pack(*prefix) + chunk[ladder.ELEMENT_FIELDS.size:]
             node = dict(node, id=new_id, row_raw=row, prefix_fields_raw=prefix)
         require(new_id not in nodes, "Relocated LD element IDs collide.")
         identities[old_id] = new_id
-        nodes[new_id] = _element_content(node)
+        nodes[new_id] = node
+    return nodes, identities
+
+
+def _write_relocated_rung(raw, before, nodes, identities, inserted, connections, networks, auxiliary, *,
+                          next_connection=None):
+    start, _, trailer, mapping = frames(raw, before)
+    count = len(before["elements"])
+    records = []
+    for node in before["elements"]:
+        if node["id"] not in identities:
+            continue
+        chunk = raw[node["record_offset"]:node["record_end"]]
+        moved = nodes[identities[node["id"]]]
+        if moved is not node:
+            chunk = ladder.ELEMENT_FIELDS.pack(*moved["prefix_fields_raw"]) + chunk[ladder.ELEMENT_FIELDS.size:]
         records.append(chunk)
-    return nodes, records, identities
+    mappings_end = mapping + 4 + 8 * count
+    mappings = [struct.pack("<2I", identities[identity], value)
+                for identity, value in struct.iter_unpack("<2I", raw[mapping + 4:mappings_end])
+                if identity in identities]
+    mappings.extend(struct.pack("<2I", identity, UNASSIGNED) for identity in inserted)
+    count = len(mappings)
+    if next_connection is None:
+        next_connection = before["next_connection_raw"] + len(inserted)
+    rows = [network["row_raw"] for network in networks]
+    return b"".join((raw[:start], struct.pack("<H", count), *records, *inserted.values(),
+                     struct.pack("<I", len(connections)), *map(_group, connections), raw[trailer:trailer + 6],
+                     struct.pack("<2I", next_connection, len(rows)), struct.pack("<" + "H" * len(rows), *rows),
+                     struct.pack("<I", len(auxiliary)), struct.pack("<" + "H" * len(auxiliary), *auxiliary),
+                     struct.pack("<I", count), *mappings, raw[mappings_end:]))
 
 
-def execute_insert_geometry(before, number):
+def _relocated_groups(groups, identities):
+    return [dict(group, left_elements=[identities[n] for n in group["left_elements"]],
+                 right_elements=[identities[n] for n in group["right_elements"]]) for group in groups]
+
+
+def _compiler_parallel_leg_layout(raw, before, after):
+    """Replay observed F7 wire order and width normalization before byte comparison."""
+    nodes = {node["id"]: node for node in before["elements"]}
+    identities = {identity: identity for identity in nodes}
+    links = dict(identities)
+    destinations = {node["id"]: node for node in after["elements"]}
+    removed_connections = set()
+    proof = []
+
+    def move(node, identity, column, left, right):
+        prefix = list(node["prefix_fields_raw"])
+        prefix[0], prefix[3], prefix[6] = identity, column, identity
+        prefix[10:12] = [left, right]
+        identities[node["id"]] = identity
+        nodes[identity] = dict(node, id=identity, column_raw=column, left_connection=left, right_connection=right,
+                               prefix_fields_raw=prefix)
+
+    for coil, branches in _parallel_leg_networks(before):
+        number = coil["network_marker_ordinal"]
+        if number > len(after["networks"]) or after["networks"][number - 1]["row_raw"] != coil["row_raw"] - 1:
+            continue
+        coil_after = destinations.get(coil["id"] - 1)
+        if (coil_after is not None and coil_after["kind_raw"] == 6 and coil_after["text"] == coil["text"]
+                and all(any(node["kind_raw"] == 7 for node in pair) for pair in branches)):
+            parallel = parallel_network_intent(after, number, allow_three=True)
+            if parallel is None or len(parallel["parallel_contacts"]) != len(branches):
+                continue
+            for first, second in branches:
+                contact, = [node for node in (first, second) if node["kind_raw"] != 7]
+                wire = second if contact is first else first
+                identities.pop(wire["id"])
+                nodes.pop(second["id"])
+                links[second["id"]] = first["id"]
+                removed_connections.add(first["right_connection"])
+                move(contact, first["id"], 0, 0, second["right_connection"])
+            move(coil, coil_after["id"], 1, coil["left_connection"], coil["right_connection"])
+            nodes.pop(coil["id"])
+            links[coil["id"]] = coil_after["id"]
+            if len(branches) == 3:
+                continuation = nodes.pop(coil["id"] + 200)
+                move(continuation, continuation["id"] - 1, 1, 0, 0)
+            proof.append(dict(network=number, collapsed_horizontal_wires=len(branches)))
+            continue
+        moved = []
+        for first, second in branches:
+            target = destinations.get(first["id"])
+            if (first["kind_raw"] == 7 and second["kind_raw"] != 7 and target is not None
+                    and target["kind_raw"] == second["kind_raw"] and target["text"] == second["text"]):
+                move(second, first["id"], 0, 0, first["right_connection"])
+                move(first, second["id"], 1, first["right_connection"], second["right_connection"])
+                moved.append(first["row_raw"])
+        if moved:
+            proof.append(dict(network=number, moved_horizontal_wires=moved))
+    if not proof:
+        return None
+    groups = _relocated_groups([group for group in before["connections"] if group["id"] not in removed_connections], links)
+    cursor = max(group["id"] for group in groups) + 1 if removed_connections else before["next_connection_raw"]
+    normalized = _write_relocated_rung(raw, before, nodes, identities, {}, groups, before["networks"],
+                                      before.get("pre_mapping_rows_raw", []), next_connection=cursor)
+    return normalized, proof
+
+
+def _compiler_network_compaction(raw, old, new, *, allow_execute_relocation=False):
+    """Prove an observed shrink of one short serial or two-branch network."""
+    prior = [n["row_raw"] for n in old["networks"]]
+    current = [n["row_raw"] for n in new["networks"]]
+    if len(prior) != len(current):
+        return None
+    index = next((i for i, (a, b) in enumerate(zip(prior, current)) if a != b), None)
+    if index is None or index == 0:
+        return None
+    old_span, new_span = prior[index] - prior[index - 1], current[index] - current[index - 1]
+    shift = new_span - old_span
+    if (old_span, new_span) not in ((7, 3), (7, 5), (5, 3)) or current[index:] != [row + shift for row in prior[index:]]:
+        return None
+    try:
+        if new_span == 3:
+            _, _, chain, _ = _verified_serial_row(old, index)
+            if any(node["tail_fields_raw"][1] != 2 for node in chain) or (old_span == 5 and len(chain) != 2):
+                return None
+        elif parallel_network_intent(old, index) is None:
+            return None
+        nodes, identities = _relocate_rung_suffix(old, prior[index], shift)
+    except BridgeError:
+        return None
+    cut = prior[index]
+    if not allow_execute_relocation and any(position[0] >= cut for position in execute_locations(old).values()):
+        return None
+    groups = _relocated_groups(old["connections"], identities)
+    networks = [dict(net, row_raw=row) for net, row in zip(old["networks"], current)]
+    normalized = _write_relocated_rung(raw, old, nodes, identities, {}, groups, networks,
+                                       old.get("pre_mapping_rows_raw", []))
+    return normalized, dict(network=index, row_span_before=old_span, row_span_after=new_span,
+                            moved_elements=sum(old_id != new_id for old_id, new_id in identities.items()))
+
+
+def _relocated_rung_networks(networks, number, cut, shift, count=2):
+    moved = [dict(net, row_raw=net["row_raw"] + (shift if net["row_raw"] >= cut else 0)) for net in networks]
+    moved[number - 1].update(element_count=count + 1, non_comment_element_count=count, only_comment_records=False)
+    return moved
+
+
+def execute_insert_geometry(before, number, *, height=6):
     networks = before["networks"]
     require(number <= len(networks), "Selected LD network does not exist.")
     header = _header_only(before, number)
     row = header["row_raw"] + 1
     extent = before["row_extent_raw"]
     cut = networks[number]["row_raw"] if number < len(networks) else extent
-    shift = max(0, row + 6 - cut)
-    require(row + 6 <= extent and len(before["elements"]) <= ladder.MAX_RECORDS - 2
+    shift = max(0, row + height - cut)
+    require(row + height <= extent and len(before["elements"]) <= ladder.MAX_RECORDS - 2
             and not any(node["row_raw"] < row and node["kind_raw"] in (5, 10, 14, 15, 17)
                         and node["row_raw"] + node["tail_fields_raw"][1] > row for node in before["elements"]),
             "The selected LD network has insufficient room or intersects an earlier block.")
@@ -2048,6 +3403,466 @@ def execute_insert_document(raw, *, fb):
     return ladder.inspect_program_bytes(raw, read_only_archive_62=True)
 
 
+def _comparison_rung_model(before, request, *, allow_execute_relocation=False):
+    number = request["network"]
+    row, cut, shift = execute_insert_geometry(before, number)
+    require(not shift or allow_execute_relocation
+            or not any(position[0] >= cut for position in execute_locations(before).values()),
+            "The comparison would move an EXECUTE block that requires paired HCP relocation.")
+    _, cursor = _rung_cursor(before, 2)
+    comparison = dict(id=row * 100, row_raw=row, column_raw=0, instruction=request["instruction"],
+                      left=request["left"], right=request["right"])
+    coil_id = row * 100 + 4
+    inserted = {comparison["id"]: _comparison_record(comparison, 0, cursor),
+                coil_id: _element(6, row, 4, 1, 2, request["coil"], cursor, cursor + 1)}
+    report = dict(operation=request["op"], ordinal=number, row_raw=row, title=before["networks"][number - 1]["title"],
+                  comparison=comparison, coil=dict(id=coil_id, operand=request["coil"]))
+    return _relocated_serial_rung(before, cut, shift, cursor, inserted, report)
+
+
+def _expanded_timer_model(before, request, geometry, *, allow_execute_relocation):
+    row, cut, shift = geometry
+    require(allow_execute_relocation or not any(position[0] >= cut for position in execute_locations(before).values()),
+            "Timer insertion would move an EXECUTE block that requires paired HCP relocation.")
+    _, cursor = _rung_cursor(before, 2)
+    ids = (row * 100, row * 100 + 1)
+    inserted = dict(zip(ids, _timer_rung_records(row, request, cursor)))
+    return _relocated_serial_rung(before, cut, shift, cursor, inserted, _timer_rung_report(before, request, row, ids))
+
+
+def _relocated_serial_rung(before, cut, shift, cursor, inserted, report):
+    nodes, identities = _relocate_rung_suffix(before, cut, shift)
+    require(not inserted.keys() & nodes.keys(), "Inserted rung IDs already exist.")
+    chain = list(inserted)
+    connections = _relocated_groups(before["connections"], identities)
+    connections[0]["left_elements"].append(chain[0])
+    for offset, item in enumerate(chain):
+        connections.append(dict(id=cursor + offset, left_elements=chain[offset + 1:offset + 2],
+                                right_elements=[item], flag_raw=0))
+    networks = _relocated_rung_networks(before["networks"], report["ordinal"], cut, shift, len(chain))
+    # AutoShop preserves the compiled row cache on save and rebuilds it during F7.
+    auxiliary = before.get("pre_mapping_rows_raw", [])
+    report.update(shifted_rows=shift, moved_elements=sum(old != new for old, new in identities.items()))
+    return nodes, identities, inserted, connections, networks, auxiliary, report
+
+
+def verify_comparison_rung(before, after, request):
+    model = _comparison_rung_model(before, request)
+    return _verify_rung_insertion(before, after, model)
+
+
+def _verify_rung_insertion(before, after, model):
+    nodes, _, inserted, connections, networks, auxiliary, report = model
+    new_nodes = sorted((node for node in after["elements"] if node["id"] in inserted), key=lambda n: n["id"])
+    originals = {node["id"]: _element_content(node) for node in after["elements"] if node["id"] not in inserted}
+    require(originals == {identity: _element_content(node) for identity, node in nodes.items()}
+            and _matches_element_records(new_nodes, inserted.values())
+            and after["networks"] == networks and after["connections"] == connections
+            and after.get("pre_mapping_rows_raw", []) == auxiliary
+            and after["next_connection_raw"] == before["next_connection_raw"] + len(inserted)
+            and all(after[key] == before[key] for key in ("program_name", "variables", "row_extent_raw")),
+            "Inserted contact or protected ladder diagram failed complete readback.")
+    if report["operation"] == "insert_series_contact":
+        return series_contact_insert_readback(after, report)
+    if report["operation"] in ("insert_tonr_rung", "insert_timer_rung"):
+        return timer_readback(after, report)
+    if report["operation"] == "insert_project_call":
+        call = next(c for c in ladder.project_fb_calls(after) if c["id"] == report["row_raw"] * 100 + 1)
+        return dict(report, call=call)
+    if report["operation"] == "insert_mc_rung":
+        node = next(n for n in new_nodes if n["kind_raw"] == 14)
+        require(node["network_marker_ordinal"] == report["ordinal"], "MC network ordinal changed.")
+        return dict(report, block=node["block"], element_id=node["id"])
+    if report["operation"] == "insert_word_rung":
+        return word_readback(after, report)
+    return comparison_readback(after, report)
+
+
+def insert_comparison_rung(raw, request, *, fb=False, allow_execute_relocation=False):
+    request = comparison_intent(request)
+    require(fb or is_archive_62(raw), "Comparison insertion requires a standalone 6.2 LD archive.")
+    before = execute_insert_document(raw, fb=fb)
+    model = _comparison_rung_model(before, request, allow_execute_relocation=allow_execute_relocation)
+    nodes, identities, inserted, connections, networks, auxiliary, _ = model
+    candidate = _write_relocated_rung(raw, before, nodes, identities, inserted, connections, networks, auxiliary)
+    require(len(candidate) <= MAX_NATIVE_SIZE, "Comparison candidate exceeds the native archive size limit.")
+    return candidate, _verify_rung_insertion(before, execute_insert_document(candidate, fb=fb), model)
+
+
+def _verified_serial_row(before, number):
+    network = before["networks"][number - 1]
+    row = network["row_raw"] + 1
+    chain = sorted((node for node in before["elements"]
+                    if node["network_marker_ordinal"] == number and node["kind_raw"] != 11),
+                   key=lambda node: node["column_raw"])
+    require(len(chain) >= 2 and chain[-1]["kind_raw"] == 6,
+            "Expected a single serial row ending in an ordinary coil.")
+    groups = {group["id"]: group for group in before["connections"]}
+    require(0 in groups and not groups[0]["right_elements"], "The serial row has an unrecognized left rail.")
+    column, left = 0, 0
+    for index, node in enumerate(chain):
+        kind, width, right = node["kind_raw"], node["layout_u16_raw"], node["right_connection"]
+        is_comparison = kind == 14 and (node.get("block") or {}).get("name") in ladder.COMPARISON_CONTACTS
+        if is_comparison:
+            block = node["block"]
+            operands = [pin["actual"] for pin in block["pins"]]
+            comparison = dict(row_raw=row, column_raw=column, instruction=block["name"],
+                              left=operands[0], right=operands[1])
+            expected = _comparison_record(comparison, left, right)
+        else:
+            require((kind in CONTACT_KINDS.values() if index < len(chain) - 1 else kind == 6)
+                    and width in _device_widths(before), "Unobserved device in the selected serial row.")
+            expected = _element(kind, row, column, width, 2, node["text"], left, right)
+        require(_matches_element_records([node], [expected]), "Unobserved geometry in the selected serial row.")
+        target_ids = [chain[index + 1]["id"]] if index + 1 < len(chain) else []
+        require(right != 0 and groups.get(right) == dict(id=right, left_elements=target_ids,
+                                                        right_elements=[node["id"]], flag_raw=0),
+                "The selected row has a branch or connection outside the reviewed serial chain.")
+        if index == 0:
+            require(node["id"] in groups[0]["left_elements"], "The serial row is not connected to the left rail.")
+        left = right
+        column += width
+    return network, row, chain, column
+
+
+def _series_insertion_model(before, request, *, wire=False, allow_execute_relocation=False):
+    number = request["network"]
+    following, anchor = _anchored_node(before, request)
+    require(following["text"] == request["expected"], "Original right-hand element differs at " + anchor + ".")
+    comparison = request["op"] == "insert_series_comparison"
+    if not comparison and following["kind_raw"] in CONTACT_KINDS.values() and following["column_raw"] == 0:
+        branches = parallel_network_intent(before, number, allow_three=True)
+        if branches is not None:
+            return _parallel_leg_insertion(before, request, following, branches, wire=wire)
+    parallel = None
+    if not comparison and following["kind_raw"] == 6 and following["prefix_fields_raw"][8] == 1:
+        parallel = parallel_network_intent(before, number, allow_three=True)
+    if parallel is not None:
+        require(request["type"] in ("normally_open", "normally_closed") and len(request["operand"]) <= 13,
+                "A common contact after the parallel merge uses an ordinary single-column contact.")
+        network = before["networks"][number - 1]
+        row = network["row_raw"] + 1
+        top = next(node for node in before["elements"] if node["id"] == row * 100)
+        chain, occupied_width = [top, following], 2
+    else:
+        network, row, chain, occupied_width = _verified_serial_row(before, number)
+    require(following in chain, "Select an existing element of the serial row.")
+    index = chain.index(following)
+    require(not comparison or index > 0, "Select an element after the first contact of the serial row.")
+    if comparison:
+        width, height = (1, 2) if wire else (4, 6)
+    else:
+        wide = len(request["operand"]) > 13
+        require(not wide or before["program_name"] is not None,
+                "A double-column serial contact is supported only in a 6.2 LD FB.")
+        width, height = (2 if wide and not wire else 1), 2
+    extent = before["row_extent_raw"]
+    cut = before["networks"][number]["row_raw"] if number < len(before["networks"]) else extent
+    shift = max(0, row + height - cut)
+    require(occupied_width + width <= 12 and row + height <= extent
+            and len(before["elements"]) < ladder.MAX_RECORDS
+            and before["networks"][-1]["row_raw"] + shift < extent,
+            "The inserted contact and retained elements exceed the native drawing rows, columns or record limit.")
+    require(not any(item["row_raw"] < row < item["row_raw"] + item["tail_fields_raw"][1]
+                    for item in before["elements"]), "An earlier ladder element overlaps the insertion row.")
+    require(not shift or allow_execute_relocation
+            or not any(position[0] >= cut for position in execute_locations(before).values()),
+            "The insertion would move an EXECUTE block that requires paired HCP relocation.")
+    groups, cursor = _rung_cursor(before, 1)
+    nodes, identities = _relocate_rung_suffix(before, cut, shift)
+    removed = [nodes.pop(node["id"]) for node in chain[index:]]
+    column = following["column_raw"]
+    for old in removed:
+        prefix = list(old["prefix_fields_raw"])
+        new_column = old["column_raw"] + width
+        identity = row * 100 + new_column
+        prefix[0], prefix[3], prefix[6] = identity, new_column, identity
+        if old["id"] == following["id"]:
+            prefix[10] = cursor
+            if parallel is not None:
+                prefix[8] = 0
+        require(identity not in nodes, "Shifted ladder element IDs collide.")
+        identities[old["id"]] = identity
+        nodes[identity] = dict(old, id=identity, column_raw=new_column, left_connection=prefix[10],
+                               prefix_fields_raw=prefix)
+    identity = row * 100 + column
+    require(identity not in nodes, "Inserted ladder element ID collides.")
+    left = following["left_connection"]
+    following_id = identities[following["id"]]
+    report = dict(operation=request["op"], ordinal=number, row_raw=row, title=network["title"],
+                  shifted_rows=shift, moved_elements=sum(old != new for old, new in identities.items()),
+                  series=dict(cursor_steps=index, original_right_id=following["id"],
+                              previous_id=chain[index-1]["id"] if index else None, following_id=following_id))
+    if parallel is not None:
+        join = next(group for group in groups if group["id"] == left)
+        report["series"]["parallel_branch_ids"] = sorted(join["right_elements"])
+    if wire:
+        record = _element(7, row, column, 1, 2, "", left, cursor, vertical=parallel is not None)
+    elif comparison:
+        report["comparison"] = dict(id=identity, row_raw=row, column_raw=column, instruction=request["instruction"],
+                                     left=request["left"], right=request["right"])
+        record = _comparison_record(report["comparison"], left, cursor)
+    else:
+        report["contact"] = dict(id=identity, column_raw=column, width=width, type=request["type"],
+                                 operand=request["operand"])
+        record = _element(CONTACT_KINDS[request["type"]], row, column, width, height, request["operand"], left, cursor,
+                          vertical=parallel is not None)
+    inserted = {identity: record}
+    connections = _relocated_groups(groups, identities)
+    group = next(group for group in connections if group["id"] == left)
+    group["left_elements"] = [identity if member == following_id else member for member in group["left_elements"]]
+    connections.append(dict(id=cursor, left_elements=[following_id], right_elements=[identity], flag_raw=0))
+    networks = [dict(item, row_raw=item["row_raw"] + (shift if item["row_raw"] >= cut else 0))
+                for item in before["networks"]]
+    networks[number - 1].update(element_count=network["element_count"] + 1,
+                                non_comment_element_count=network["non_comment_element_count"] + 1)
+    return nodes, identities, inserted, connections, networks, before.get("pre_mapping_rows_raw", []), report
+
+
+def _parallel_leg_insertion(before, request, following, branches, *, wire):
+    number = request["network"]
+    network = before["networks"][number - 1]
+    top, selected = network["row_raw"] + 1, following["id"]
+    count = len(branches["parallel_contacts"])
+    branch_ids = [(top + 2 * index) * 100 for index in range(count)]
+    require(selected in branch_ids and request["type"] in ("normally_open", "normally_closed")
+            and len(request["operand"]) <= 13 and len(before["elements"]) + count <= ladder.MAX_RECORDS,
+            "A selected parallel branch takes one ordinary single-column contact.")
+    members = [node for node in before["elements"]
+               if node["network_marker_ordinal"] == number and node["kind_raw"] != 11]
+    groups, cursor = _rung_cursor(before, count)
+    drawing = set(before.get("drawing_connection_ids", ()))
+    member_ids = {node["id"] for node in members}
+    retired_drawing = [group["id"] for group in groups if group["id"] in drawing
+                       and member_ids.intersection(group["left_elements"] + group["right_elements"])]
+    groups = [group for group in groups if group["id"] not in retired_drawing]
+    links = {identity: cursor + index for index, identity in enumerate(branch_ids)}
+    identities = {node["id"]: node["id"] for node in before["elements"]}
+    identities.update({node["id"]: node["id"] + 1 for node in members})
+    nodes = {node["id"]: node for node in before["elements"]
+             if node["network_marker_ordinal"] != number or node["kind_raw"] == 11}
+    for node in members:
+        identity = identities[node["id"]]
+        prefix = list(node["prefix_fields_raw"])
+        prefix[0], prefix[3], prefix[6] = identity, node["column_raw"] + 1, identity
+        prefix[10] = links.get(node["id"], node["left_connection"])
+        require(identity not in nodes, "Shifted branch element IDs collide.")
+        nodes[identity] = dict(node, id=identity, column_raw=prefix[3], left_connection=prefix[10],
+                               prefix_fields_raw=prefix)
+    require(not set(branch_ids).intersection(nodes), "Parallel branch inlet IDs collide.")
+    inserted = {}
+    for identity, link in links.items():
+        activate = identity == selected and not wire
+        kind = CONTACT_KINDS[request["type"]] if activate else 7
+        text = request["operand"] if activate else ""
+        inserted[identity] = _element(kind, identity // 100, 0, 1, 2, text, right=link)
+    connections = _relocated_groups(groups, identities)
+    old_inlets = {identities[identity]: identity for identity in branch_ids}
+    connections[0]["left_elements"] = [old_inlets.get(identity, identity) for identity in connections[0]["left_elements"]]
+    connections.extend(dict(id=link, left_elements=[identities[identity]], right_elements=[identity], flag_raw=0)
+                       for identity, link in links.items())
+    networks = list(before["networks"])
+    networks[number - 1] = dict(network, element_count=network["element_count"] + count,
+                                non_comment_element_count=network["non_comment_element_count"] + count)
+    report = dict(operation=request["op"], ordinal=number, row_raw=following["row_raw"], title=network["title"],
+                  shifted_rows=0, moved_elements=len(members),
+                  series=dict(cursor_steps=0, original_right_id=selected, previous_id=None,
+                              following_id=identities[selected], branch_inlets=branch_ids),
+                  contact=dict(id=selected, column_raw=0, width=1, type=request["type"], operand=request["operand"]))
+    if retired_drawing:
+        report["removed_drawing_connection_ids"] = retired_drawing
+    return nodes, identities, inserted, connections, networks, before.get("pre_mapping_rows_raw", []), report
+
+
+def verify_series_comparison(before, after, request):
+    return _verify_rung_insertion(before, after, _series_insertion_model(before, request))
+
+
+def _write_series_insertion(raw, before, model):
+    nodes, identities, inserted, connections, networks, auxiliary, _ = model
+    candidate = _write_relocated_rung(raw, before, nodes, identities, inserted, connections, networks, auxiliary)
+    require(len(candidate) <= MAX_NATIVE_SIZE, "Serial insertion candidate exceeds the native archive size limit.")
+    return candidate
+
+
+def insert_series_comparison(raw, request, *, fb=False, allow_execute_relocation=False):
+    request = series_comparison_intent(request)
+    return _insert_series_device(raw, request, fb=fb, allow_execute_relocation=allow_execute_relocation)
+
+
+def verify_series_contact_insert(before, after, request):
+    return _verify_rung_insertion(before, after, _series_insertion_model(before, request))
+
+
+def insert_series_contact(raw, request, *, fb=False):
+    request = series_contact_insert_intent(request)
+    return _insert_series_device(raw, request, fb=fb)
+
+
+def _insert_series_device(raw, request, *, fb, allow_execute_relocation=False):
+    require(fb or is_archive_62(raw), "Serial insertion requires a standalone 6.2 LD archive.")
+    before = execute_insert_document(raw, fb=fb)
+    model = _series_insertion_model(before, request, allow_execute_relocation=allow_execute_relocation)
+    candidate = _write_series_insertion(raw, before, model)
+    return candidate, _verify_rung_insertion(before, execute_insert_document(candidate, fb=fb), model)
+
+
+def series_insertion_wire_stage(raw, request, *, fb=False):
+    before = execute_insert_document(raw, fb=fb)
+    model = _series_insertion_model(before, request, wire=True)
+    return execute_insert_document(_write_series_insertion(raw, before, model), fb=fb)
+
+
+def _serial_contact_removal_model(before, request, *, allow_execute_relocation=False):
+    number = request["network"]
+    selected, anchor = _anchored_node(before, request)
+    require(selected["text"] == request["expected"], "Original contact text differs at " + anchor + ".")
+    parallel = None
+    if selected["kind_raw"] in (0, 1) and selected["prefix_fields_raw"][8] == 1:
+        parallel = next(((coil, contacts) for common, coil, contacts in _parallel_common_rungs(before)
+                         if common is selected), None)
+    if parallel is not None:
+        coil, contacts = parallel
+        network, row = before["networks"][number - 1], selected["row_raw"]
+        chain = [contacts[0], selected, coil]
+    else:
+        network, row, chain, _ = _verified_serial_row(before, number)
+    require(selected in chain[:-1], "Select a contact in the serial row.")
+    require(len(chain) >= 3, "Deleting the contact must leave at least one condition before the coil.")
+    index = chain.index(selected)
+    references = []
+    if selected["kind_raw"] == 14 and not any(node["kind_raw"] == 14 for node in chain if node is not selected):
+        cut = before["networks"][number]["row_raw"] if number < len(before["networks"]) else before["row_extent_raw"]
+        references = sorted(ref for ref, position in execute_locations(before).items() if position[0] >= cut)
+        require(not references or allow_execute_relocation,
+                "Compiling the shorter rung could move an EXECUTE block that requires paired HCP relocation.")
+        require(not references or cut - network["row_raw"] == 7,
+                "EXECUTE comparison removal requires the observed seven drawing rows.")
+    groups, _ = _rung_cursor(before, 0)
+    suffix = chain[index + 1:]
+    nodes = {node["id"]:node for node in before["elements"] if node is not selected and node not in suffix}
+    identities = {identity:identity for identity in nodes}
+    left, right = selected["left_connection"], selected["right_connection"]
+    successor = suffix[0]
+    for old in suffix:
+        prefix = list(old["prefix_fields_raw"])
+        column = old["column_raw"] - selected["layout_u16_raw"]
+        identity = row * 100 + column
+        require(identity not in nodes, "Shifted ladder element IDs collide.")
+        prefix[0], prefix[3], prefix[6] = identity, column, identity
+        if old is successor:
+            prefix[10] = left
+            if parallel is not None:
+                prefix[8] = 1
+        identities[old["id"]] = identity
+        nodes[identity] = dict(old, id=identity, column_raw=column, left_connection=prefix[10],
+                               prefix_fields_raw=prefix)
+    groups = [dict(group, left_elements=[successor["id"] if member == selected["id"] else member
+                                          for member in group["left_elements"]])
+              if group["id"] == left else group for group in groups if group["id"] != right]
+    groups = _relocated_groups(groups, identities)
+    cursor = 1 + max(group["id"] for group in groups)
+    networks = list(before["networks"])
+    networks[number - 1] = dict(network, element_count=network["element_count"] - 1,
+                                non_comment_element_count=network["non_comment_element_count"] - 1)
+    report = dict(operation=request["op"], ordinal=number, row_raw=row, title=network["title"],
+                  removed=dict(id=selected["id"], text=selected["text"], kind_raw=selected["kind_raw"],
+                               column_raw=selected["column_raw"], width=selected["layout_u16_raw"]),
+                  series=dict(cursor_steps=index, previous_id=chain[index - 1]["id"] if index else None,
+                              following_id=identities[successor["id"]], following_text=successor["text"]))
+    if parallel is not None:
+        report["series"]["parallel_branch_ids"] = sorted(node["id"] for node in contacts)
+    if references:
+        report["compile_execute_relocation"] = dict(references=references, row_shift=-4)
+    return nodes, identities, groups, networks, cursor, report
+
+
+def series_contact_delete_readback(document, report):
+    link = report["series"]
+    if "branch_inlets" in link:
+        wire, _ = _anchored_node(document, dict(network=report["ordinal"], element_id=report["removed"]["id"]))
+        require(wire["kind_raw"] == 7 and any(
+            [pair[0]["id"] for pair in branches] == link["branch_inlets"]
+            and any(wire in pair and any(n["text"] == link["retained_contact"] for n in pair) for pair in branches)
+            for _, branches in _parallel_leg_networks(document)),
+            "The horizontal wire or original parallel branch differs after removing the contact.")
+        return dict(report, series=dict(link, left_connection=wire["left_connection"],
+                                       right_connection=wire["right_connection"]))
+    following, _ = _anchored_node(document, dict(network=report["ordinal"], element_id=link["following_id"]))
+    connection = following["left_connection"]
+    require(following["text"] == link["following_text"]
+            and following["column_raw"] == report["removed"]["column_raw"],
+            "The retained downstream element differs from the planned serial deletion.")
+    if "parallel_branch_ids" in link:
+        _verify_parallel_series_merge(document, link, following)
+    elif link["previous_id"] is None:
+        require(connection == 0, "The retained first element is not connected to the left rail.")
+    else:
+        previous, _ = _anchored_node(document, dict(network=report["ordinal"], element_id=link["previous_id"]))
+        require(previous["right_connection"] == connection != 0, "The retained serial connection is not joined.")
+    return dict(report, series=dict(link, connection=connection))
+
+
+def _verify_series_contact_deletion(before, after, model):
+    nodes, _, groups, networks, cursor, report = model
+    require({node["id"]: _element_content(node) for node in after["elements"]}
+            == {identity: _element_content(node) for identity, node in nodes.items()}
+            and after["networks"] == networks and after["connections"] == groups
+            and after["next_connection_raw"] == cursor
+            and all(after.get(key) == before.get(key) for key in ("program_name", "variables", "row_extent_raw",
+                                                                 "pre_mapping_rows_raw")),
+            "Serial contact deletion changed unexpected protected records or connections.")
+    return series_contact_delete_readback(after, report)
+
+
+def verify_series_contact_deletion(before, after, request):
+    replacement = _parallel_leg_deletion(before, request)
+    if replacement is not None:
+        node, wire, report = replacement
+        expected = ladder.element_record(ladder.Reader(wire, 0, len(wire)), standalone_62=True)
+        _verify_element_replacement(before, after, node, dict(node, **expected))
+        return series_contact_delete_readback(after, report)
+    return _verify_series_contact_deletion(before, after, _serial_contact_removal_model(before, request))
+
+
+def _parallel_leg_deletion(before, request):
+    selected, anchor = _anchored_node(before, request)
+    if selected["kind_raw"] not in (0, 1):
+        return None
+    for _, branches in _parallel_leg_networks(before):
+        for pair in branches:
+            if selected not in pair or any(node["kind_raw"] == 7 for node in pair):
+                continue
+            require(selected["text"] == request["expected"], "Original contact text differs at " + anchor + ".")
+            number, row, column = request["network"], selected["row_raw"], selected["column_raw"]
+            network = before["networks"][number - 1]
+            wire = _element(7, row, column, 1, 2, "", selected["left_connection"], selected["right_connection"])
+            other = pair[1 - column]
+            report = dict(operation=request["op"], ordinal=number, row_raw=row, title=network["title"],
+                          removed=dict(id=selected["id"], text=selected["text"], kind_raw=selected["kind_raw"],
+                                       column_raw=column, width=1),
+                          series=dict(cursor_steps=column, branch_inlets=[pair[0]["id"] for pair in branches],
+                                      retained_contact=other["text"]))
+            return selected, wire, report
+    return None
+
+
+def delete_series_contact(raw, request, *, fb=False, allow_execute_relocation=False):
+    request = series_contact_delete_intent(request)
+    require(fb or is_archive_62(raw), "Serial contact deletion requires a standalone 6.2 LD archive.")
+    before = execute_insert_document(raw, fb=fb)
+    replacement = _parallel_leg_deletion(before, request)
+    if replacement is not None:
+        node, wire, _ = replacement
+        candidate = raw[:node["record_offset"]] + wire + raw[node["record_end"]:]
+        return candidate, verify_series_contact_deletion(before, execute_insert_document(candidate, fb=fb), request)
+    model = _serial_contact_removal_model(before, request, allow_execute_relocation=allow_execute_relocation)
+    nodes, identities, groups, networks, cursor, _ = model
+    candidate = _write_relocated_rung(raw, before, nodes, identities, {}, groups, networks,
+                                      before.get("pre_mapping_rows_raw", []), next_connection=cursor)
+    return candidate, _verify_series_contact_deletion(before, execute_insert_document(candidate, fb=fb), model)
+
+
 def insert_execute_rung(raw, request, reference, *, fb=False, keep_row_cache=False):
     request = insert_execute_intent(request)
     require(fb or (raw.startswith(PROGRAM_ARCHIVE_62_PREFIX) and raw.endswith(ARCHIVE_62_TRAILER)),
@@ -2058,7 +3873,7 @@ def insert_execute_rung(raw, request, reference, *, fb=False, keep_row_cache=Fal
     row, cut, shift = execute_insert_geometry(before, number)
     extent = before["row_extent_raw"]
     groups, cursor = _rung_cursor(before, 2)
-    nodes, records, identities = _relocate_execute_suffix(raw, before, cut, shift)
+    nodes, identities = _relocate_rung_suffix(before, cut, shift)
     aux = []
     if keep_row_cache:
         # A native save of the combined header and rung keeps the compiled row cache until F7.
@@ -2072,32 +3887,19 @@ def insert_execute_rung(raw, request, reference, *, fb=False, keep_row_cache=Fal
         require(len(aux) == len(set(aux)) and aux[-1] < extent, "Inserted LD auxiliary row collides or exceeds the extent.")
     contact_id, execute_id = row * 100, row * 100 + 1
     require(not {contact_id, execute_id}.intersection(nodes), "Inserted LD element IDs already exist.")
-    originals = [dict(group, left_elements=[identities[n] for n in group["left_elements"]],
-                      right_elements=[identities[n] for n in group["right_elements"]]) for group in groups]
+    originals = _relocated_groups(groups, identities)
     originals[0]["left_elements"].append(contact_id)
     connections = [*originals, dict(id=cursor, left_elements=[execute_id], right_elements=[contact_id], flag_raw=0),
                    dict(id=cursor + 1, left_elements=[], right_elements=[execute_id], flag_raw=0)]
     new_records = _execute_records(row, request["contact"], request["source"], reference, cursor)
-    expected_networks = [dict(net, row_raw=net["row_raw"] + shift if net["row_raw"] >= cut else net["row_raw"])
-                         for net in networks]
-    expected_networks[number - 1].update(element_count=3, non_comment_element_count=2, only_comment_records=False)
-    network_rows = [net["row_raw"] for net in expected_networks]
-    require(network_rows[-1] < extent, "Shifted LD networks exceed the native row extent.")
-    start, _, trailer, mapping = frames(raw, before)
-    count = len(before["elements"])
-    original_mappings = struct.iter_unpack("<II", raw[mapping + 4:mapping + 4 + count * 8])
-    mappings = [struct.pack("<II", identities[identity], value) for identity, value in original_mappings]
-    mappings.extend(struct.pack("<II", identity, UNASSIGNED) for identity in (contact_id, execute_id))
-    candidate = b"".join((raw[:start], struct.pack("<H", count + 2), *records, *new_records,
-                          struct.pack("<I", len(connections)), *map(_group, connections), raw[trailer:trailer + 6],
-                          struct.pack("<2I", cursor + 2, len(network_rows)),
-                          struct.pack("<" + "H" * len(network_rows), *network_rows), struct.pack("<I", len(aux)),
-                          struct.pack("<" + "H" * len(aux), *aux), struct.pack("<I", count + 2), *mappings,
-                          raw[mapping + 4 + count * 8:]))
+    expected_networks = _relocated_rung_networks(networks, number, cut, shift)
+    candidate = _write_relocated_rung(raw, before, nodes, identities, dict(zip((contact_id, execute_id), new_records)),
+                                      connections, expected_networks, aux)
     after = execute_insert_document(candidate, fb=fb)
     inserted = sorted((n for n in after["elements"] if n["id"] in (contact_id, execute_id)), key=lambda n: n["id"])
     preserved = {n["id"]: _element_content(n) for n in after["elements"] if n["id"] not in (contact_id, execute_id)}
-    require(preserved == nodes and after["networks"] == expected_networks and after["connections"] == connections
+    require(preserved == {identity: _element_content(node) for identity, node in nodes.items()}
+            and after["networks"] == expected_networks and after["connections"] == connections
             and after.get("pre_mapping_rows_raw", []) == aux and after["next_connection_raw"] == cursor + 2
             and after["variables"] == before["variables"] and after["program_name"] == before["program_name"]
             and after["row_extent_raw"] == extent and _matches_element_records(inserted, new_records)
@@ -2476,16 +4278,18 @@ def _network_placements(document, request):
     return output, positions, limits
 
 
-def _reuse_network_element(node, position, limit, connection_ids, *, cloned, allow_execute=False):
+def _reuse_network_element(node, position, limit, connection_ids, *, cloned, allow_execute=False, mixed=False):
     ordinal, delta = position
     row, column = node["row_raw"], node["column_raw"]
     prefix, tail = list(node["prefix_fields_raw"]), node["tail_fields_raw"]
     kind, identity = node["kind_raw"], node["id"]
     supported = kind in (0, 1, 2, 3, 5, 6, 8, 11, 14, 15) or (allow_execute and kind == 17)
     simple = kind in (0, 1, 2, 3, 6, 8, 11) or kind == 5 and node["text"].split(" ", 1)[0] in ("SET", "RST")
+    if mixed and kind == 7:
+        supported = simple = True
     require(supported and (not cloned or simple) and 0 <= column < 100 and identity == row * 100 + column
             and prefix[2] == 0 and prefix[6] == identity and prefix[7] == prefix[9] == 0
-            and (prefix[8] == 0 or prefix[8] == 1 and kind == 6)
+            and (prefix[8] == 0 or prefix[8] == 1 and (kind == 6 or mixed and kind in (0, 1)))
             and prefix[5] == (node["network_marker_ordinal"] if kind == 11 else 0)
             and node["mapping_value_raw"] == UNASSIGNED and tail[1] > 0 and row + tail[1] <= limit
             and (kind == 15 or tail[2] == UNASSIGNED),
@@ -2511,6 +4315,7 @@ def _reuse_network_model(document, request, *, allow_execute=False):
     source = request["network"]
     cloning = request["op"] == "copy_network"
     affected = {old for (old, clone), (ordinal, delta) in placements.items() if clone or delta or old != ordinal}
+    mixed = dict(_mixed_parallel_networks(document))
     cloned_groups = []
     for group in groups:
         members = {by_id[identity] for identity in group["left_elements"] + group["right_elements"]}
@@ -2529,7 +4334,7 @@ def _reuse_network_model(document, request, *, allow_execute=False):
         position = placements[old, False]
         changed = (node if position == (old, 0) else
                    _reuse_network_element(node, position, limits[old - 1], {}, cloned=False,
-                                          allow_execute=allow_execute))
+                                          allow_execute=allow_execute, mixed=old in mixed))
         records.append(changed)
         origins.append(node)
         moved[node["id"]] = changed["id"]
@@ -2537,7 +4342,7 @@ def _reuse_network_model(document, request, *, allow_execute=False):
         for node in nodes:
             if node["network_marker_ordinal"] == source:
                 duplicate = _reuse_network_element(node, placements[source, True], limits[source - 1],
-                                                   clone_connections, cloned=True)
+                                                   clone_connections, cloned=True, mixed=source in mixed)
                 records.append(duplicate)
                 origins.append(node)
                 cloned[node["id"]] = duplicate["id"]
@@ -2563,6 +4368,8 @@ def _reuse_network_model(document, request, *, allow_execute=False):
     detail = dict(operation=request["op"], source_ordinal=source, anchor_ordinal=request["anchor_network"],
                   ordinal=placements[source, cloning][0], network_count=len(networks), execution_order=order,
                   elements_copied=len(cloned), connections_allocated=len(cloned_groups))
+    if source in mixed:
+        detail["mixed_parallel_branches"] = mixed[source]
     return dict(document, elements=records, networks=networks, connections=connections,
                 next_connection_raw=cursor + len(cloned_groups)), origins, detail
 
@@ -2574,11 +4381,12 @@ def verify_network_reuse(before, after, request, *, allow_execute=False):
     return detail
 
 
-def parallel_network_intent(document, ordinal):
-    """Read the supported two contacts on the left rail feeding one ordinary coil."""
+def parallel_network_intent(document, ordinal, *, allow_three=False):
+    """Read an observed parallel network feeding an ordinary coil."""
     network = document["networks"][ordinal - 1]
     members = [node for node in document["elements"] if node["network_marker_ordinal"] == ordinal]
-    if len(members) != 4:
+    three = len(members) == 6
+    if len(members) != 4 and not (allow_three and three):
         return None
     row = network["row_raw"] + 1
     coils = [node for node in members if node["id"] == row * 100 + 1 and node["kind_raw"] == 6]
@@ -2590,13 +4398,316 @@ def parallel_network_intent(document, ordinal):
              else document["row_extent_raw"])
     nodes = {node["id"]: node for node in members}
     groups = {group["id"]: group for group in document["connections"]}
-    require(row + 4 <= limit and _parallel_branch_row(coil, nodes, groups) == row + 2,
-            "The two-branch source network has unsupported native records or connections.")
+    if three:
+        require(row + 6 <= limit and any(identity == coil["id"] for identity, _ in _three_parallel_networks(document)),
+                "The three-branch source network has unsupported native records or connections.")
+    else:
+        require(row + 4 <= limit and _parallel_branch_row(coil, nodes, groups) == row + 2,
+                "The two-branch source network has unsupported native records or connections.")
     contact_kinds = {value: key for key, value in CONTACT_KINDS.items()}
     contacts = [dict(type=contact_kinds[node["kind_raw"]], operand=node["text"])
-                for node in (nodes[row * 100], nodes[(row + 2) * 100])]
+                for node in (nodes[(row + offset) * 100] for offset in ((0, 2, 4) if three else (0, 2)))]
     return coil_intent(dict(op="insert_coil_rung", network=ordinal, coil=coil["text"],
                             parallel_contacts=contacts))
+
+
+def parallel_contacts_intent(value):
+    require(type(value) is dict and set(value) == {"op", "network", "coil", "expected", "value"}
+            and value["op"] == "set_parallel_contacts",
+            "Expected network, coil, expected and value for set_parallel_contacts.")
+    for field in ("expected", "value"):
+        coil_intent(dict(op="insert_coil_rung", network=value["network"], coil=value["coil"],
+                         contacts=value[field]))
+    before, after = value["expected"], value["value"]
+    shared = min(len(before), len(after))
+    require(abs(len(before) - len(after)) == 1 and before[:shared] == after[:shared],
+            "Add or remove only the last branch of a one-, two- or three-contact rung.")
+    return value
+
+
+def _is_first_parallel_change(request):
+    return min(len(request["expected"]), len(request["value"])) == 1
+
+
+def _first_parallel_change(document, request, *, stage=None, allow_execute_relocation=False):
+    number = request["network"]
+    networks = document["networks"]
+    require(number <= len(networks), "Expected one existing network.")
+    network = networks[number - 1]
+    row = network["row_raw"] + 1
+    adding = len(request["value"]) == 2
+    if adding:
+        _, _, members, width = _verified_serial_row(document, number)
+        upper, coil = members[0], members[-1]
+        first = request["expected"][0]
+        require(len(members) == 2 and width == 2 and upper["kind_raw"] == CONTACT_KINDS[first["type"]]
+                and upper["text"] == first["operand"] and coil["text"] == request["coil"],
+                "Existing coil or single contact differs from expected.")
+    else:
+        before = parallel_network_intent(document, number)
+        require(before is not None and before["parallel_contacts"] == request["expected"]
+                and before["coil"] == request["coil"], "Existing coil or ordered parallel contacts differ from expected.")
+    extent = document["row_extent_raw"]
+    successor = networks[number] if number < len(networks) else None
+    cut = successor["row_raw"] if successor else extent
+    shift = max(0, row + 4 - cut) if adding else 0
+    require(not shift or (shift == 2 and successor is not None and networks[-1]["row_raw"] + shift < extent),
+            "Expected two available drawing rows or a qualified following network to move.")
+    require(row + 4 <= extent and (not adding or len(document["elements"]) < ladder.MAX_RECORDS),
+            "The second branch exceeds native drawing rows or record capacity.")
+    require(not (shift or not adding) or allow_execute_relocation
+            or not any(pos[0] >= cut for pos in execute_locations(document).values()),
+            "Moving following rows would affect an EXECUTE block that requires paired HCP relocation.")
+    if _one_retired_connection(document):
+        groups, cursor = document["connections"], document["next_connection_raw"]
+        require(cursor <= UNASSIGNED - int(stage == "detached"), "The branch connection cursor exceeds native capacity.")
+    else:
+        groups, cursor = _rung_cursor(document, int(stage == "detached"))
+    nodes, identities = _relocate_rung_suffix(document, cut, shift)
+    networks = [dict(net, row_raw=net["row_raw"] + (shift if net["row_raw"] >= cut else 0)) for net in networks]
+    connections = _relocated_groups(groups, identities)
+    coil = nodes[row * 100 + 1]
+    branch = (row + 2) * 100
+    join = coil["left_connection"]
+    inserted = {}
+    if stage != "expanded":
+        rail = next(group for group in connections if group["id"] == 0)
+        feed = next(group for group in connections if group["id"] == join)
+        connected = adding and stage is None
+        prefix = list(coil["prefix_fields_raw"])
+        prefix[8] = int(connected)
+        nodes[coil["id"]] = dict(coil, prefix_fields_raw=prefix)
+        if adding:
+            require(branch not in nodes, "The new branch drawing row is already occupied.")
+            contact = request["value"][1]
+            inserted[branch] = _element(CONTACT_KINDS[contact["type"]], row+2, 0, 1, 2, contact["operand"],
+                                         right=join if connected else cursor)
+            rail["left_elements"].append(branch)
+            if connected:
+                feed["right_elements"].append(branch)
+        else:
+            feed["right_elements"].remove(branch)
+            if stage == "detached":
+                lower = nodes[branch]
+                fields = list(lower["prefix_fields_raw"])
+                fields[11] = cursor
+                nodes[branch] = dict(lower, prefix_fields_raw=fields, right_connection=cursor)
+            else:
+                rail["left_elements"].remove(branch)
+                del nodes[branch]
+                del identities[branch]
+        if stage == "detached":
+            connections.append(dict(id=cursor, left_elements=[], right_elements=[branch], flag_raw=0))
+            cursor += 1
+        delta = 1 if adding else 0 if stage == "detached" else -1
+        networks[number-1].update(element_count=network["element_count"] + delta,
+                                  non_comment_element_count=network["non_comment_element_count"] + delta)
+    report = dict(operation=request["op"], ordinal=number, row_raw=row, title=network["title"],
+                  coil=dict(id=coil["id"], type="ordinary", operand=coil["text"]),
+                  previous_contacts=request["expected"],
+                  parallel_contacts=[dict(contact, id=(row + 2*i) * 100) for i, contact in enumerate(request["value"])],
+                  join_connection=join, shifted_rows=shift,
+                  row_successor=dict(row_raw=cut, marker_ordinal=number + 1) if shift else None)
+    return nodes, identities, inserted, connections, networks, cursor, report
+
+
+def _verify_first_parallel_change(before, after, model):
+    nodes, _, inserted, groups, networks, cursor, report = model
+    original = {node["id"]: _element_content(node) for node in after["elements"] if node["id"] not in inserted}
+    added = [node for node in after["elements"] if node["id"] in inserted]
+    require(original == {identity: _element_content(node) for identity, node in nodes.items()}
+            and _matches_element_records(added, inserted.values())
+            and after["networks"] == networks and after["connections"] == groups and after["next_connection_raw"] == cursor
+            and all(after.get(key) == before.get(key) for key in ("program_name", "variables", "row_extent_raw",
+                                                                 "pre_mapping_rows_raw")),
+            "First parallel branch edit changed the protected diagram or connection endpoints.")
+    return coil_readback(after, report)
+
+
+def _write_first_parallel_change(raw, before, model):
+    nodes, identities, inserted, groups, networks, cursor, _ = model
+    result = _write_relocated_rung(raw, before, nodes, identities, inserted, groups, networks,
+                                   before.get("pre_mapping_rows_raw", []), next_connection=cursor)
+    require(len(result) <= MAX_NATIVE_SIZE, "First parallel branch edit exceeds the archive limit.")
+    return result
+
+
+def first_parallel_editor_stage(raw, request, *, fb=False, stage):
+    require(stage in ("expanded", "detached"), "Unknown first parallel branch editor stage.")
+    before = execute_insert_document(raw, fb=fb)
+    model = _first_parallel_change(before, request, stage=stage)
+    return execute_insert_document(_write_first_parallel_change(raw, before, model), fb=fb)
+
+
+def _third_parallel_expansion(before, request, *, allow_execute_relocation=False):
+    number = request["network"]
+    networks = before["networks"]
+    if len(request["value"]) != 3 or number >= len(networks):
+        return None
+    cut = networks[number]["row_raw"]
+    shift = networks[number-1]["row_raw"] + 7 - cut
+    if shift <= 0:
+        return None
+    require(shift == 2 and networks[-1]["row_raw"] + shift < before["row_extent_raw"],
+            "Expected two available drawing rows or a qualified following network for a third branch.")
+    require(allow_execute_relocation or not any(position[0] >= cut for position in execute_locations(before).values()),
+            "Moving following rows would affect an EXECUTE block that requires paired HCP relocation.")
+    nodes, identities = _relocate_rung_suffix(before, cut, shift)
+    groups = _relocated_groups(before["connections"], identities)
+    moved = [dict(net, row_raw=net["row_raw"] + (shift if net["row_raw"] >= cut else 0)) for net in networks]
+    report = dict(shifted_rows=shift, row_successor=dict(row_raw=cut, marker_ordinal=number+1))
+    return nodes, identities, groups, moved, report
+
+
+def expand_third_parallel_branch(raw, before, request, *, fb, allow_execute_relocation=False):
+    """Prepare the two drawing rows AutoShop inserts before the following network."""
+    model = _third_parallel_expansion(before, request, allow_execute_relocation=allow_execute_relocation)
+    if model is None:
+        return raw, before
+    nodes, identities, groups, moved, _ = model
+    expanded = _write_relocated_rung(raw, before, nodes, identities, {}, groups, moved,
+                                    before.get("pre_mapping_rows_raw", []))
+    after = execute_insert_document(expanded, fb=fb)
+    require({node["id"]: _element_content(node) for node in after["elements"]}
+            == {identity: _element_content(node) for identity, node in nodes.items()}
+            and after["networks"] == moved and after["connections"] == groups
+            and all(after.get(field) == before.get(field) for field in ("program_name", "variables",
+                     "row_extent_raw", "next_connection_raw", "pre_mapping_rows_raw")),
+            "Expanding the parallel rung changed protected records or connection endpoints.")
+    return expanded, after
+
+
+def _parallel_contact_change(document, request):
+    number = request["network"]
+    require(1 <= number <= len(document["networks"]), "Expected one existing parallel network.")
+    original = parallel_network_intent(document, number, allow_three=True)
+    require(original is not None and original["coil"] == request["coil"]
+            and original["parallel_contacts"] == request["expected"],
+            "Existing coil or ordered parallel contacts differ from expected.")
+    network = document["networks"][number-1]
+    row = network["row_raw"] + 1
+    branch, continuation = (row+4)*100, (row+2)*100+1
+    nodes = {node["id"]: node for node in document["elements"]}
+    groups = document["connections"]
+    require(_observed_connection_cursor(document) or _one_retired_connection(document),
+            "The parallel rung connection cursor has an unsupported layout.")
+    coil = nodes[row*100+1]
+    join = coil["left_connection"]
+    adding = len(request["value"]) == 3
+    changed_ids = {branch, continuation}
+    if adding:
+        limit = (document["networks"][number]["row_raw"] if number < len(document["networks"])
+                 else document["row_extent_raw"])
+        require(row+6 <= limit and changed_ids.isdisjoint(nodes),
+                "The existing rung needs two free drawing rows for a third branch.")
+        contact = request["value"][-1]
+        records = (_element(8, row+2, 1, 1, 2, ""),
+                   _element(CONTACT_KINDS[contact["type"]], row+4, 0, 1, 2, contact["operand"], right=join))
+    else:
+        require(all(branch not in group["right_elements"] or group["id"] == join for group in groups)
+                and all(branch not in group["left_elements"] or group["id"] == 0 for group in groups)
+                and all(continuation not in group["left_elements"] + group["right_elements"] for group in groups),
+                "The last branch or its drawing is linked outside the selected parallel rung.")
+        require(row+4 not in document.get("pre_mapping_rows_raw", ()),
+                "The last branch has a compiled drawing-row entry that requires a separate native profile.")
+        records = ()
+
+    def members(ids):
+        return [*ids, branch] if adding else [identity for identity in ids if identity != branch]
+
+    connections = [dict(group, left_elements=members(group["left_elements"])) if group["id"] == 0 else
+                   dict(group, right_elements=members(group["right_elements"])) if group["id"] == join else group
+                   for group in groups]
+    report = dict(operation=request["op"], ordinal=number, title=network["title"], row_raw=row,
+                  coil=dict(id=coil["id"], type="ordinary", operand=coil["text"]),
+                  previous_contacts=request["expected"],
+                  parallel_contacts=[dict(contact, id=(row+2*i)*100) for i, contact in enumerate(request["value"])],
+                  join_connection=join)
+    return (continuation, branch), records, connections, report
+
+
+def verify_parallel_contacts(before, after, request, *, allow_execute_relocation=False):
+    if _is_first_parallel_change(request):
+        return _verify_first_parallel_change(before, after, _first_parallel_change(
+            before, request, allow_execute_relocation=allow_execute_relocation))
+    expansion = _third_parallel_expansion(before, request, allow_execute_relocation=allow_execute_relocation)
+    if expansion is not None:
+        nodes, _, groups, networks, geometry = expansion
+        before = dict(before, elements=list(nodes.values()), networks=networks, connections=groups)
+    else:
+        geometry = {}
+    ids, records, groups, report = _parallel_contact_change(before, request)
+    networks = list(before["networks"])
+    ordinal = report["ordinal"] - 1
+    network = networks[ordinal]
+    delta = len(ids) if records else -len(ids)
+    networks[ordinal] = dict(network, element_count=network["element_count"]+delta,
+                             non_comment_element_count=network["non_comment_element_count"]+delta)
+    retained, added = {}, {}
+    for node in after["elements"]:
+        if node["id"] in ids:
+            added[node["id"]] = node
+        else:
+            retained[node["id"]] = _element_content(node)
+    require(len(added) == len(records) and _matches_element_records([added[i] for i in ids if i in added], records)
+            and retained == {node["id"]: _element_content(node) for node in before["elements"] if node["id"] not in ids}
+            and after["networks"] == networks and after["connections"] == groups
+            and all(after.get(key) == before.get(key) for key in ("program_name", "variables", "row_extent_raw",
+                                                                 "next_connection_raw", "pre_mapping_rows_raw")),
+            "Existing LD branch write failed the complete diagram and connection readback.")
+    return coil_readback(after, dict(report, **geometry))
+
+
+def set_parallel_contacts(raw, request, *, fb=False, allow_execute_relocation=False):
+    request = parallel_contacts_intent(request)
+    require(raw.endswith(ARCHIVE_62_TRAILER + bytes(4)) if fb else is_archive_62(raw),
+            "Editing an existing parallel rung requires an observed 6.2 native ladder archive.")
+    before = execute_insert_document(raw, fb=fb)
+    if _is_first_parallel_change(request):
+        model = _first_parallel_change(before, request, allow_execute_relocation=allow_execute_relocation)
+        candidate = _write_first_parallel_change(raw, before, model)
+        return candidate, _verify_first_parallel_change(before, execute_insert_document(candidate, fb=fb), model)
+    original = before
+    raw, before = expand_third_parallel_branch(raw, before, request, fb=fb,
+                                               allow_execute_relocation=allow_execute_relocation)
+    ids, added, groups, _ = _parallel_contact_change(before, request)
+    start, _, trailer, mapping = frames(raw, before)
+    nodes = before["elements"]
+    records = [raw[node["record_offset"]:node["record_end"]] for node in nodes if node["id"] not in ids]
+    end = mapping + 4 + 8*len(nodes)
+    mappings = [struct.pack("<II", identity, value)
+                for identity, value in struct.iter_unpack("<II", raw[mapping+4:end]) if identity not in ids]
+    mappings.extend(struct.pack("<II", identity, UNASSIGNED) for identity in ids[:len(added)])
+    count = len(records) + len(added)
+    require(len(mappings) == count and count <= ladder.MAX_RECORDS, "Invalid parallel branch record or mapping count.")
+    candidate = b"".join((raw[:start], struct.pack("<H", count), *records, *added,
+                          struct.pack("<I", len(groups)), *map(_group, groups), raw[trailer:mapping],
+                          struct.pack("<I", count), *mappings, raw[end:]))
+    require(len(candidate) <= MAX_NATIVE_SIZE, "Existing branch edit exceeds the native archive size limit.")
+    return candidate, verify_parallel_contacts(original, execute_insert_document(candidate, fb=fb), request,
+                                                allow_execute_relocation=allow_execute_relocation)
+
+
+def detached_parallel_contact_stage(three, report):
+    """Expected live graph between inserting/removing the lower drawing and its vertical join."""
+    row = report["row_raw"]
+    terminal = (row+4)*100
+    drawing = (row+2)*100+1
+    unattached = max(group["id"] for group in three["connections"]) + 1
+    join = next(node["right_connection"] for node in three["elements"] if node["id"] == terminal)
+    elements = []
+    for node in three["elements"]:
+        if node["id"] == drawing:
+            continue
+        if node["id"] == terminal:
+            prefix = list(node["prefix_fields_raw"])
+            prefix[-1] = unattached
+            node = dict(node, prefix_fields_raw=prefix, right_connection=unattached)
+        elements.append(node)
+    groups = [dict(group, right_elements=[identity for identity in group["right_elements"] if identity != terminal])
+              if group["id"] == join else group for group in three["connections"]]
+    groups.append(dict(id=unattached, left_elements=[], right_elements=[terminal], flag_raw=0))
+    return dict(three, elements=elements, connections=groups)
 
 
 def serial_network_intent(document, ordinal):
@@ -2762,6 +4873,8 @@ def _protected(document, count, *, normalize_loaded, include_mapping):
                         n.get("mapping_value_raw") if include_mapping else None)
     partitions = Counter()
     for g in document["connections"]:
+        if g["id"] in document.get("drawing_connection_ids", ()):
+            continue
         left = tuple(sorted(keys[i] for i in g["left_elements"] if i in keys))
         right = tuple(sorted(keys[i] for i in g["right_elements"] if i in keys))
         if left or right:

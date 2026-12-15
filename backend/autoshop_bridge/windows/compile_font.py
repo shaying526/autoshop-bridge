@@ -20,7 +20,7 @@ class BitmapHeader(ctypes.Structure):
 class CompileFont:
     """GDI probe for the observed 12-pixel SimSun profile. No renderer fallback."""
 
-    width = 769
+    width = 1537
     height = _GLYPH_HEIGHT + 1
 
     def __init__(self):
@@ -44,6 +44,7 @@ class CompileFont:
         self.gdi = dll
         self.measure = lru_cache(maxsize=512)(self._measure)
         self.columns = lru_cache(maxsize=512)(self._columns)
+        self.error_glyphs = lru_cache(maxsize=1)(self._error_glyphs)
 
     def __enter__(self):
         self.old_bitmap = self.old_font = self.bitmap = self.font = None
@@ -70,6 +71,7 @@ class CompileFont:
     def __exit__(self, *_):
         self.measure.cache_clear()
         self.columns.cache_clear()
+        self.error_glyphs.cache_clear()
         if self.dc:
             if self.old_font:
                 self.gdi.SelectObject(self.dc, self.old_font)
@@ -99,3 +101,25 @@ class CompileFont:
         return tuple(sum(1 << y for y in range(_GLYPH_HEIGHT)
                          if not pixels[(self.width * y + x) * 4])
                      for x in range(min(self.width - 1, self.measure(value) + 1)))
+
+    def _error_glyphs(self):
+        # SimSun uses six or twelve columns in the observed pane. Render
+        # with a leading space to retain the one-column overhang of 'M'.
+        alphabet = {chr(value) for value in range(32, 127)}
+        for lead in range(0x81, 0xff):
+            for trail in range(0x40, 0xff):
+                try:
+                    alphabet.add(bytes((lead, trail)).decode('gbk'))
+                except UnicodeDecodeError:
+                    continue
+        glyphs = {}
+        for character in sorted(alphabet):
+            width = self.measure(character)
+            if width not in (6, 12):
+                continue
+            mask = self.columns(' ' + character + ' ')
+            body = mask[6:6 + width]
+            if any(mask[:5]) or any(mask[6 + width:]) or (not any(body) and character != ' '):
+                continue
+            glyphs.setdefault(body[:-1], []).append((character, mask[5], body[-1]))
+        return glyphs

@@ -27,8 +27,38 @@ PROFILE = "experimental-ld-fb-record-inspection-v1"
 MAX_RECORDS = 4096
 MAX_PREFIX = 256 * 1024
 ELEMENT_FIELDS = struct.Struct("<IIHIIHIIIIII")
-PROJECT_CALL_LAYOUTS_62 = {(1, 1): (5, 4), (2, 3): (6, 8)}
+PROJECT_CALL_LAYOUTS_62 = {(1, 1): (5, 4), (2, 1): (5, 6), (2, 3): (6, 8), (21, 8): (4, 34)}
 _STANDALONE_PROJECT_CALL_COMPACT_62 = (5, 8)
+COMPARISON_CONTACTS = frozenset(prefix + operator for prefix in ("LD", "LDD")
+                               for operator in ("=", "<>", "<", ">", "<=", ">="))
+COMPARISON_DESCRIPTORS = ("比较数1|1|0", "比较数2|1|0")
+_MOVE_LAYOUT_62 = (5, 4, (1, 1), ("数据源|1|0", "数据复制目的地|1|1"))
+_INCREMENT_LAYOUT_62 = (4, 4, (1, 0), ("累加结果|1|2",))
+_DECREMENT_LAYOUT_62 = (4, 4, (1, 0), ("累减结果|1|2",))
+_ADD_LAYOUT_62 = (4, 6, (2, 1), ("被加数|1|0", "加数|1|0", "和|1|1"))
+_SUB_LAYOUT_62 = (4, 6, (2, 1), ("被减数|1|0", "减数|1|0", "差|1|1"))
+_MUL_LAYOUT_62 = (4, 6, (2, 1), ("被乘数|1|0", "乘数|1|0", "积|1|1"))
+_DIV_LAYOUT_62 = (4, 6, (2, 1), ("被除数|1|0", "除数|1|0", "商|1|1"))
+WORD_INSTRUCTION_LAYOUTS_62 = {
+    "MOV": _MOVE_LAYOUT_62,
+    "MOVP": _MOVE_LAYOUT_62,
+    "DMOV": _MOVE_LAYOUT_62,
+    "DMOVP": _MOVE_LAYOUT_62,
+    "INC": _INCREMENT_LAYOUT_62,
+    "INCP": _INCREMENT_LAYOUT_62,
+    "DINC": _INCREMENT_LAYOUT_62,
+    "DINCP": _INCREMENT_LAYOUT_62,
+    "DEC": _DECREMENT_LAYOUT_62,
+    "DDEC": _DECREMENT_LAYOUT_62,
+    "ADD": _ADD_LAYOUT_62,
+    "DADD": _ADD_LAYOUT_62,
+    "SUB": _SUB_LAYOUT_62,
+    "DSUB": _SUB_LAYOUT_62,
+    "MUL": _MUL_LAYOUT_62,
+    "DMUL": _MUL_LAYOUT_62,
+    "DIV": _DIV_LAYOUT_62,
+    "DDIV": _DIV_LAYOUT_62,
+}
 # Kinds 2/3 were added only after the user's saved edge-contact probe and
 # screenshot matched the same bounded record framing. Unknown kinds still fail.
 OBSERVED_KINDS = {0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 14, 15, 17}
@@ -41,6 +71,10 @@ def require(condition, message):
 
 def u16(reader):
     return struct.unpack("<H", reader.take(2))[0]
+
+
+def word_instruction_tail_62(height):
+    return 5, height, 4294967295, 1, 14
 
 
 def array(reader, maximum=MAX_RECORDS):
@@ -76,7 +110,8 @@ def column_starts(raw, begin, end):
     return [begin + item.start() for item in matches]
 
 
-def block_document(reader, *, instance=False, _readonly_clipboard_unconfigured=False):
+def block_document(reader, *, instance=False, _readonly_clipboard_unconfigured=False, comparison=False,
+                   allow_inout=False):
     version, enable_label = reader.string(), reader.string()
     instance_name = reader.string() if instance else None
     require(not instance or instance_name.isidentifier()
@@ -86,12 +121,13 @@ def block_document(reader, *, instance=False, _readonly_clipboard_unconfigured=F
     total = inputs + outputs
     require(total <= 256 and count == 1 + 2 * total, "unknown block pin layout")
     values = [reader.string() for _ in range(count)]
-    require(values[0].isidentifier(), "invalid block name")
+    require(values[0] in COMPARISON_CONTACTS if comparison else values[0].isidentifier(),
+            "invalid block name")
     pins = []
     for actual, descriptor in zip(values[1:1 + total], values[1 + total:]):
         parts = descriptor.split("|")
         require(len(parts) == 3 and parts[0].isidentifier(), "unknown pin descriptor")
-        require(parts[1] == "1" and parts[2] in (("0", "1", "2") if instance else ("0", "1")),
+        require(parts[1] == "1" and parts[2] in (("0", "1", "2") if instance or allow_inout else ("0", "1")),
                 "unknown pin flags")
         pins.append({"name": parts[0], "actual": actual,
                      "direction_code": int(parts[2]), "descriptor_raw": descriptor})
@@ -148,15 +184,18 @@ def element_record(reader, *, clipboard=False, _readonly_clipboard_unconfigured=
     require(identity == fields[6], "element identity mismatch")
     layout_u16, text = u16(reader), reader.string()
     tail = struct.unpack("<5I", reader.take(20))
-    mul_variant = (standalone_62 and kind == 14 and layout_u16 == 4
-                   and tail == (5, 6, 4294967295, 1, 14) and text.startswith("MUL "))
+    comparison = ((standalone_62 or fb_62) and kind == 14 and layout_u16 == 4
+                  and tail == (10, 6, 4294967295, 1, 14) and text.partition(" ")[0] in COMPARISON_CONTACTS)
+    instruction = text.partition(" ")[0]
+    word_layout = WORD_INSTRUCTION_LAYOUTS_62.get(instruction) if (standalone_62 or fb_62) and kind == 14 else None
+    word_variant = word_layout is not None and tail == word_instruction_tail_62(word_layout[1])
     call_dimensions = (layout_u16, tail[1])
     known_call_profile = (standalone_62 and (call_dimensions in PROJECT_CALL_LAYOUTS_62.values()
                                             or call_dimensions == _STANDALONE_PROJECT_CALL_COMPACT_62)
                           or fb_62 and call_dimensions == PROJECT_CALL_LAYOUTS_62[(1, 1)])
     project_call = (known_call_profile and kind == 15
                     and tail[0] == 15 and tail[3:] == (1, 15) and text.startswith("CALL_FB "))
-    require(mul_variant or project_call or (tail[0] == kind and tail[3] == 0),
+    require(comparison or word_variant or project_call or (tail[0] == kind and tail[3] == 0),
             "element tail mismatch at byte {} (kind {}, tail {})".format(offset, kind, list(tail)))
     # Project FB calls carry an observed reference field where ordinary records
     # have UINT32_MAX. Preserve it verbatim; its meaning is not inferred.
@@ -169,16 +208,30 @@ def element_record(reader, *, clipboard=False, _readonly_clipboard_unconfigured=
             "record_offset": offset}
     if kind in (14, 15):
         node["block"] = block_document(
-            reader, instance=kind == 15,
-            _readonly_clipboard_unconfigured=_readonly_clipboard_unconfigured)
-        if mul_variant:
+            reader, instance=kind == 15, comparison=comparison,
+            _readonly_clipboard_unconfigured=_readonly_clipboard_unconfigured,
+            allow_inout=word_variant and word_layout in (_INCREMENT_LAYOUT_62, _DECREMENT_LAYOUT_62))
+        if comparison:
             block = node["block"]
-            require(block["name"] == "MUL" and block["version_raw"] == "0.02" and block["enable_label"] == "En"
-                    and (block["input_count"], block["output_count"]) == (2, 1)
-                    and [p["name"] for p in block["pins"]] == ["被乘数", "乘数", "积"]
-                    and [p["direction_code"] for p in block["pins"]] == [0, 0, 1]
-                    and text.split() == ["MUL", *(p["actual"] for p in block["pins"])],
-                    "standalone 6.2 MUL operands or descriptors differ at byte {}".format(offset))
+            pins = block["pins"]
+            require(block["version_raw"] == "0.02" and block["enable_label"] == "En"
+                    and (block["input_count"], block["output_count"]) == (2, 0)
+                    and tuple(pin["descriptor_raw"] for pin in pins) == COMPARISON_DESCRIPTORS
+                    and text == " ".join([block["name"], *(pin["actual"] for pin in pins)]),
+                    "6.2 comparison contact differs from the observed layout at byte {}".format(offset))
+        if word_variant:
+            block = node["block"]
+            pins = block["pins"]
+            width, _, counts, descriptors = word_layout
+            display = [instruction, *(pin["actual"] for pin in pins)]
+            # The previously supported MUL records can carry extra spaces.
+            display_matches = text.split() == display if instruction == "MUL" else text == " ".join(display)
+            require(layout_u16 == width and block["name"] == instruction
+                    and block["version_raw"] == "0.02" and block["enable_label"] == "En"
+                    and (block["input_count"], block["output_count"]) == counts
+                    and tuple(pin["descriptor_raw"] for pin in pins) == descriptors
+                    and display_matches,
+                    f"6.2 {instruction} operands or descriptors differ from the observed layout at byte {offset}")
         if project_call:
             block = node["block"]
             pins = block["pins"]
@@ -214,6 +267,7 @@ def body(raw, start, end, *, auxiliary_rows=False, standalone_62=False, fb_62=Fa
     require(graph_count <= MAX_RECORDS * 2, "too many connection records")
     connections = []
     by_connection = {}
+    drawing_references = []
     for _ in range(graph_count):
         identity = reader.u32()
         left, right, flag = array(reader), array(reader), u16(reader)
@@ -221,8 +275,13 @@ def body(raw, start, end, *, auxiliary_rows=False, standalone_62=False, fb_62=Fa
         require(len(set(left)) == len(left) and len(set(right)) == len(right),
                 "duplicate connection membership")
         for key, members in (("left_connection", left), ("right_connection", right)):
-            require(all(item in by_id and by_id[item][key] == identity for item in members),
-                    "connection references disagree with elements")
+            for item in members:
+                node = by_id.get(item)
+                if node is None or node[key] != identity:
+                    require(fb_62 and node is not None and node["kind_raw"] == 8 and identity != 0
+                            and node["left_connection"] == node["right_connection"] == 0
+                            and len(left) + len(right) == 1, "connection references disagree with elements")
+                    drawing_references.append((node, key, identity))
         group = {"id": identity, "left_elements": left,
                  "right_elements": right, "flag_raw": flag}
         connections.append(group)
@@ -280,7 +339,42 @@ def body(raw, start, end, *, auxiliary_rows=False, standalone_62=False, fb_62=Fa
             "unlinked_drawing_sides": missing}
     if auxiliary_rows:
         result["pre_mapping_rows_raw"] = auxiliary
+    if drawing_references:
+        result["drawing_connection_ids"] = compiled_fb_drawing_connections(drawing_references, by_id, by_connection,
+                                                                           networks)
     return result
+
+
+def compiled_fb_drawing_connections(references, nodes, groups, networks):
+    """Verify the isolated pair emitted when F7 compacts a three-leg LD FB rung."""
+    by_drawing = {}
+    for node, side, identity in references:
+        by_drawing.setdefault(node["id"], []).append((side, identity))
+    discarded = []
+    for identity, ends in by_drawing.items():
+        node = nodes[identity]
+        number = node["network_marker_ordinal"]
+        network = networks[number - 1]
+        row = network["row_raw"] + 1
+        coil = nodes.get(row * 100 + 1)
+        branches = [nodes.get((row + offset) * 100) for offset in (0, 2, 4)]
+        edges = dict(ends)
+        join = groups.get(coil["left_connection"]) if coil is not None else None
+        require(len(ends) == 2 and edges.keys() == {"left_connection", "right_connection"}
+                and edges["right_connection"] == edges["left_connection"] + 1
+                and identity == (row + 2) * 100 + 1 and node["layout_u16_raw"] == 1 and not node["text"]
+                and node["tail_fields_raw"] == [8, 2, 4294967295, 0, 9999]
+                and network["non_comment_element_count"] == 5 and coil is not None and coil["kind_raw"] == 6
+                and coil["prefix_fields_raw"][8] == 1 and join is not None and join["id"] != 0
+                and join["left_elements"] == [coil["id"]]
+                and all(branch is not None and branch["kind_raw"] in (0, 1, 2, 3)
+                        and branch["layout_u16_raw"] == 1 and branch["left_connection"] == 0
+                        and branch["right_connection"] == join["id"] and branch["network_marker_ordinal"] == number
+                        for branch in branches)
+                and sorted(join["right_elements"]) == [branch["id"] for branch in branches],
+                "connection references disagree with elements")
+        discarded.extend(edges.values())
+    return sorted(discarded)
 
 
 def inspect_fb_archive(raw, *, allow_archive_62=False):

@@ -4,13 +4,17 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 from ipaddress import IPv4Address
+from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
+from autoshop_bridge import storage
 from autoshop_bridge.errors import BridgeError, ConflictError
 from autoshop_bridge.windows.registration_observer import RegistrationObserver
 from autoshop_bridge.windows.session import WindowsSession
 from tools.diagnostics.modal_grid import ModalGridError, read_modal_grid
+from tools.diagnostics.inspect_autoshop_compile import capture_png
 
 
 MAPPING_COLUMNS = {
@@ -72,9 +76,12 @@ def mapping_rows(nodes):
 
 
 class ModbusDialog:
-    def __init__(self, scope, connection, title):
+    opening_title = None
+    tree_parent = 'ModbusTcp'
+
+    def __init__(self, scope, name, title):
         self.scope = scope
-        self.name = connection.name
+        self.name = name
         self.title = title
         self.session = WindowsSession(scope.hcp.parent, self.name, scope.driver.identity['pid'])
         self.dialog = None
@@ -107,6 +114,29 @@ class ModbusDialog:
             sleep(.1)
         raise BridgeError(message)
 
+    def _opened_handle(self):
+        a = self.session
+        opening_handle = None
+
+        def observed():
+            nonlocal opening_handle
+            dialogs = self._state()['dialogs']
+            if not dialogs:
+                return None
+            handle, title = dialogs[0]['hwnd'], dialogs[0]['title']
+            if (len(dialogs) != 1 or a.user.GetWindow(handle, 4) != a.main
+                    or a.window_pid(handle) != a.pid
+                    or (opening_handle is not None and handle != opening_handle)):
+                raise BridgeError('AutoShop opened an unexpected modal dialog.')
+            if title == self.title:
+                return handle
+            if self.opening_title is not None and title == self.opening_title:
+                opening_handle = handle
+                return None
+            raise BridgeError(f'AutoShop opened an unexpected modal dialog: {title!r}.')
+
+        return self._wait(observed, 'Wait for the exact Modbus dialog title timed out.')
+
     @contextmanager
     def opened(self):
         a = self.session
@@ -120,14 +150,10 @@ class ModbusDialog:
         tree = RegistrationObserver._tree(a)
         nodes = a.accessible('tree_inventory', tree)['nodes']
         matches = [row for row in nodes if row['name'] == self.name]
-        if (len(matches) != 1 or matches[0]['parent'] < 0 or nodes[matches[0]['parent']]['name'] != 'ModbusTcp'):
+        if (len(matches) != 1 or matches[0]['parent'] < 0 or nodes[matches[0]['parent']]['name'] != self.tree_parent):
             raise BridgeError('Expected one exact Modbus TCP connection in the AutoShop tree.')
         self._open_view(tree, matches[0])
-        dialogs = self._wait(lambda: self._state()['dialogs'], 'Wait for Modbus dialog timed out.')
-        if (len(dialogs) != 1 or dialogs[0]['title'] != self.title
-                or a.user.GetWindow(dialogs[0]['hwnd'], 4) != a.main or a.window_pid(dialogs[0]['hwnd']) != a.pid):
-            raise BridgeError('AutoShop opened an unexpected modal dialog.')
-        self.dialog = dialogs[0]['hwnd']
+        self.dialog = self._opened_handle()
         self._prepare()
         self._guard()
         yield self
@@ -192,8 +218,10 @@ class ModbusDialog:
 
 
 class ModbusMappingDialog(ModbusDialog):
+    opening_title = 'Modbus配置'
+
     def __init__(self, scope, connection):
-        super().__init__(scope, connection, f'{connection.ip}:{connection.port} ModbusTcp配置')
+        super().__init__(scope, connection.name, f'{connection.ip}:{connection.port} ModbusTcp配置')
         self.grid = None
 
     def _open_view(self, tree, node):
@@ -228,14 +256,14 @@ class ModbusMappingDialog(ModbusDialog):
         a = self.session
         return [h for h in self._controls() if a.class_name(h) == 'Edit' or a.class_name(h).startswith('ATL:')]
 
-    def _begin_cell(self, ordinal, title, expected):
+    def _select_cell(self, ordinal, title, expected, cells):
         a = self.session
-        _, cells = self.read()
         cell = cells.get((ordinal, title))
         if (cell is None or cell['value'] != str(expected) or not cell['rect'] or self._inline_editors()):
             raise ConflictError('The target Modbus cell or existing inline editor differs.')
         x, y, width, height = cell['rect']
-        point = wintypes.POINT(x + width // 2, y + height // 2)
+        x_offset = width // 4 if title == '映射地址' else width // 2
+        point = wintypes.POINT(x + x_offset, y + height // 2)
         a.user.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
         if width <= 2 or height <= 2 or not a.user.ScreenToClient(self.grid, ctypes.byref(point)):
             raise BridgeError('The target Modbus cell is not available in the current viewport.')
@@ -246,13 +274,19 @@ class ModbusMappingDialog(ModbusDialog):
             raise BridgeError('The target Modbus cell is outside the current viewport.')
         packed = (point.x & 0xffff) | ((point.y & 0xffff) << 16)
         self._guard()
-        self._post(self.grid, 0x201, 1, packed)
-        self._post(self.grid, 0x202, 0, packed)
-        _, selected = self.read()
-        actual = selected.get((ordinal, title), {})
-        if actual.get('value') != str(expected) or not (actual.get('state') or 0) & 2:
-            raise ConflictError('AutoShop did not select the requested Modbus cell.')
-        if title in ('触发方式', '触发条件', '功能码'):
+        if not (cell.get('state') or 0) & 2:
+            self._post(self.grid, 0x201, 1, packed)
+            self._post(self.grid, 0x202, 0, packed)
+            _, selected = self.read()
+            actual = selected.get((ordinal, title), {})
+            if actual.get('value') != str(expected) or not (actual.get('state') or 0) & 2:
+                raise ConflictError('AutoShop did not select the requested Modbus cell.')
+        return packed
+
+    def _begin_cell(self, ordinal, title, expected):
+        _, cells = self.read()
+        packed = self._select_cell(ordinal, title, expected, cells)
+        if title in ('触发方式', '触发条件', '功能码', '映射地址'):
             self._post(self.grid, 0x100, 0x71)  # VK_F2 opens the verified cell.
             self._post(self.grid, 0x101, 0x71)
         else:
@@ -275,6 +309,35 @@ class ModbusMappingDialog(ModbusDialog):
         handle = self._begin_cell(ordinal, EDITABLE_CELLS[field], expected)
         self._set_text(handle, value)
         return self._commit_cell(handle)
+
+    def append_row(self, expected):
+        return self._row_action(expected, 3, '新增')
+
+    def change_row_order(self, expected, ordinal, action):
+        control, title = {'insert': (4, '插入'), 'delete': (33088, '删除'), 'move_up': (6, '上移')}[action]
+        return self._row_action(expected, control, title, ordinal)
+
+    def _row_action(self, expected, control, title, ordinal=None):
+        observed, cells = self.read()
+        if self._inline_editors() or observed != expected:
+            raise ConflictError('The Modbus grid changed before a row action.')
+        if ordinal is not None:
+            self._select_cell(ordinal, '名称', expected[ordinal - 1]['name'], cells)
+        a = self.session
+        buttons = [handle for handle in self._controls('Button')
+                   if a.user.GetParent(handle) == self.dialog and a.user.GetDlgCtrlID(handle) == control
+                   and a.text(handle) == title and a.user.IsWindowEnabled(handle)]
+        if len(buttons) != 1:
+            raise BridgeError(f'Cannot identify the enabled Modbus button {title!r}.')
+        self._guard()
+        self.buffer_touched = True
+        self._post(buttons[0], 0xf5)
+
+        def new_rows():
+            rows = self.read()[0]
+            return rows if rows != expected else None
+
+        return self._wait(new_rows, f'AutoShop did not apply Modbus row action {title!r}.')
 
     def set_polling_mode(self, ordinal, expected, value):
         labels = {mode: label for label, mode in POLLING.items()}
@@ -317,7 +380,10 @@ class ModbusPropertiesDialog(ModbusDialog):
     """Existing-connection IPv4, port, timeout and enable control."""
 
     def __init__(self, scope, connection):
-        super().__init__(scope, connection, 'ModbusTcp配置')
+        super().__init__(scope, connection.name if connection is not None else 'ModbusTcp', 'ModbusTcp配置')
+        self.creating = connection is None
+        if self.creating:
+            self.tree_parent = '以太网'
         self.bound_controls = None
 
     def _owned_popups(self):
@@ -325,7 +391,7 @@ class ModbusPropertiesDialog(ModbusDialog):
         return [h for h in a.top_level_windows() if a.window_pid(h) == a.pid and a.user.IsWindowVisible(h)
                 and a.user.GetParent(h) == a.main and ':800:' in a.class_name(h) and not a.text(h)]
 
-    def _open_view(self, tree, node):
+    def _context_menu(self, tree, node, name, parent):
         a = self.session
         identity = node['accessibility_id']
         item = a.window_message(tree, 0x112a, identity)
@@ -335,8 +401,8 @@ class ModbusPropertiesDialog(ModbusDialog):
         if not a.window_message(tree, 0x110b, 9, item) or a.window_message(tree, 0x110a, 9) != item:
             raise BridgeError('AutoShop did not select the Modbus connection.')
         rows = a.accessible('tree_inventory', tree)['nodes']
-        matches = [row for row in rows if row['name'] == self.name and row['accessibility_id'] == identity]
-        if (len(matches) != 1 or matches[0]['parent'] < 0 or rows[matches[0]['parent']]['name'] != 'ModbusTcp'
+        matches = [row for row in rows if row['name'] == name and row['accessibility_id'] == identity]
+        if (len(matches) != 1 or matches[0]['parent'] < 0 or rows[matches[0]['parent']]['name'] != parent
                 or not matches[0]['state'] & 2 or self._owned_popups()):
             raise ConflictError('The selected Modbus connection or context menu changed.')
         self.scope._session()
@@ -344,8 +410,96 @@ class ModbusPropertiesDialog(ModbusDialog):
         menus = self._wait(self._owned_popups, 'AutoShop did not open the Modbus connection context menu.')
         if len(menus) != 1 or a.window_message(tree, 0x110a, 9) != item or self._state()['dialogs']:
             raise ConflictError('The Modbus connection context menu changed.')
+        return menus[0], item
+
+    def _open_view(self, tree, node):
+        menu, item = self._context_menu(tree, node, self.name, self.tree_parent)
+        if self.creating:
+            self._choose_menu(tree, item, menu, 'add')
+            return
         # The observed V4.12 connection menu labels Properties as 属性(P).
-        self._post(menus[0], 0x100, ord('P'))
+        self._post(menu, 0x100, ord('P'))
+
+    def _tree_connections(self):
+        a = self.session
+        state = self.scope._session()
+        tree = RegistrationObserver._tree(a)
+        if state['dirty'] or state['cell_edits'] or self._owned_popups() or a.window_message(tree, 0x110f):
+            raise ConflictError('The Modbus tree requires a clean editor and no active menu or label editor.')
+        nodes = a.accessible('tree_inventory', tree)['nodes']
+        roots = [row for row in nodes if row['name'] == 'ModbusTcp' and row['parent'] >= 0
+                 and nodes[row['parent']]['name'] == '以太网']
+        if len(roots) != 1:
+            raise BridgeError('Expected one Modbus TCP tree category.')
+        return tree, [row for row in nodes if row['parent'] == roots[0]['index']]
+
+    def connection_names(self):
+        return [row['name'] for row in self._tree_connections()[1]]
+
+    def _choose_menu(self, tree, item, menu, action, before_dispatch=lambda: None):
+        # The observed MFC toolbar exposes no accessible menu item names.
+        # Match its complete rendered menu before targeting a relative row.
+        connection_menu = '6399ca34547c53492e7ad2947104791ff2a865ffc3eb3ee1690261e30f4a72b4'
+        shapes = {'add': ('b7fa482e867922c5ce96cec0c151b6a5a29c0e4bff5aa3185f25cb990251de14', 0, 1),
+                  'rename': (connection_menu, 3, 4), 'delete': (connection_menu, 1, 4)}
+        signature, index, count = shapes[action]
+        a = self.session
+        with TemporaryDirectory(prefix='autoshop-modbus-menu-') as directory:
+            picture = Path(directory) / 'menu.png'
+            capture_png(a, menu, picture)
+            if storage.sha256(picture.read_bytes()) != signature:
+                raise BridgeError('The Modbus tree menu does not match its observed native rendering.')
+        bars = [handle for handle in a.children(menu) if a.window_pid(handle) == a.pid
+                and a.user.GetParent(handle) == menu and a.user.IsWindowVisible(handle)
+                and a.class_name(handle).startswith('Afx:ToolBar:')]
+        if (len(bars) != 1 or self._owned_popups() != [menu] or self._state()['dialogs']
+                or a.window_message(tree, 0x110a, 9) != item):
+            raise ConflictError('The verified Modbus tree menu changed before dispatch.')
+        a.user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        rect = wintypes.RECT()
+        if not a.user.GetClientRect(bars[0], ctypes.byref(rect)) or not (50 < rect.right < 420 and 16 < rect.bottom < 220):
+            raise BridgeError('The verified Modbus tree menu has unknown toolbar bounds.')
+        point = rect.right // 2 | ((rect.bottom * (2 * index + 1) // (2 * count)) << 16)
+        before_dispatch()
+        if self._owned_popups() != [menu] or a.window_message(tree, 0x110a, 9) != item:
+            raise ConflictError('The verified Modbus tree menu changed at dispatch.')
+        for message, flags in ((0x200, 0), (0x201, 1), (0x202, 0)):
+            self._post(bars[0], message, flags, point)
+
+    def _action_menu(self, name, action, before_dispatch=lambda: None):
+        tree, nodes = self._tree_connections()
+        match = [row for row in nodes if row['name'] == name]
+        if len(match) != 1:
+            raise ConflictError('Expected one exact connection name before the Modbus tree action.')
+        menu, item = self._context_menu(tree, match[0], name, 'ModbusTcp')
+        self._choose_menu(tree, item, menu, action, before_dispatch)
+        return tree, item
+
+    def rename_connection(self, before, after):
+        a = self.session
+        tree, item = self._action_menu(before, 'rename')
+        field = self._wait(lambda: a.window_message(tree, 0x110f), 'Modbus rename label did not open.')
+        if (a.window_pid(field) != a.pid or a.user.GetParent(field) != tree or a.class_name(field) != 'Edit'
+                or self._text(field) != before):
+            raise ConflictError('Modbus rename label differs from the selected connection.')
+        self._set_text(field, after)
+        self.scope._session()
+        if (a.window_message(tree, 0x110a, 9) != item or a.window_message(tree, 0x110f) != field
+                or self._text(field) != after):
+            raise ConflictError('Modbus rename label changed before submission.')
+        self._post(field, 0x100, 13)
+        self._post(field, 0x101, 13)
+        self._wait(lambda: not a.window_message(tree, 0x110f), 'Modbus rename label did not commit.')
+
+    def delete_connection(self, name, before_dispatch):
+        self._action_menu(name, 'delete', before_dispatch)
+        self._wait(lambda: not self._owned_popups(), 'Modbus delete menu did not close.')
+
+    def save_project(self, before_dispatch):
+        self._tree_connections()
+        before_dispatch()
+        self.scope._session()
+        self.session.window_message(self.session.main, 0x111, 32861)
 
     def _locate_fields(self):
         a = self.session

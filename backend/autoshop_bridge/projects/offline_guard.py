@@ -50,7 +50,9 @@ def read_locked(stream):
 
 
 @contextmanager
-def exclusive_project_file(path, *, writable=False, deletable=False):
+def exclusive_project_file(path, *, writable=False, deletable=False, allow_readers=False):
+    if allow_readers and (writable or deletable):
+        raise ValueError('Reader sharing is only supported for read-only project evidence.')
     if sys.platform != "win32":
         raise BridgeError("Offline writes require the Windows exclusive HCP guard.")
     import ctypes
@@ -67,7 +69,8 @@ def exclusive_project_file(path, *, writable=False, deletable=False):
     access = 0xC0000000 if writable else 0x80000000
     if deletable:
         access |= 0x00010000  # DELETE access on the same share-none file identity.
-    handle = kernel.CreateFileW(str(path), access, 0, None, 3, 0, None)
+    sharing = 1 if allow_readers else 0  # FILE_SHARE_READ, without sharing write or delete.
+    handle = kernel.CreateFileW(str(path), access, sharing, None, 3, 0, None)
     if handle == ctypes.c_void_p(-1).value:
         code = ctypes.get_last_error()
         reason = "requires_close_entire_project" if code in (32, 33) else "exclusive_hcp_open_failed"

@@ -373,6 +373,45 @@ class StandaloneEditor(Editor):
         window.window_message(window.main, 0x111, 32935, 0)
         self._guard(files, state, dirty=True)
 
+    def expand_parallel_network(self, successor, files, state, on_dispatch):
+        _, token = self.deletion_view(dirty=False)
+        require(token == {key: value for key, value in state.items() if key != "graph_sha256"},
+                "The ladder canvas changed before the branch expansion.")
+        window = self.select_network_for_deletion(successor, files, token)
+        self._guard(files, state, dirty=False)
+        on_dispatch()
+        window.window_message(window.main, 0x111, 32864, 0)
+
+    def split_first_parallel_branch(self, network, files, state, on_dispatch):
+        window = self._position(network["row_raw"], 1)
+        self._inline(window, network["coil"]["operand"])
+        self._guard(files, state, dirty=False)
+        on_dispatch()
+        window.window_message(window.main, 0x111, 32930, 0)
+
+    def delete_first_parallel_contact(self, network, files, state, on_dispatch):
+        window = self._position(network["row_raw"] + 2, 0)
+        self._inline(window, network["previous_contacts"][1]["operand"])
+        self._guard(files, state, dirty=True)
+        on_dispatch()
+        window.window_message(window.main, 0x111, 57632, 0)
+
+    def parallel_branch_command(self, report, action, files, state, on_dispatch):
+        row = report["row_raw"]
+        if action == "delete_contact":
+            column, target_row = 0, row+4
+            operand, command = report["previous_contacts"][-1]["operand"], 57632
+        else:
+            require(action in ("join", "split"), "Unknown existing parallel branch editor action.")
+            column, target_row = 1, row+2
+            operand, command = "", 32935 if action == "join" else 32930
+        window = self._position(target_row, column)
+        self._inline(window, operand)
+        self._guard(files, state, dirty=state["dirty"])
+        window.validate()
+        on_dispatch()
+        window.window_message(window.main, 0x111, command, 0)
+
     def insert_drawing_row(self, row, files, state, on_dispatch):
         window = self._position(row, 0)
         self._inline(window, "")
@@ -380,6 +419,56 @@ class StandaloneEditor(Editor):
         on_dispatch()
         window.window_message(window.main, 0x111, 32864, 0)
         self._guard(files, state, dirty=True)
+
+    def edit_series_column(self, network, expected_text, files, state, on_dispatch, *, delete=False, native_node=None):
+        series = network["series"]
+        element_id = network["removed"]["id"] if delete else series["original_right_id"]
+        window = self._position(network["row_raw"], series["cursor_steps"])
+        if native_node is None:
+            window.whole = False
+            graph, _ = read_graph(window, standalone_62=True, whole=False)
+            require([(node["id"], node["text"]) for node in graph["elements"]]
+                    == [(element_id, expected_text)], "Selected editor cell differs from the reviewed ladder element.")
+        else:
+            require((native_node["id"], native_node["text"]) == (element_id, expected_text),
+                    "Native series anchor differs from the reviewed element.")
+            if native_node["kind_raw"] == 14:
+                self._probe_comparison_inputs(window, native_node, files, state)
+                window = self._position(network["row_raw"], series["cursor_steps"])
+            else:
+                self._inline(window, expected_text)
+        self._guard(files, state, dirty=False)
+        window.validate()
+        on_dispatch()
+        window.window_message(window.main, 0x111, 33392 if delete else 33388, 0)
+
+    def replace_series_contact_with_wire(self, network, expected, files, state, on_dispatch):
+        window = self._position(network["row_raw"], network["series"]["cursor_steps"])
+        self._guard(files, state, dirty=False)
+        self._inline(window, expected)
+        self._guard(files, state, dirty=False)
+        window.validate()
+        on_dispatch()
+        window.window_message(window.main, 0x111, 32937, 0)
+
+    def _probe_comparison_inputs(self, window, node, files, state):
+        pins = [(pin["name"], pin["actual"]) for pin in node["block"]["pins"]]
+        self._probe_block_operands(window, pins, files, state)
+
+    def _probe_block_operands(self, window, pins, files, state):
+        dirty = state["dirty"]
+        self._guard(files, state, dirty=dirty)
+        self._key(window, window.hwnd, 13)
+        control = None
+        for name, operand in pins:
+            if control is not None:
+                self._guard(files, state, dirty=dirty, cell_edit=control)
+                self._key(window, control, 40)
+            control = self._wait(lambda: self._pin_editor(window, control, operand), "block operand " + name)
+        self._guard(files, state, dirty=dirty, cell_edit=control)
+        self._key(window, control, 27)
+        self._wait(lambda: not self.scope.driver.snapshot()["cell_edits"], "block operand probe closed")
+        self._guard(files, state, dirty=dirty)
 
     def check_rung_clipboard(self):
         from tools.diagnostics.inspect_autoshop_ladder_editor import WinClipboard
@@ -481,6 +570,13 @@ class StandaloneEditor(Editor):
                 and block["left_connection"] and block["right_connection"] != block["left_connection"]
                 and block["right_connection"], "The copied call's visible connections differ from the candidate.")
 
+    def verify_copied_parallel_operands(self, report, files, state):
+        row = report["row_raw"]
+        for index, contact in enumerate(report["parallel_contacts"]):
+            opcode = layout.CONTACT_SPECS[contact["type"]][1]
+            self.verify_network_cell(row + 2 * index, 0, opcode + " " + contact["operand"], files, state)
+        self.verify_network_cell(row, 1, "OUT " + report["coil"]["operand"], files, state)
+
     def switch_contact(self, network, files, state, on_dispatch):
         operand = network["operand"]
         opcode = layout.CONTACT_SPECS[network["current"]][1]
@@ -523,6 +619,71 @@ class StandaloneEditor(Editor):
                 and [p["name"] for p in block["pins"]] == [p["name"] for p in call["pins"]]
                 and [p["actual"] for p in block["pins"]] == before,
                 "Project FB call or original pin operands differ from preflight.")
+        self._set_verified_block_pin(window, network, files, state, on_dispatch)
+
+    def verify_selected_timer_pins(self, timer, files, state):
+        window = self._position(timer["row_raw"], timer["column_raw"])
+        self._probe_block_operands(window, [(name, timer["pins"][name]) for name, _ in layout.TIMER_PINS], files, state)
+
+    verify_selected_tonr_pins = verify_selected_timer_pins
+
+    def verify_selected_block_operands(self, report, files, state):
+        window = self._position(report["row_raw"], report.get("cursor_steps", report["column_raw"]))
+        self._probe_block_operands(window, [(pin["name"], pin["actual"]) for pin in report["block"]["pins"]],
+                                   files, state)
+
+    def set_timer_pin(self, network, files, state, on_dispatch, *, native_node=None):
+        self.set_instruction_operand(network, network["timer"], files, state, on_dispatch, native_node=native_node)
+
+    def set_instruction_operand(self, network, report, files, state, on_dispatch, *, native_node=None):
+        instruction = report["block"]["name"]
+        steps = report.get("cursor_steps", report["column_raw"])
+        window = self._position(report["row_raw"], steps)
+        if native_node is None:
+            window.whole = False
+            selected, _ = read_graph(window, standalone_62=True, whole=False)
+            nodes = selected["elements"]
+        else:
+            nodes = [native_node]
+        require(len(nodes) == 1 and nodes[0]["id"] == report["id"] and nodes[0]["kind_raw"] == 14,
+                f"Selected editor cell does not match the planned {instruction}.")
+        block = nodes[0]["block"]
+        expected = report["block"]
+        pins = [dict(pin, actual=actual) for pin, actual in zip(expected["pins"], network["pin_values_before"])]
+        require(len(pins) == len(expected["pins"]) and block == dict(expected, pins=pins),
+                f"Existing {instruction} descriptors or selector operands differ from preflight.")
+        if native_node is not None:
+            self._probe_block_operands(window, [(pin["name"], pin["actual"]) for pin in block["pins"]], files, state)
+            window = self._position(report["row_raw"], steps)
+        self._set_verified_block_pin(window, network, files, state, on_dispatch)
+
+    def verify_selected_comparison_inputs(self, node, files, state):
+        window = self._position(node["row_raw"], node["column_raw"])
+        self._probe_comparison_inputs(window, node, files, state)
+
+    def set_comparison_operand(self, network, files, state, on_dispatch, *, native_node=None):
+        expected = network["comparison"]
+        window = self._position(expected["row_raw"], expected["column_raw"])
+        if native_node is None:
+            window.whole = False
+            graph, _ = read_graph(window, standalone_62=True, whole=False)
+            nodes = graph["elements"]
+            require(len(nodes) == 1 and nodes[0]["id"] == expected["id"],
+                    "The selected editor cell is not the planned comparison contact.")
+        else:
+            nodes = [native_node]
+        node = nodes[0]
+        before = dict(expected, left=network["pin_values_before"][0], right=network["pin_values_before"][1])
+        record = layout._comparison_record(before, node["left_connection"], node["right_connection"])
+        require(layout._matches_element_records(nodes, [record], verify_mapping=False),
+                "The selected comparison instruction or its original operands differ from preflight.")
+        if native_node is not None:
+            self._probe_comparison_inputs(window, node, files, state)
+            window = self._position(expected["row_raw"], expected["column_raw"])
+        self._set_verified_block_pin(window, network, files, state, on_dispatch)
+
+    def _set_verified_block_pin(self, window, network, files, state, on_dispatch):
+        before = network["pin_values_before"]
         self._guard(files, state, dirty=False)
         self._key(window, window.hwnd, 13)
         previous = None
@@ -532,14 +693,14 @@ class StandaloneEditor(Editor):
                 self._key(window, previous, 40)
             expected = "" if actual == "-" else actual
             previous = self._wait(lambda: self._pin_editor(window, previous, expected),
-                                  "named project FB pin editor with expected original operand")
+                                  "named block pin editor with expected original operand")
         self._guard(files, state, dirty=False, cell_edit=previous)
         on_dispatch()
         self._set(window, previous, network["current"])
         self._guard(files, state, dirty=False, cell_edit=previous)
         self._key(window, previous, 13)
         self._wait(lambda: True if not self.scope.driver.snapshot()["cell_edits"] else None,
-                   "project FB pin editor closed")
+                   "block pin editor closed")
 
     def _replace_device(self, network, kind, operand, replacement, files, state, on_dispatch):
         row, column = network["row_raw"], network["column_raw"]

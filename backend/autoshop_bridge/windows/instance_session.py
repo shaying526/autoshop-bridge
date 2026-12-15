@@ -64,11 +64,22 @@ def initial_member_paths(paths):
     return tuple(result)
 
 
-def assert_initial_scalar(row, member=None):
-    if scalar_descriptor(row["data_type"]) is None or row["initial_value"] == "...":
+def assert_initial_scalar(row, member=None, *, allow_nested_string=False, value=None):
+    scalar = scalar_descriptor(row["data_type"])
+    if scalar is None or row["initial_value"] == "...":
         raise BridgeError("Composite initial-value cells require an explicit scalar member leaf.")
-    if member is not None and "." in member and row["data_type"] not in ("BOOL", "INT", "DINT", "REAL"):
-        raise BridgeError("Nested initial-value leaf editing is currently validated only for BOOL/INT/DINT/REAL.")
+    if (member is not None and "." in member
+            and scalar.canonical not in ("BOOL", "INT", "DINT", "REAL")
+            and not (allow_nested_string and scalar.string_length is not None)):
+        raise BridgeError("Nested initial-value leaf type is unsupported for this AutoShop editor.")
+    if member is not None and "." in member and scalar.string_length is not None and value is not None:
+        assert_initial_string(value)
+
+
+def assert_initial_string(value):
+    # AutoShop saves the leaf as unquoted text inside the aggregate initializer.
+    if value and (not value.isprintable() or any(char in value for char in ",()")):
+        raise BridgeError("STRING initial values require printable text without commas or parentheses.")
 
 
 def normalize(raw):
@@ -97,6 +108,10 @@ class WindowsInstanceSession(WindowsTableSession):
     def __init__(self, project, program, pid=None):
         super().__init__(project, program, "gvt", pid)
         self.columns = INSTANCE_COLUMNS
+
+    @property
+    def nested_string_initials_supported(self):
+        return self.text(self.main).startswith("AutoShop V4.12.0.3  ")
 
     def grid(self):
         return normalize(self.raw_grid())
@@ -564,7 +579,8 @@ class WindowsInstanceSession(WindowsTableSession):
         matches = [row for row in rows[1:] if row["full_name"].casefold() == full.casefold()]
         if len(matches) != 1 or matches[0]["initial_value"] != expected:
             raise BridgeError("Initial-value member is not displayed or its baseline differs.")
-        assert_initial_scalar(matches[0], member)
+        assert_initial_scalar(matches[0], member, allow_nested_string=self.nested_string_initials_supported,
+                              value=value)
         grid = self._initial_grid()
         self._initial_step(grid, instance, full, "select_once")
         self.post(grid, 0x100, 113)

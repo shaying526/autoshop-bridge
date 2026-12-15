@@ -23,8 +23,10 @@ from autoshop_bridge.errors import BridgeError
 MAX_ALLOCATION_BYTES = 16 * 1024 * 1024
 MAX_FORMATS = 128
 STANDARD_FORMATS = frozenset((1, 7, 13, 16))  # TEXT/OEMTEXT/UNICODETEXT/LOCALE
+CLIPBOARD_HISTORY_FORMAT = "CanIncludeInClipboardHistory"
 REGISTERED_FORMAT_NAMES = frozenset(("HTML Format", "Chromium internal source RFH token",
-                                   "Chromium internal source URL", "Chromium Web Custom MIME Data Format"))
+                                   "Chromium internal source URL", "Chromium Web Custom MIME Data Format",
+                                   CLIPBOARD_HISTORY_FORMAT))
 
 
 class UnsupportedClipboardFormat(BridgeError):
@@ -71,10 +73,13 @@ def check_hglobal_formats(clipboard):
 
 def _read_values(clipboard, formats):
     result, total = [], 0
-    for identity, _ in formats:
+    for identity, name in formats:
         value = clipboard.data(identity)
         _require(type(value) is bytes and 0 < len(value) <= MAX_ALLOCATION_BYTES,
                  "invalid allocation bytes or per-format size limit exceeded")
+        if name == CLIPBOARD_HISTORY_FORMAT:
+            _require(value in (b"\x00\x00\x00\x00", b"\x01\x00\x00\x00"),
+                     "invalid Windows clipboard history DWORD")
         total += len(value)
         _require(total <= MAX_ALLOCATION_BYTES, "combined allocation size exceeds 16 MiB")
         result.append(value)

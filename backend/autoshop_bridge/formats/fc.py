@@ -71,6 +71,13 @@ class FCContainer:
         return self.inner.line_table_count
 
     @property
+    def has_empty_row_table_62(self):
+        end = self.inner.payload_offset + self.inner.payload_length
+        return (self.inner.line_table_count == 0
+                and self.inner.raw[:self.inner.length_offset] == _INNER_62
+                and self.inner.raw[end:] == _ZERO_ROWS_62)
+
+    @property
     def line_metadata_matches_source(self):
         # New/edited FC saves may retain the previous row count, as with FB.
         # Never infer a different counting convention from one stale save.

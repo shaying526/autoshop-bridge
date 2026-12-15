@@ -1,5 +1,70 @@
 # 能力和证据边界
 
+## 模板配置
+
+仅用于关闭的 V4.12.0.3 Easy522 直接 HCP，事先核对用户指定的目标、参数和授权。先以 `modbus-rtu-read --project P` 或 `axis-settings-read --project P` 读实际配置。相同前缀的 `-plan --project P --changes C --output PLAN` 输出前后值与摘要，核对后 `-apply --plan-file PLAN --expect-plan-sha256 HASH --backup-root OUT --experimental`。C、PLAN、OUT 放在工程外，每次更改后重新读取并生成下一份计划。下列 JSON 各自独立，仅演示离线副本。
+
+- COM0 RS485 未启用 8N2 或已启用 RTU 主站切至 9600 8N1 用 `{"schema":1,"mode":"rtu_master_8n1","baud":9600}`。已启用时可仅改 baud。
+- 首行或增行用 `{"schema":1,"changes":[{"add":{"name":"slave","station":1,"function_code":4,"remote_start":0,"length":2,"local_start":"D200","cycle_ms":30,"retries":1}}]}`。改行用 `{"schema":1,"changes":[{"row":1,"expect_record_sha256":"读取到的行摘要","set":{"cycle_ms":31}}]}`。按原始起址填写，不自动推算寄存器编号。
+- 毫米直线轴用 `{"schema":1,"axis":"Axis_0小Y1","set":{"gear_enabled":true,"gear_numerator":2,"gear_denominator":3,"travel_per_rev":9}}`。切换变速装置必须给出有效行程。另支持 pulses_per_rev（十进制）、max_speed、jog_speed、max_acceleration、negative_limit、positive_limit。保留限位开关状态。station_reference_raw 是模板原始引用，不推断物理站号，不改绑定。仅识别数据与临时镜像一致、站记录和启动项可交叉验证的布局。
+- 写后重读，再用 AutoShop 打开隔离副本核对界面、离线 F7。若 compile_result_uncertain，按 follow_up 核对变化后重新建立基线复验。编译不证明实机通信、运动效果或机械参数正确。
+
+## 运动控制与轴引用
+
+使用 axis-read --project 工程.hcp 列出已识别的 EtherCAT 轴记录。加 --consumer MAIN.LD 逐网核对直接 MC Axis 输入的精确名称。未匹配也可能使用间接引用。未确认从站绑定、机械参数和运行状态。普通 LD 闭态新增 MC_Power、MC_ReadActualPosition、MC_MoveAbsolute 见[梯形图写入](ladder-writing.md)。
+
+
+## 从正文选区查引用
+
+`--snapshot-file` 接收一次 `editor-read --draft` 的快照，仅覆盖这一份 ST、LiteST FB 或 FC 正文。声明与磁盘须匹配，其他来源仍按磁盘读取。已有符号可传 `--symbol`。从同一编辑器的光标或选区出发时用 `--position-file` 和位置回执哈希替代符号。工程打开时附原登记基线及 PID，先核对工程和会话。查询不自动刷新快照。
+
+```powershell
+python -B $bridge code-query --project $hcp --snapshot-file $draft --position-file $position --expect-position-sha256 $positionSha --project-registration-baseline $registration --pid $pidValue --relation accesses --cross-language
+```
+
+`--cross-language` 可用于 references、accesses、reads、writes 或 callers。复核 `location_counts`、`ladder_files_skipped` 和未解析方向。间接运行时绑定不据此认定。
+
+## 跨工程通信变量反查
+
+```powershell
+python -B $bridge modbus-tcp-find --project $sourceHcp --project $targetHcp --name Ready --name BatchCount
+```
+
+仅查询列出的工程，按 GVT 根名忽略大小写精确匹配。同名对象按工程路径、登记和表哈希分别核对。映射的 `direction` 表示远端读写，`local_access` 表示本地读写，触发或使能属于控制读取。检查未解析操作数、未匹配名称和每个工程结果。部分失败时只使用已成功的结果。
+
+## 映射覆盖与轮询估算
+
+```powershell
+python -B $bridge modbus-tcp-usage --project $hcp
+python -B $bridge modbus-tcp-estimate --project $hcp --response-ms 10
+python -B $bridge modbus-tcp-estimate --project $hcp --response-ms 10 --cycle-ms 100 --retries 0
+```
+
+工程关闭后，`modbus-tcp-usage` 按 GVT 根列出映射、触发和使能引用，以及地址范围重合。先检查 `unresolved_operands`、`unavailable_tables` 和编译分配表的时效。未映射候选仍可能用于其他协议和程序，不能据此删除。
+
+`modbus-tcp-estimate` 按 IP、端口及站号估算串行处理需求。响应时间由调用方给出，可统一覆盖周期和重试次数。首试成功、最后一次重试成功、全部超时分别计算。需求超过 100% 表示该假设下单个串行处理单元无法按给定周期完成。响应时间达到超时值时不提供成功估计。复核排除项和使能假设。无在线测量。
+
+## 工程依赖诊断
+
+按声明来源、方向、名称和原始初值过滤时，先查工程内类型。可指定 `--type-source project|system|library|builtin|all`，`--pin-direction IN|OUT|INOUT|VAR|MEMBER`。名称按不区分大小写的全名过滤，初值按原始文本精确比较。未解码的库接口和没有初值字段的 FC 不能推定为空初值。每页 1 至 200 项，偏移从零开始。
+
+```powershell
+python -B $bridge project-dependencies-read --project $project --type-source project --pin-direction OUT --pin-name stateCode --default-raw 7 --type-limit 20 --type-offset 0
+```
+
+工程保存并关闭后，可指定本机 AutoShop 的 ESI、库和系统定义目录。命令直接读取 HCP 并记录各来源文件的 SHA-256。目录按真实安装位置传入。每个 `--type-name` 查询一个名称。
+
+```powershell
+python -B $bridge project-dependencies-read --project $project --esi-dir $xmlDir --library-dir $sysLibDir --expect-library TRIG=1.0 --system-definitions-dir $xmlDir --type-name _sMCAXIS_INFO --type-name TRIG.R_TRIG --pdo 6061:00
+```
+
+- `ethercat.stations` 用厂商号、产品码和修订号对照 ESI 内容，回显原生位置、精确匹配、其他修订、缺项或冲突。目录中有识别失败的 ESI 且找不到精确项时，报告目录证据不完整。
+- `generated_pdo` 按 `--pdo` 核对已识别的轴、TxPDO 和生成变量表。只有已有映射证据显示生成量缺失或描述不符时报告相应不一致。
+- `libraries` 分别回显工程内登记的 `.flib`、各 `.libtemp` 与提供目录里的 `.fe` 候选。`--expect-library` 对比调用者提供版本与包文件名，工程库引用的原生版本及 AutoShop 的实际加载由工程重开及编译确认。
+- `type_sources` 显示工程声明、厂商 XML、库导出和标准类型。来源重名时返回候选。对来源不可读取的项目，回执保留对应登记和错误。
+
+若界面仍提示缺少设备 XML，可用此回执核对目标从站及实际文件，再按 AutoShop 的设备配置流程确认。诊断命令只读。
+
 ## EtherCAT PDO 查询
 
 保存关闭工程后，按轴名、索引和子索引读取已登记的 `EtherCat.dat` 及 `SYS_ETHERCAT.ecgvt`。可给 `--consumer` 指定已登记 LD，返回该生成变量在内嵌 ST 中的直接赋值位置。`--axis` 可重复，结果分别显示 PDO 类型、生成变量类型和地址。
@@ -52,11 +117,17 @@ python -B $bridge compile-run --project $project --pid $pidValue --registration-
 
 输出目录保存 `input.json`、唯一备份、派发记录、编译窗口前后截图和 `result.json`。结果包含派发和读回时间、源码差异、已登记非源码差异及本轮原生诊断。已观察的中文编译面板可返回完成时间 `completed_at` 和 `whole_project_error_count`。同字节 `.rst` 在本轮确实重写且面板完成已确认时，会回传原文及刷新依据。生成 ST 行列与原编辑器源码位置各有自己的范围。
 
+已确认失败的编译可返回 `compile_pane_errors`。其中 `text` 是逐字形与本次画面核对的完整错误行，保留面板行号及截图 SHA-256。已用登记核对的对象可附 `registered_object`、`pane_line` 和 `pane_column`。`compile_pane_error_text_complete` 为 `true` 表示本轮可读错误行与已确认总错误数一致。字形存在多种解释时，用原生 `.rst` 或登记证据消除歧义。已确认的源码位置也见 `diagnostic_source_locations`。
+
+`whole_project_warning_count` 统计从本轮开始标记到统计行之间的警告行，同文重复出现按行计数。完整核对且没有警告时为 `0`，覆盖不足、存在无法识别的行或读回不一致时为 `null`。`compile_pane_warnings` 提供逐字形核对的原文、登记对象、原面板行列及截图摘要。`compile_pane_warning_text_complete` 表示每条警告都恢复了全文。已用原生普通 LD 或 LD FB 的目标线圈消除字形歧义时，`source_location` 附文件、网络号、图元和原生哈希，可用于下方跳转。
+
 编译输出短暂刷新或滚动位置失效时，CLI 在原命令的超时范围内继续读回。日志底部已完全可见时直接采集。若发生暂态中断，成功回执的编译后截图条目会记录 `transient_reads` 和 `last_transient_error`。截图仍须和本次派发、稳定输出及工程源码校验共同核对。
 
 已登记的 6.2 梯形图在编译期间可能重排原生图元和映射记录。`source_file_deltas` 仍报告原文件哈希变化。只有从本次备份到实际读回的完整原生比较能证明变化局限于这两类记录的存储顺序，且工程复核通过，才记录到 `verified_ladder_order_changes`。网络顺序、图元字节、连接、声明、内嵌正文或容器有变化时，源码差异继续触发不确定状态。
 
 在 V4.12.0.3 Easy522 首次分配后，`verified_gvt_allocation_changes` 单列已证明的原生地址 DWORD 变化，附每个变量的旧值、新值、位长、软元件地址、本次 `VarNameAndAddr.csv` 摘要及编译前备份。回执仍保留全部 `source_file_deltas`。其它 GVT 字节不同、地址清单过期或记录不唯一时，保留原来的不确定结果。AutoShop 派发后若在同一输出窗切换到新的列表，工具重新发现唯一可见列表，再核对本次稳定输出与编译时间。`panes` 中的 `list_rebindings` 返回重定位次数。
+
+当 AutoShop 的地址清单在完成面板所示秒之后落盘，`late_address_list_evidence` 表示 Bridge 已用本次刷新的一组程序产物、相同的变量代际及完整原生分配记录交叉确认。清单须在程序产物写入后 1 秒内更新，且在本次稳定观测中已读到变化。完成面板、错误数及原生诊断仍按原有时间条件核对。
 
 首次回写覆盖绑定 D 区的一维全局 `INT`／`DINT`／`REAL` 数组，以及绑定 M 区的一维全局 `BOOL` 数组。数组必须从待分配状态取得本次地址，GVT 原生数组长度、总位宽和设备区间必须与本次编译结果一致。可在 `verified_gvt_allocation_changes` 中核对四字节地址差异和完整数组位长。
 
@@ -87,11 +158,25 @@ python -B $bridge compile-run --project $project --pid $pidValue --registration-
 | 0 | `compile_succeeded`，已确认本次完成，面板统计为 0 错误，源码基线一致 |
 | 2 | `compile_failed` 表示本轮面板确认失败。 `compile_native_error_observed` 表示已观察到新的原生错误，整工程统计仍待核对 |
 | 3 | `compile_visual_review_required`，查看最后几张截图中的时间及统计 |
-| 1 | 预检失败或 `compile_result_uncertain`。查看出错阶段、`dispatch_attempted` 和 `command_returned`，核对当前状态后再决定是否发起新编译 |
+| 1 | 预检失败、`compile_result_uncertain` 或 `compile_registration_pending`。查看阶段和派发情况。登记待确认时复用本次回执 |
 
-警告总数在已观察布局中不可得，`whole_project_warning_count` 保留为空。软件版本、字体或布局不受支持时，保留现有原生证据及截图。编译以已保存的清洁工程为输入。通过、故意语法失败、相同错误重复出现和恢复后通过均已实测。
+#### 编译回缩后的 EXECUTE 登记确认
 
-变量地址分配阶段提前停止时，完整面板和统计可确认 `compile_failed`，`failed_phase` 为 `variable_address_allocation`。`pane_summary` 保留开始及阶段开始时间，`completed_at` 为空。当 GVT 的原生声明和面板缺失类型消息逐项匹配时，回执附 `kind=declaration`、`declaration`、`declaration_ordinal`、`declared_type` 和 `native_sha256`。
+在已验普通 LD 或 LD FB 删减末支路后，AutoShop 可能在 F7 回缩两行，并同步移动后续 EXECUTE。Bridge 核对本次编译面板和重建后的完整原生图形，返回 `compile_registration_pending`，列出每个移动的引用。保持同一编译的源码和工程文件，正常关闭工程，再用原始回执完成只读确认。
+
+```powershell
+$compileResult = "$artifacts/compile-01/result.json"
+$compileDigest = (Get-FileHash -LiteralPath $compileResult -Algorithm SHA256).Hash.ToLowerInvariant()
+python -B $bridge compile-run-confirm --result-file $compileResult --expect-result-sha256 $compileDigest
+```
+
+确认返回 `compile_succeeded` 和 `registration_verified` 时，图形及关闭后落盘的 HCP 子登记均已核对。HCP 占用、来源变化或登记不符时先核对当前状态和编译证据。
+
+软件版本、字体或布局不受支持时，保留现有原生证据及截图。编译以已保存的清洁工程为输入。通过、故意语法失败、相同错误重复出现和恢复后通过均已实测。
+
+变量地址分配阶段提前停止时，完整面板和统计可确认 `compile_failed`，`failed_phase` 为 `variable_address_allocation`。`pane_summary` 保留开始及阶段开始时间，`completed_at` 为空。已验 GVT 缺失类型及非掉电保持区容量超限。当原生声明和面板消息逐项匹配时，回执附 `kind=declaration`、`declaration`、`declaration_ordinal`、`declared_type` 和 `native_sha256`。
+
+面板只显示编译开始和变量地址分配开始时，Bridge 持续检查原会话直到出现进一步证据或到达 `--timeout`。若最终仍只有该阶段，回执提供 `last_observed_compile_phase`、时间和截图摘要。错误数、警告数及完成状态保留待确认。容量失败时，已核对无接线或行缓存差异的 MAIN 原生连接号调整可单独确认。
 
 ### 从编译回执定位
 
@@ -105,7 +190,7 @@ python -B $bridge editor-goto --project $project --pid $pidValue --program $prog
 
 将示例的 12 或 1 替换为回执中的实际行号或网络号。编译器可能把 FC 的错误写入调用方的原生报告，目标程序和正文行以已核对的源位置为准。单个 LiteST FB 的错误也可能关联多条原生诊断。
 
-`native_diagnostic_indices` 是对应 `diagnostics` 中原生报告的零起始索引。独立 LD 未定义操作数及 GVT 缺失类型可来自编译面板，原生索引为空。前者按图元和网络定位，后者按声明名定位。若打开文档后 AutoShop 改写原生文件，重新核对文件并捕获编译基线再定位。其他声明错误、独立 LD 格式及警告总数仍需分别验证。
+`native_diagnostic_indices` 是对应 `diagnostics` 中原生报告的零起始索引。独立 LD 未定义操作数及 GVT 缺失类型可来自编译面板，原生索引为空。前者按图元和网络定位，后者按声明名定位。双线圈输出警告用 `compile_pane_warnings[].source_location` 中的 `network` 和 `native_sha256`。若打开文档后 AutoShop 改写原生文件，重新核对文件并捕获编译基线再定位。
 
 ## 文件直改删除梯形图 FB 网络
 
@@ -267,11 +352,11 @@ s9已观察V4.11.0.5正常界面保存：扁平结构成员注释中的ASCII `=`
 | 梯形图文件读取：inspect_autoshop_ladder.py | 已知LD/LD型FB绝对路径；摘要、FB变量、按网络分页图元/引脚/连接及内嵌ST | 不依赖HCP或AutoShop；只读已保存文件，不读取未保存缓冲 | 已观察格式实验支持；含 V4.12.0.3 保存的独立 `.LD` 代表样本，未知布局拒绝 |
 | 独立 LD 6.2 就地修改 | 精确网络／图元 ID，原触点身份或 EXECUTE 原正文哈希 | 文件方式须关闭工程，应用生成唯一备份并回读全图 | 三工位副本已重开、编译 0 错误并关闭回读，见[梯形图写入](ladder-writing.md) |
 | GVT 掉电保持 | 准确变量名。gvt-retention-read 读取；offline 的 retention set 写入已观察标志 | CLI 保留文件地址，IDE 按保持区重新分配地址并可在编译时持久化 | 三工位副本的标量、结构根、结构数组根已写入并重开核对，见[变量和表](data-editing.md#已有全局变量的掉电保持) |
-| GVT 软元件绑定 | `gvt-device-read`、`gvt-device-plan`、`gvt-device-apply`。V4.12.0.3 Easy522。D 区覆盖扁平 INT 结构根、INT／DINT／REAL 标量和一维数组，M 区覆盖 BOOL 标量和一维数组 | 工程关闭时直改，或编辑器显式保存。按区检查独立声明重叠及保持，单列已识别的 Modbus 共享 | [结构根](data-editing.md#已有结构体根绑定-d-区) · [标量与一维数组](data-editing.md#已有标量和一维数组绑定-d-或-m-区) |
+| GVT 软元件绑定 | `gvt-device-read`、`gvt-device-plan`、`gvt-device-apply`。V4.12.0.3 Easy522。D 区覆盖混合基本类型成员的扁平及嵌套结构根、一／二维命名结构数组、INT／DINT／REAL 标量及其一／二维数组，M 区覆盖 BOOL 标量和一／二维数组 | 工程关闭时直改，或编辑器显式保存。按区检查独立声明重叠及保持，单列已识别的 Modbus 共享 | [结构根](data-editing.md#已有结构体根绑定-d-区) · [结构数组](data-editing.md#已有结构体数组绑定-d-区) · [标量与一维数组](data-editing.md#已有标量和一维数组绑定-d-或-m-区) |
 | GVT 全局变量原位改名 | `offline-*`、`table-editor-edit`。以准确原名预检，保留声明位置及原生地址 | 正文引用可在闭态计划中明确更新。编辑器保存回显监视 CSV 刷新 | [改名和回读](data-editing.md#已有-gvt-全局变量原位改名) |
 | 梯形图窗口读取：inspect_autoshop_ladder_editor.py | 工程/对象/PID；普通图完整复制后分页、变量或物化ST控件 | Windows/已打开标签；可显式激活，复制有选择/剪贴板副作用；不改逻辑/保存 | 普通LD/FB已验，含ST整图复制禁止，物化控件不证明完整实时混合图；具体恢复边界见读取说明 |
 | 工程摘要/扫描：project-summary、scan | 绝对工程目录或唯一HCP；有界摘要或完整JSON文件 | 读取磁盘/登记镜像，可能标记possibly_stale；不反映未保存缓冲 | 已实现，既有工程只读验收；完整编译器语义未实现 |
-| 检索：code-context、code-query | 符号、关系、limit/offset。定义、引用、调用、直接影响候选及变量读写 | 磁盘只读，`coverage=partial`。读写结果提供证据和未判定计数 | [读写位置及编辑器跳转](declaration-editing.md#查变量的读取和写入位置) |
+| 检索：code-context、code-query | 定义、引用、直接影响、变量读写；`callers --include-ladder-calls` 另取 LD 调用位置、实际引脚、EXECUTE 调用及 LiteST 具名实参 | 磁盘只读，`coverage=partial`。读写结果提供证据和未判定计数 | [调用点](declaration-editing.md#查-fb-和子程序的调用点) · [读写位置及编辑器跳转](declaration-editing.md#查变量的读取和写入位置) |
 | 正文：export、source-read/patch/restore | 原生ST/FB/FC→工作目录source.st；唯一原文补丁/哈希→差异、片段、备份 | 导出/补丁写外部工件；variables.json只读 | 已实现；限定正文及增删行有原后台用户编译证据 |
 | 闭态正文写入：offline-export/check/build/apply | 直接 HCP、完整 UTF-8 正文和计划摘要 | 已识别的 ST、LiteST FB、FC 可增删正文行，按原生布局处理行表 | [命令与验收范围](offline-editing.md) |
 | FC离线正文：offline系列 | 登记FC、source_file及整工程基线；保留旧行表的完整候选 | s22仅匹配/全零行字段输入，输出可滞后，之后须正常IDE重新取得匹配基线 | 2→4输出4/2、4→1输出1/4两整文件候选与IDE exact；最终组合及恢复均0错误，原14份根原生exact |
@@ -301,6 +386,59 @@ python -B $bridge offline-copy-apply --plan-file "$artifacts/copy-plan.json" --e
 ```
 
 预检回显源文件、目标名、登记号、原声明类型和调用候选。已有程序、实例及引用保留。LD 中已有内嵌 EXECUTE 时，复制体使用新父登记及相应的新子登记。应用报告 `landed`、`pair_verified` 和唯一备份。确认后在 AutoShop 重开工程并执行全部编译。
+
+### 成组派生 LiteST 模块
+
+派生 LD 或 LD FB 时，先检查 `output_review`。它按已识别的普通线圈名称列出现有和派生位置、组内重复、跨文件与跨组共享，以及无法读取的对象。FB 局部变量按文件区分。这里不推断别名、设备地址是否空闲或控制行为。未指定改动的输出保持原值。
+
+要明确重绑某个新对象的普通 M 线圈，在该组提供 `coil_operands` 数组。每项必须同时指定目标文件 `target`、网络序号 `network`、图元标识 `element_id`、原操作数 `expected` 和明确选定的新操作数 `value`。按每个写入点分别审查，不替换其他触点或自动分配地址。核对所有重复写入点、外部引用及重开后的编译警告。
+
+跨工程使用时，两个工程都须关闭。源与目标应为不同目录且机型及版本相同。目标仍传 `--project`。只处理列出的对象，跨工程时 `globals` 和 `instances` 留空。未映射的依赖沿用原名，需在目标逐项复核。对普通 LD 的直接 CALL 和已识别内嵌 ST，可按组重绑。需要改写未支持的图形操作数时停止。
+
+```powershell
+python -B $bridge offline-copy-plan --project $targetHcp --source-project $sourceHcp --module-groups "$artifacts/groups.json" --output "$artifacts/module-plan.json"
+```
+
+复核每组的对象、原登记、共享引用、EXECUTE 子登记和目标候选。计划和备份放在两个工程之外。应用后检查 `source_files_verified` 和目标原生回读。文件验证后另行重开离线编译。
+
+关闭工程后，将每组需要独立的结构体、LiteST FB、ST 型 FC、普通 LiteST 子程序、全局变量和全局 FB 实例按原名与新名写入 `groups.json`。可向 `groups` 追加另一组，同一源允许在不同组重复使用。每个组的全局变量和实例映射可留空。
+
+```json
+{
+  "schema": 1,
+  "groups": [
+    {
+      "name": "CellOne",
+      "objects": [
+        "ST_CellCfg.stru=ST_CellOneCfg",
+        "FB_CellCycle.FB=FB_CellOneCycle",
+        "SBR_CellDispatch.ST=SBR_CellOneDispatch"
+      ],
+      "globals": {"gCellCfg": "gCellOneCfg", "iCellResult": "iCellOneResult"},
+      "instances": {"fbCellCycle": "fbCellOneCycle"}
+    },
+    {
+      "name": "CellTwo",
+      "objects": [
+        "ST_CellCfg.stru=ST_CellTwoCfg",
+        "FB_CellCycle.FB=FB_CellTwoCycle",
+        "SBR_CellDispatch.ST=SBR_CellTwoDispatch"
+      ],
+      "globals": {"gCellCfg": "gCellTwoCfg", "iCellResult": "iCellTwoResult"},
+      "instances": {"fbCellCycle": "fbCellTwoCycle"}
+    }
+  ]
+}
+```
+
+```powershell
+$plan = python -B $bridge offline-copy-plan --project $project --module-groups "$artifacts/groups.json" --output "$artifacts/module-plan.json" | ConvertFrom-Json
+python -B $bridge offline-copy-apply --plan-file $plan.plan_file --expect-plan-sha256 $plan.plan_sha256 --backup-root "$artifacts/module-backups" --experimental
+```
+
+预检列出各组的声明、类型和原位源码绑定。查看 `shared_calls`、`shared_symbols`、`shared_types` 及实例的 `shared_type` 确认保留的原依赖。源码重绑按词法位置及已知声明作用域核对，保留注释、字符串、具名实参标签和成员名。新 GVT 行沿用已支持的初值和保持属性，结构体和数组需要原生默认初值。新变量及实例的地址由 AutoShop 编译分配。应用返回实际 `landed` 及原 GVT、FBI 和登记备份。
+
+已验 V4.12.0.3 Easy522 同工程派生两组结构体、LiteST FB、普通 LiteST 调度、GVT 和全局实例，重开编译核对分配。调用调度程序仍使用独立的 MAIN 网络计划。含内联 VAR、未知声明布局和其他 LD 图形引用的重绑需单独处理。
 
 ## 工程对象改名和删除
 
@@ -406,7 +544,13 @@ $planHash = $plan.plan_sha256
 python -B $bridge modbus-tcp-import-apply --plan-file "$artifacts/mbtcp-plan.json" --expect-plan-sha256 $planHash --backup-root "$artifacts/backups" --experimental
 ```
 
-`modbus-tcp-diff` 的 `parameter_changes` 给出连接属性的前后值。`mapping_changes` 按同一对连接中两边都唯一的本地操作数配对，附两侧原始行号，逐项给出站号、协议功能码、远端起址、本地范围、长度、循环或事件条件、重试等字段的前后值。原有的 `added`、`removed` 和共同原生行的顺序检查继续保留。两边有同名候选且无法唯一配对时，`ambiguous_local_operands` 列出原始行号。起址或符号改名按两条增删记录报告。可用重复的 `--local` 参数缩小比较范围。
+`modbus-tcp-diff` 的 `parameter_changes` 给出连接属性的前后值。`mapping_changes` 按同一对连接中两边都唯一的本地操作数配对，附两侧原始行号，逐项给出站号、协议功能码、远端起址、本地范围、长度、循环或事件条件、重试等字段的前后值。原始 `added`、`removed` 和共同原生行的顺序检查均返回。两边有同名候选且无法唯一配对时，`ambiguous_local_operands` 列出原始行号。默认按原生差异报告迁址或改名。可用重复的 `--local` 参数缩小自动比较范围。
+
+核对已确认对应关系的迁址、符号改名或重复行时，明确两边连接编号，并重复传入 `--row-pair 左行=右行`。两侧均使用筛选前的一基行号，各行在自己一侧只参与一次显式配对。`matched[].row_pairs` 返回双方的原始行号、本地操作数、行 SHA-256 和逐字段差异。`fields:{}` 表示所核对字段一致。显式配对独立于 `--local`。原生增删仍按正常范围返回，自动字段配对跳过显式选中的行。
+
+```powershell
+python -B $bridge modbus-tcp-diff --left $sourceHcp --right $targetHcp --left-connection 1 --right-connection 1 --row-pair 8=8 --row-pair 9=9
+```
 
 #### 导出配置审查清单
 
@@ -476,7 +620,7 @@ $plan = python -B $bridge modbus-tcp-import-plan --source $sourceHcp --target $t
 
 ### 多连接批量选行导入
 
-用 `modbus-tcp-read` 获取两边连接序号和原始行号。批量清单必须显式指定每组的源与目标连接。每组选择 `rows` 或 `local`，可附上 `target_locals` 和 `target_triggers`。选填的 `expect_source_connection_sha256` 与 `expect_target_connection_sha256` 取自读取的 `connection_sha256`，用于核对连接属性。完整配置和选中行的摘要仍包含在预检计划中。
+用 `modbus-tcp-read` 获取两边连接序号和原始行号。批量清单中，每组指定源连接。目标二选一，既有连接用原始序号 `target_connection`，新建使用 `new_connection` 对象（例如 `{"ip":"192.0.2.35","name":"ModbusTcp_1"}`），不传既有目标哈希。两类可混排。复核每组 `connection_change`、行冲突及重复导入状态。每组选择 `rows` 或 `local`，可附上 `target_locals` 和 `target_triggers`。选填的 `expect_source_connection_sha256` 与 `expect_target_connection_sha256` 取自读取的 `connection_sha256`，用于核对连接属性。完整配置和选中行的摘要仍包含在预检计划中。
 
 ```json
 {
@@ -587,7 +731,7 @@ python -B $bridge modbus-tcp-import-plan --source $sourceHcp --target $targetHcp
 
 适用 V4.12.0.3。先按[工程登记基线](project-registration.md)取得将打开该工程的同一 AutoShop 进程的登记。打开工程后，从干净的窗口状态执行。命令按配置连接序号定位工程树中的实际连接，打开它的映射对话框，读回所有行。`editor_before` 来自实际网格，`connection` 包含对应的磁盘行摘要及分配信息。
 
-请求沿用闭态 `schema:1` 的 `changes` 清单，只提交已有行的 `row`、`expect_record_sha256` 和 `set`。`$configSha` 取当前 `read` 回执的 `sha256`。改为事件触发时填 `trigger`，改为循环时填 `cycle_ms`，每行填写其中一项。下面同批把第 4 行切到事件触发，第 5 行切到 360 ms 循环。
+请求沿用闭态 `schema:1` 的 `changes` 清单。修改已有行时提交 `row`、`expect_record_sha256` 和 `set`。`$configSha` 取当前 `read` 回执的 `sha256`。改为事件触发时填 `trigger`，改为循环时填 `cycle_ms`，每行填写其中一项。下面同批把第 4 行切到事件触发，第 5 行切到 360 ms 循环。
 
 ```json
 {"schema":1,"changes":[
@@ -602,13 +746,32 @@ python -B $bridge modbus-tcp-editor-edit --project $project --pid $pidValue --pr
 python -B $bridge modbus-tcp-editor-edit --project $project --pid $pidValue --project-registration-baseline $registration --connection 1 --expect-sha256 $configSha --changes $request --save --experimental --backup-root "$artifacts/mbtcp-editor-backups"
 ```
 
-预检打开后关闭本次独占的只读映射对话框，核对磁盘未变化。显式保存先备份完整配置。切换方式时先核对 AutoShop 写入缓冲的默认条件，再设置请求的最终条件。完整缓冲一致后才按原生「确定」保存并读回 `TcpModbusConfig.cfg`。出现 `partial` 时，按 `phase`、`save_dispatched`、`observed_sha256` 和 `dialog_left_open` 核对实际状态。增删行、换序或原生布局未知时，使用已支持相应布局的闭态计划。
+预检打开后关闭本次独占的只读映射对话框，核对磁盘未变化。显式保存先备份完整配置。切换方式时先核对 AutoShop 写入缓冲的默认条件，再设置请求的最终条件。完整缓冲一致后才按原生「确定」保存。短时占用时等待 `TcpModbusConfig.cfg` 可读，再核对整份文件和非目标文件。出现 `partial` 时，按 `phase`、`save_dispatched`、`observed_sha256` 和 `dialog_left_open` 核对实际状态。
 
 修改功能码同样填写该行的原生摘要，例如 `"set":{"function_code":6,"length":1}`。预检使用新功能的数量、远端范围及本地映射规则。若旧数量超过新功能的上限，先在缓冲缩短数量，再切换功能码；反向扩大数量时先切换到支持该数量的功能。
 
+在连接末尾追加时，`add` 至少填写 `local_start` 和 `remote_start`，可以指定功能码、长度、站号和轮询条件。用 `"if_exists":"skip"` 让完整匹配的既有行返回 `already_present`。追加会核对原记录和原生新增行的默认值，再把计划值填入新行。下面的请求可直接替换上方命令使用的 `$request`。
+
+```json
+{"schema":1,"changes":[
+  {"add":{"function_code":3,"remote_start":570,"local_start":"D570","length":12,"station":1},"if_exists":"skip"},
+  {"add":{"function_code":16,"remote_start":610,"local_start":"D610","length":12,"station":1,"trigger":"M213"},"if_exists":"skip"}
+]}
+```
+
+用 `before_row` 在指定原行前插入。已有行用 `delete: true` 删除，用 `move_before` 移到指定原行前，填 `null` 可移到末尾。多项同批按一次读回的原始编号解析，预检返回每项原始行和最终行号。原生编辑器需要能核对相关行和单元格的显示。两条映射的可见值完全相同时，换序可使用闭态计划核对原生记录。
+
+```json
+{"schema":1,"changes":[
+  {"row":8,"expect_record_sha256":"<ROW_8_SHA256>","move_before":7},
+  {"row":2,"expect_record_sha256":"<ROW_2_SHA256>","delete":true},
+  {"add":{"remote_start":570,"local_start":"D570","station":1},"before_row":5}
+]}
+```
+
 ### 在已打开工程中维护连接属性
 
-V4.12.0.3 用同进程的闭态登记基线定位既有连接。`editor_before` 读取实际的 IPv4、端口、超时和使能控件。修改一条已存在的连接时，`set` 可填写 `ip`、`port`、`timeout_ms` 和 `enable_control`，使能填空字符串可清除。`$configSha` 使用读取回执的 `sha256`，`expect_connection_sha256` 使用该回执的 `connection.connection_sha256`。重名、重复端点和无效使能按闭态计划规则预检。连接创建、删除和改名使用闭态入口。
+V4.12.0.3 用同进程的闭态登记基线定位既有连接。`editor_before` 读取实际的 IPv4、端口、超时和使能控件。修改一条已存在的连接时，`set` 可填写 `ip`、`port`、`timeout_ms` 和 `enable_control`，使能填空字符串可清除。`$configSha` 使用读取回执的 `sha256`，`expect_connection_sha256` 使用该回执的 `connection.connection_sha256`。重名、重复端点和无效使能按闭态计划规则预检。
 
 ```json
 {"schema":1,"changes":[{"connection":1,"expect_connection_sha256":"<CONNECTION_SHA256>","set":{"ip":"192.0.2.224","port":1502,"timeout_ms":1750,"enable_control":"M199"}}]}
@@ -620,7 +783,19 @@ python -B $bridge modbus-tcp-editor-connection-edit --project $project --pid $pi
 python -B $bridge modbus-tcp-editor-connection-edit --project $project --pid $pidValue --project-registration-baseline $registration --connection 1 --expect-sha256 $configSha --changes $request --save --experimental --backup-root "$artifacts/mbtcp-connection-backups"
 ```
 
+树操作每次一项。创建时省略 `--connection`，使用 `{"schema":1,"changes":[{"add":{"ip":"192.0.2.226","port":1502}}]}`。改名时使用所选原连接的编号和摘要，提交 `"set":{"name":"NewLink"}`。删除时同样核对编号和摘要，提交 `"delete":true`，预检列出连带删除的映射及后继连接的编号变化。
+
+先保存工程中的其他修改。树操作须匹配已观察的原生连接菜单。创建和改名先变化于工程树，显式保存工程后核对整份配置。删除可能在原生动作时立即写入配置，回执用 `native_delete_dispatched` 和 `native_delete_verified` 标明这一阶段，再通过 `project_save_dispatched` 标明工程保存。配置与工程镜像分别备份，保存生成的镜像摘要在 `generated_files` 中列出。
+
 保存后核对完整配置及映射。若 AutoShop 把原样的 `EIP.dat` 复制到 `EIP.datBAK`，该文件与哈希单列在 `generated_files`。
+
+首次工程保存若同时生成 `LoginPassowrd.dat`，回执仍为 `partial`。如果 `observed_sha256` 等于 `candidate_sha256`，先重新读取配置，核对新连接是否已落盘。需要继续维护时，可在正常保存并关闭后，用当前文件状态重建登记基线。
+
+### 使用已绑定 D 字位的 BOOL 变量
+
+AutoShop V4.12.0.3 Easy522 可在单点位映射、事件触发和连接使能中引用已经绑定 `D字.位` 的标量 BOOL。清单填写 GVT 变量名，AutoShop 原生配置保留该名称。例如第 1 行的 `local_start` 可填 `BridgeMapBit`，`trigger` 可填 `BridgeTriggerBit`，连接的 `enable_control` 可填 `BridgeEnableBit`。
+
+回读同时给出变量名、原生设备地址及实际位范围。`device_bit_offset` 以 D0.0 为 0；例如 `D650.3` 对应 10403。与直接填写的同址 D 位或覆盖该位的 D 字映射会触发重叠检查。跨工程导入时在目标项目重新解析变量名，预检分别显示源、目标绑定。项目中存在同名变量时，以各自工程的绑定为准。
 
 ### BOOL 数组单点触发和使能
 
@@ -761,7 +936,35 @@ python -B $bridge modbus-tcp-read --project $sourceHcp --connection 1 --local 'M
 python -B $bridge modbus-tcp-import-plan --source $sourceHcp --target $targetHcp --source-connection 1 --target-connection 1 --row 1 --row 8 --output "$artifacts/mbtcp-array-plan.json"
 ```
 
-示例行号取自验收工程。编辑已有行时，在本次 `changes` 的 `set.local_start` 中填完整带下标的名称。显式 D 区绑定另见[已绑定软元件的一维全局数组](#已绑定软元件的一维全局数组)。动态下标和多维数组待验证。
+示例行号取自验收工程。编辑已有行时，在本次 `changes` 的 `set.local_start` 中填完整带下标的名称。显式 D 区绑定另见[已绑定软元件的一维全局数组](#已绑定软元件的一维全局数组)。二维固定下标见[二维全局数组元素](#二维全局数组元素)。
+
+### 二维全局数组元素
+
+在 Easy522 上先正常编译。二维全局数组使用 `名称[行,列]`，行列都从零开始，列下标先递增。解析器核对原生维数、根位址和编译清单总位宽，再对两维分别做越界检查。回执的 `array_dimensions` 和 `array_index` 给出维数和输入坐标。
+
+实测 `RetentionRealMatrix[1,0]` 在根绑定 D2850 的 `REAL[2,3]` 中映射 D2856～D2857，`MatrixBoolProbe[1,1]` 在根绑定 M740 的 `BOOL[2,3]` 中映射 M744。同一 BOOL 矩阵中的 `MatrixBoolProbe[1,0]` 可用作事件触发，地址为 M743。
+
+文件和编辑器清单的 `local_start` 或 `trigger` 填准确操作数。修改连接使能时，在连接清单的 `set.enable_control` 填 `MatrixBoolProbe[1,2]`，预检与回读显示 M745。跨工程导入使用 `--target-local '1=BoundRealShape[1,1]'` 和 `--target-trigger '1=BoundBoolShape[0,3]'` 选择目标元素。用 `--new-connection` 同批新建连接时，可在清单为 `enable_control` 指定目标数组元素。目标根址、两维和实际占用均独立核对。带下标的映射按完整单元素传输，数值按寄存器计，BOOL 按一位计。与同一物理区间的字面地址仍按重叠阻断。
+
+### 结构体中的数值数组
+
+在 Easy522 上，以 `全局变量.成员[行,列]` 指定结构体中的二维数值数组元素，例如 `MoveWatchStruct.Samples[1,1]`。当 `Samples` 为 `INT[2,3]` 时，这条映射的 `length` 为 1 字，回执中的根位址、总位宽、数组原始偏移及元素偏移可用于复核。先编译工程，再按两种模式的 Modbus 映射入口预检。文件直改和跨工程导入会核对注册的结构体定义与编译后的全局变量分配，写入后完整回读。
+
+已核对原生地址表中的 DINT、REAL 二维元素。两者的单元素映射均为两个寄存器，例如 `MoveWatchStruct.LongGrid[1,0]` 和 `MoveWatchStruct.RealGrid[1,1]`。
+
+### 结构体中的 BOOL 数组
+
+在 Easy522 已编译的全局结构体中，用 `MoveWatchStruct.FlagVector[2]` 或 `MoveWatchStruct.FlagGrid[1,1]` 指定一位，适用于位映射、事件触发和连接使能。结构体 BOOL 数组从字边界开始，元素按位连续，后继成员在数组占用的整字范围之后分配。映射只计声明中的有效元素。`BOOL[2,3]` 的根名可映射最多六位，带下标的单元素映射使用 `length: 1`。
+
+映射清单的 `set.local_start` 或 `set.trigger` 以及连接清单的 `set.enable_control` 使用完整成员路径。跨工程按目标定义重算，`--target-local` 和 `--target-trigger` 写目标元素；新建连接清单的 `enable_control` 也写目标元素。预检返回下标和位地址，越界及宽度不符会阻断写入。
+
+### 保持区的全局结构体
+
+Easy522 中未绑定软元件的保持区结构体也可使用以上成员路径。例如把 `RetentionMixedStruct.RealGrid[1,1]` 映射为两个寄存器，使用 `RetentionMixedStruct.FlagGrid[0,2]` 作为事件条件。先在 AutoShop 编译，Bridge 同时核对原生保持标记、保持区位地址、结构定义和编译地址表的完整根位宽。修改保持属性后应重新编译，再执行预检。回执同时出现 `status: resolved` 和 `retention: true` 时，已确认这条保持区成员路径的分配。
+
+### 保持区的独立全局变量
+
+Easy522 的未绑定保持变量可直接用全局名称或数组下标。`RetentionWordArray` 可映射数组开头的连续寄存器，`RetentionBitArray[4]` 映射一位，`RetentionRealMatrix[1,1]` 和 `MBRetainRealVector[2]` 各映射两个寄存器。BOOL 标量和 BOOL 数组单点也可用作触发或连接使能。预检按原生保持标记和已编译的完整变量范围校验，在 `local_symbol`、`trigger_binding` 和 `enable_symbol` 返回已确认的位址。新建或改动保持标记、类型或尺寸后，先重新编译再操作配置。跨工程按目标工程的实际地址表和维数重新计算。
 
 ### 一维 REAL 数组根名首段
 
@@ -774,7 +977,7 @@ python -B $bridge modbus-tcp-read --project $sourceHcp --connection 1 --local 'M
 python -B $bridge modbus-tcp-import-plan --source $sourceHcp --target $targetHcp --source-connection 1 --target-connection 1 --row 5 --row 9 --target-local '5=MbPeerRealSpanProbe' --target-local '9=stLLMParam2.wpZComp' --output "$artifacts/mbtcp-real-prefix-plan.json"
 ```
 
-新增或修改时，在 `add.local_start` 或 `set.local_start` 指定数组名称并提供 `length`，使用 `modbus-tcp-edit-plan/apply`。源和目标各自核对总容量，超过数组长度会返回 `array_range_out_of_bounds`。全局数组显式绑定 D 区的范围见下节。结构内显式绑定和多维数组待验证。
+新增或修改时，在 `add.local_start` 或 `set.local_start` 指定数组名称并提供 `length`，使用 `modbus-tcp-edit-plan/apply`。源和目标各自核对总容量，超过数组长度会返回 `array_range_out_of_bounds`。全局数组显式绑定 D 区的范围见下节。结构内显式绑定仍需原生样本。二维数值成员见[结构体中的数值数组](#结构体中的数值数组)。
 
 ### 已绑定软元件的一维全局数组
 
@@ -802,6 +1005,24 @@ python -B $bridge modbus-tcp-import-plan --source $sourceHcp --target $targetHcp
 
 在 AutoShop V4.12.0.3 Easy522 中，根已绑定到 D 区的平面全 INT 结构也可按成员映射。`local_symbol.root_device_address` 为根地址，`local_symbol.device_address` 为实际成员地址。编译清单、GVT 和结构总宽须一致。比如根 `gCncYRx` 在 D650 时，`gCncYRx.Word02` 映射到 D651。`local_range` 按 D 寄存器表示，预检会识别与其他 D 区寄存器或位映射的重叠。
 
+### 命名结构数组成员映射
+
+AutoShop V4.12.0.3 Easy522 可用已编译的一维、二维 GVT 结构数组成员做映射、事件触发和连接使能。根数组下标从零起算，二维写 `[行,列]`，列先递增。成员可跨普通嵌套结构，也可带基本类型数组下标，例如 `Station[1,0].Child.Flags[1,1]`。已绑定 D 区的数组按物理字位检查重叠，未绑定数组按编译分配的保持区或非保持区核对。
+
+结构体内部的命名结构数组也可按完整路径解析。例如 `Station.Channels[1,0].Ready` 是 BOOL 单点，`Station.Channels[1,0].Values` 可从基本类型数组开头映射连续寄存器，`Station.Channels[1,0].Values[2]` 指一个完整元素。每层命名结构数组必须给出符合其维数的下标。`structure_array_segments` 回显内层路径、坐标、维数、元素位宽及相对结构根的位偏移。映射用 `set.local_start`，逐行触发用 `set.trigger`，连接使能用 `set.enable_control`。变更声明或地址后，先重新编译再生成配置计划。
+
+```powershell
+python -B $bridge modbus-tcp-read --project $project --connection 1 --local "Station[1,0].Child.Flags[1,1]"
+```
+
+关闭工程后用正常映射和连接属性预检。编辑器分别预检并显式保存。映射中 `set.local_start` 指数值字段、位字段或成员数组中的元素。`set.trigger` 和连接 `set.enable_control` 使用 BOOL 单点。CLI 回读的 `root_array_index` 反映根元素下标，`array_index` 反映末级成员数组下标。`root_element_bit_offset` 是根元素相对整个数组的位偏移，`member_bit_offset` 是当前操作数相对整个数组的位偏移。
+
+跨工程迁移用 `--local` 选取源路径，目标名称或下标不同时用 `--target-local` 改写。目标连接使能在连接清单中设置，逐行触发可用 `--target-trigger` 改写。Bridge 检查两侧已编译根的地址和完整位宽，并按目标声明、目标数组维数及下标重新计算地址。源数组和目标数组的名称、元素间距和保持属性可不同。可复用的操作数是结构数组的成员或末级基本类型数组元素。
+
+### D 区绑定结构体的混合成员
+
+在 V4.12.0.3 Easy522 中，先为结构根绑定 D 区、执行 F7，再关闭工程检查。`modbus-tcp-read` 用原生 GVT、STRU 和本次 `VarNameAndAddr.csv` 核对结构根的总位宽及分配位置。数值字段和数组元素返回实际的 D 寄存器范围，BOOL 字段和元素返回 `D字.位` 以及物理位范围。可引用嵌套路径，例如 D720 的测试结构中 `MoveWatchStruct.Child.Counter` 占 D731～D732，`MoveWatchStruct.Child.Flags[1,1]` 对应 D730.4。整字 D730 的映射与该位相交，预检会报告重叠。事件触发和连接使能可引用结构中的 BOOL 单点。跨工程使用目标根的实际绑定、成员偏移和编译分配。
+
 ### 嵌套结构成员与结构内 REAL 数组
 
 AutoShop V4.12.0.3 Easy522 中，闭态可读取和写入未绑定软元件的已分配结构路径，例如 `stVCComp.pos2.y` 和 `stLLMParam1.wpZComp[1]`。示例均为 FC16，REAL 占两个寄存器。数组下标为从零开始的整数。先正常编译，让 GVT 根地址与 `VarNameAndAddr.csv` 中的名称、起址及总位宽一致。预检根据已登记的结构定义计算成员偏移，冻结根、子结构和编译地址文件。`member_bit_offset` 为实际元素相对结构根的位偏移，`array_base_bit_offset` 为完整数组相对结构根的位偏移。
@@ -824,7 +1045,26 @@ python -B $bridge modbus-tcp-import-plan --source $sourceHcp --target $targetHcp
 
 也可在 `modbus-tcp-edit-plan` 中用 `set.local_start` 改已有行，用 `add.local_start` 新增映射，或在导入预检中提供 `--target-local 1=D450.8`。AutoShop V4.12.0.3 Easy522 的原生样本覆盖 FC15 `D430.8` 和 FC02 `D433.15`，长度各 16 位。
 
+### 导入前核对来源与目标
+
+批量导入的 schema 1 清单可在顶层成对填写 expect_source_review_sha256 和 expect_target_review_sha256，分别取自两侧 modbus-tcp-review 的 review_sha256。摘要覆盖工程身份、登记、完整配置和已读取的符号依赖，与导出行筛选无关。预检和执行均重新核验。任一侧过期时重新审查，勿直接替换摘要。
+
+--target-local 可显式指定 D 寄存器与独立 INT、DINT 或 REAL 全局标量之间的全宽映射迁移。INT 占一个寄存器，DINT 与 REAL 各占两个。迁移只改映射，不转换寄存器内容。该组合未推广至成员、数组和其他标量。
+
 ### 从备份恢复配置
+
+删除或换序后可按原始行号显式指定 `--row-pair 当前行=备份行` 替换，或用 `--insert-row 当前锚点=备份行` 在锚点前找回记录，末尾用 `end`。这些参数可重复，不能和 `--row` 混用。先用相同的连接、备份链及当前摘要预览，核对选中项和非目标行后把 candidate_sha256 传给 `--expect-candidate-sha256`。例如将当前首行替换为备份首行，同时追加备份第二行。
+
+```powershell
+python -B $bridge modbus-tcp-restore --project $project --backup $latest --prior-backup $previous --expect-current-sha256 $configHash --connection 1 --row-pair 1=1 --insert-row end=2 --preview
+```
+
+跨多次修改时，`--backup` 指向最近备份，再按从新到旧的顺序重复 `--prior-backup`，核对同一路径和每一步的前后哈希。先用 `--preview` 检查 `difference`，预览不创建备份。以下只恢复第 1 条可见连接的第 1 行。行号从 1 开始，按槽位恢复，映射行数须一致。可以重复指定不同的 `--row`。省略行号恢复该连接整张映射表，省略连接和行号恢复整份配置。分项恢复要求连接原生属性不变。
+
+```powershell
+python -B $bridge modbus-tcp-restore --project $project --backup $latest --prior-backup $previous --expect-current-sha256 $configHash --connection 1 --row 1 --preview
+python -B $bridge modbus-tcp-restore --project $project --backup $latest --prior-backup $previous --expect-current-sha256 $configHash --connection 1 --row 1 --backup-root "$artifacts/row-recovery" --experimental
+```
 
 `$backup` 取自实际导入、编辑或恢复回执的 `backup` 路径，`$configHash` 取自本次闭态读取的 `config_sha256`。恢复只对同一项目和备份记录的修改前或修改后状态生效。已经恢复时返回 `unchanged`，其他后续修改会被拒绝。真实恢复前另建唯一备份，并完整回读。
 

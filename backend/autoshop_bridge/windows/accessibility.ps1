@@ -26,6 +26,11 @@ try {
  } elseif($r.action -eq 'instance_grid_page') {
   $value=[BridgeAccessibility]::ReadInstancePage([long]$r.main,[long]$r.target,[int]$r.pid,
    [string]$r.project,[string]$r.program,[int]$r.offset,[int]$r.limit)
+ } elseif($r.action -eq 'gvt_member_step') {
+  $value=[BridgeAccessibility]::GvtMemberStep([long]$r.main,[long]$r.target,[int]$r.pid,
+   [string]$r.project,[string]$r.program,[int]$r.physical_rows,[int]$r.root_row,[int]$r.row,[int]$r.column,
+   [string]$r.variable,[string]$r.data_type,[string]$r.full_name,[string]$r.before_full,[string]$r.after_full,
+   [string[]]$r.expected_row,[string]$r.step,[int]$r.glyph_offset)
  } elseif($r.action -eq 'gvt_name_page') {
   $value=[BridgeAccessibility]::ReadGvtNamePage([long]$r.main,[long]$r.target,[int]$r.pid,
    [string]$r.project,[string]$r.program,[int]$r.offset,[int]$r.limit)

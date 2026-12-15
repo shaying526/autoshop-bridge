@@ -1,9 +1,11 @@
 """Verify compiler-owned allocation changes against the native address list."""
 
 import re
+from dataclasses import dataclass
 from math import prod
+from typing import Optional
 
-from autoshop_bridge.errors import BridgeError
+from autoshop_bridge.errors import BridgeError, FormatRejection
 from autoshop_bridge.formats import array_types, empty_table, instances, tables
 from autoshop_bridge.formats.fb import Reader
 from autoshop_bridge.formats.scalar_types import descriptor as scalar_descriptor
@@ -12,13 +14,27 @@ from autoshop_bridge.formats.scalar_types import descriptor as scalar_descriptor
 ADDRESS_LIST = 'VarNameAndAddr.csv'
 VARIABLE_INFO = 'varsinfo.foid'
 VARIABLE_ID = 'varid.vid'
-_UNBOUND_AREAS = {0x101: (0x02100000, 0x02110000), 0x102: (0x02000000, 0x02010000)}
+EASY522_RETAINED_GVT_RANGE = (0x02000000, 0x02010000)
+_UNBOUND_AREAS = {0x101: (0x02100000, 0x02110000), 0x102: EASY522_RETAINED_GVT_RANGE}
 EASY522_DEVICE_AREAS = {'D': (0x00400000, 8000, 16), 'M': (0x00100000, 8000, 1)}
 EASY522_DEVICE_ADDRESS = re.compile(r'([DM])(0|[1-9][0-9]{0,3})', re.ASCII)
+EASY522_D_BIT_ADDRESS = re.compile(r'D(0|[1-9][0-9]{0,3})\.([0-9]|1[0-5])', re.ASCII)
+EASY522_IO_BIT_AREAS = {'X': (0x00000000, 1024, 1), 'Y': (0x00080000, 1024, 1)}
+_EASY522_IO_BIT_ADDRESS = re.compile(r'([XY])(0|[1-7][0-7]{0,3})', re.ASCII)
 _D_ARRAY_ELEMENT_BITS = {4: 16, 16: 32, 32: 32}
 EASY522_GVT_SCALAR_BITS = {1: 1, **_D_ARRAY_ELEMENT_BITS}
 EASY522_RETAINED_START = 1000
 _GUID = re.compile(rb'\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}', re.I)
+_MAX_STRUCTURE_DEPTH = 12
+
+
+def easy522_io_bit_position(device):
+    match = _EASY522_IO_BIT_ADDRESS.fullmatch(device)
+    if match is None:
+        return None
+    area, digits = match.groups()
+    bit = int(digits, 8)
+    return (area, bit) if bit < EASY522_IO_BIT_AREAS[area][1] else None
 
 
 def generation_id(file, raw):
@@ -144,27 +160,62 @@ def compare_fci_allocations(before, after, allocations, registered_functions):
     return changes if projected == after else None
 
 
-def _bound_gvt_allocation_matches(row, device, previous, address, width):
+def _bound_gvt_allocation_matches(row, device, previous, address, width, definitions):
+    if previous != tables.UNALLOCATED_ADDRESS:
+        return False
+    io_bit = easy522_io_bit_position(device)
+    if io_bit is not None:
+        area, bit = io_bit
+        return (row.type_code == 1 and row.type_text == '' and width == 1
+                and row.metadata['related_type_code'] == 1 and row.metadata['trailing_fields_raw'] == [0, 0]
+                and row.gvt_retention() is False and address == EASY522_IO_BIT_AREAS[area][0] + bit)
+    bit_address = EASY522_D_BIT_ADDRESS.fullmatch(device)
+    if bit_address is not None:
+        word, bit = map(int,bit_address.groups())
+        base, capacity, unit = EASY522_DEVICE_AREAS['D']
+        return (word < capacity and row.type_code == 1 and row.type_text == '' and width == 1
+                and row.metadata['trailing_fields_raw'] == [0, 0]
+                and row.gvt_retention() is (word >= EASY522_RETAINED_START)
+                and address == base + word * unit + bit)
     match = EASY522_DEVICE_ADDRESS.fullmatch(device)
-    if match is None or previous != tables.UNALLOCATED_ADDRESS:
+    if match is None:
         return False
     area, start = match.groups()
     base, capacity, unit = EASY522_DEVICE_AREAS[area]
     if address != base + unit * int(start) or address + width > base + unit * capacity:
         return False
     metadata = row.metadata
-    one_dimensional = row.type_code == 128 and metadata['array_trailer_raw'] == [0, 1, 1]
     if area == 'M':
         bit = int(start)
-        return (metadata['trailing_fields_raw'] == [0, 0]
-                and row.gvt_retention() is (bit >= EASY522_RETAINED_START)
-                and not bit < EASY522_RETAINED_START < bit + width
-                and ((row.type_code == 1 and width == 1)
-                     or (one_dimensional and metadata['array_descriptor_raw'] == [128, 1, width])))
-    if one_dimensional:
-        _, element, count = metadata['array_descriptor_raw']
-        if element in _D_ARRAY_ELEMENT_BITS:
-            return width == count * _D_ARRAY_ELEMENT_BITS[element]
+        if (metadata['trailing_fields_raw'] != [0, 0]
+                or row.gvt_retention() is not (bit >= EASY522_RETAINED_START)
+                or bit < EASY522_RETAINED_START < bit + width):
+            return False
+        if row.type_code == 1:
+            return width == 1
+        if row.type_code != 128 or metadata['array_descriptor_raw'] != [128, 1, width]:
+            return False
+        try:
+            return array_types.from_gvt_row(row) is not None
+        except BridgeError:
+            return False
+    if row.type_code == 128 and metadata['array_descriptor_raw'][1] in _D_ARRAY_ELEMENT_BITS:
+        try:
+            array = array_types.from_gvt_row(row)
+        except BridgeError:
+            return False
+        return width == _primitive_array_bits(array)
+    if row.type_code == 128 and metadata['array_descriptor_raw'][1] == 64:
+        try:
+            array = array_types.from_gvt_row(row)
+            _, stride = registered_structure_layout(array.element_type, definitions)
+        except BridgeError:
+            return False
+        word = int(start)
+        return (width == stride * prod(array.dimensions) and metadata['related_type_code'] == 128
+                and metadata['trailing_fields_raw'] == [0, 0]
+                and row.gvt_retention() is (word >= EASY522_RETAINED_START)
+                and not word < EASY522_RETAINED_START < word + width // unit)
     return True
 
 
@@ -172,6 +223,94 @@ def _primitive_array_bits(array):
     element = scalar_descriptor(array.element_type) if array is not None else None
     bits = EASY522_GVT_SCALAR_BITS.get(element.code) if element is not None else None
     return bits * prod(array.dimensions) if bits is not None else None
+
+
+def easy522_structure_primitive(row):
+    """Return the native type, dimensions and occupied bits of a primitive STRU member."""
+    if row.type_code == 128:
+        array = array_types.descriptor(row.type_text)
+        bits = _primitive_array_bits(array)
+        if bits is None or array.canonical != row.type_text:
+            return None
+        if array.element_type == 'BOOL':
+            bits = (bits + 15) // 16 * 16
+        return array.canonical, array.dimensions, bits
+    bits = EASY522_GVT_SCALAR_BITS.get(row.type_code)
+    if bits is None or (row.type_text and (row.type_code, row.type_text) != (4, 'INT')):
+        return None
+    return tables.TYPES[row.type_code], (), bits
+
+
+@dataclass(frozen=True)
+class StructureMemberAllocation:
+    name: str
+    type_code: int
+    data_type: str
+    offset: int
+    width: int
+    children: Optional[dict]
+    array_dimensions: tuple
+
+
+def structure_layout(structure, ancestors, layouts, *, resolve=None):
+    """Read ordered member geometry. A resolver selects the Easy522 recursive profile."""
+    key = (ancestors, resolve is not None)
+    if key in layouts:
+        return layouts[key]
+    offset, members = 0, {}
+    for row in structure.rows:
+        name = row.name.casefold()
+        kind = tables.TYPES.get(row.type_code)
+        width = EASY522_GVT_SCALAR_BITS.get(row.type_code) if not row.type_text else None
+        children, dimensions = None, ()
+        context = dict(unsupported_member=row.name)
+        if name in members:
+            raise FormatRejection('Duplicate structure member.', code='unobserved_structure_members', context=context)
+        if width is None and resolve is not None:
+            child_type = None
+            if row.type_code == 64 and row.type_text.isidentifier():
+                kind = child_type = row.type_text
+            else:
+                try:
+                    primitive = easy522_structure_primitive(row)
+                    array = array_types.descriptor(row.type_text) if row.type_code == 128 and primitive is None else None
+                except FormatRejection:
+                    primitive = array = None
+                if primitive is not None:
+                    kind, dimensions, width = primitive
+                elif array is not None and array.canonical == row.type_text and scalar_descriptor(array.element_type) is None:
+                    kind, dimensions = array.canonical, array.dimensions
+                    child_type = array.element_type
+            if child_type is not None:
+                child = child_type.casefold()
+                if child in ancestors or len(ancestors) >= _MAX_STRUCTURE_DEPTH:
+                    raise FormatRejection('Cyclic or excessively deep structure layout.',
+                                          code='unobserved_structure_members',
+                                          context=dict(context, nested_structure_type=child_type))
+                try:
+                    definition = resolve(child_type)
+                except (BridgeError, OSError) as exc:
+                    raise FormatRejection(str(exc), code='structure_definition_unavailable',
+                                          context=dict(context, missing_structure_type=child_type)) from exc
+                children, element_width = structure_layout(definition, (*ancestors, child), layouts, resolve=resolve)
+                width = element_width * prod(dimensions)
+        if width is None:
+            raise FormatRejection('Unobserved native structure member layout.', code='unobserved_structure_members',
+                                  context=dict(context, member_type_code=row.type_code, member_type_text=row.type_text))
+        if width != 1:
+            offset = (offset + 15) // 16 * 16
+        members[name] = StructureMemberAllocation(row.name, row.type_code, kind, offset, width, children, dimensions)
+        offset += width
+    layout = members, (offset + 15) // 16 * 16
+    layouts[key] = layout
+    return layout
+
+
+def registered_structure_layout(name, definitions):
+    def resolve(kind):
+        return tables.registered_structure_definition(kind, definitions)
+
+    return structure_layout(resolve(name), (name.casefold(),), {}, resolve=resolve)
 
 
 def _structure_bits(name, definitions):
@@ -244,7 +383,7 @@ def compare_gvt(before, after, allocations, *, structure_definitions=None):
         device = old.metadata['device_address_text']
         retention_area_move = False
         if device:
-            if not _bound_gvt_allocation_matches(old, device, previous, address, width):
+            if not _bound_gvt_allocation_matches(old, device, previous, address, width, structure_definitions or {}):
                 return None
         else:
             area = _UNBOUND_AREAS.get(old.metadata['flags_raw'])

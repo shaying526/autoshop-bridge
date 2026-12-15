@@ -86,6 +86,13 @@ public static class BridgeAccessibility {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h,uint m,UIntPtr w,IntPtr l,uint flags,uint timeout,out UIntPtr result);
  [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h,ref Point p);
  [StructLayout(LayoutKind.Sequential)] struct Point {public int X,Y;}
+ [StructLayout(LayoutKind.Sequential)] struct ScrollInfo {
+  public uint Size,Mask;
+  public int Min,Max;
+  public uint Page;
+  public int Position,Track;
+ }
+ [DllImport("user32.dll")] static extern bool GetScrollInfo(IntPtr target,int bar,ref ScrollInfo info);
  [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr h,uint id,ref Guid iid,[MarshalAs(UnmanagedType.Interface)]out IAccessible obj);
  [DllImport("oleacc.dll")] static extern int AccessibleChildren(IAccessible o,int start,int count,[Out,MarshalAs(UnmanagedType.LPArray,SizeParamIndex=2)]object[] children,out int obtained);
  [StructLayout(LayoutKind.Sequential)] struct OwnerProcess {public uint Id,StartLow,StartHigh;}
@@ -383,7 +390,14 @@ public static class BridgeAccessibility {
   // must use its name-joined physical row, whose left-side Value may be blank.
   return new List<Node>{source.Cell(address.DisplayChild,address.Column)};
  }
- static Node RevealCell(IntPtr target,string variable,string column,string expected){
+ static bool HorizontalPosition(IntPtr target,out int position,out long end){
+  ScrollInfo info=new ScrollInfo{Size=(uint)Marshal.SizeOf(typeof(ScrollInfo)),Mask=7};
+  bool read=GetScrollInfo(target,0,ref info);
+  position=info.Position;
+  end=Math.Max((long)info.Min,(long)info.Max-info.Page+1);
+  return read && info.Page>0 && info.Max>=info.Min && position>=info.Min && position<=end;
+ }
+ static Node RevealCell(IntPtr target,string variable,string column,string expected,Action validate=null){
   Node root=Root(target);BridgeGridReader.CellAddress address;
   List<Node> found=FindCells(root,variable,column,expected,out address);
   int count=root.ChildCount;
@@ -399,6 +413,7 @@ public static class BridgeAccessibility {
    }
    if(found.Count!=1)throw new Exception("Cell changed during reveal");
    Node cell=found[0];
+   if(validate!=null)validate();
    if(RevealStep(target,cell,root))return cell;
    System.Threading.Thread.Sleep(20);
   }
@@ -409,7 +424,23 @@ public static class BridgeAccessibility {
    if(gh<=20)throw new Exception("Variable declaration area is collapsed or too short to show data rows; expand the declaration pane before editing. grid=["+gx+","+gy+","+gw+","+gh+"], cell=["+x+","+y+","+w+","+h+"]");
    int sx=x+w/2,sy=y+h/2;
    if(w>2 && h>2 && sx>=gx && sx<gx+gw && sy>=gy+20 && sy<gy+gh && (cell.State&0x18000)==0)return true;
-   if(w<=2 || h<=2)throw new Exception("Variable column is hidden");
+   if(w<=2 || h<=2){
+    // VSFlexGrid clips a declaration cell at the right edge and can report
+    // a negative width ending exactly there. A collapsed or hidden column
+    // lacks this geometry and must not trigger a click or a guessed scroll.
+    long edge=(long)gx+gw;
+    if(w<=2 && h>2 && sy>=gy+20 && sy<gy+gh && (cell.State&0x18000)!=0
+        && (long)x>=edge-2 && (long)x+w==edge){
+     int position,after;long end,afterEnd;
+     if(!HorizontalPosition(target,out position,out end) || position>=end)
+      throw new Exception("Clipped variable column has no remaining horizontal scroll range");
+     Message(target,0x114,new UIntPtr(1),IntPtr.Zero);
+     if(!HorizontalPosition(target,out after,out afterEnd) || afterEnd!=end || after<=position)
+      throw new Exception("Horizontal scroll did not advance the clipped variable column");
+     return false;
+    }
+    throw new Exception("Variable column is hidden");
+   }
    // MSAA can flag a partially clipped cell INVISIBLE even while its centre
    // remains in the grid. Choose the reveal axis/direction from actual edges,
    // not that centre, while keeping the strict visible-state return above.
@@ -1031,6 +1062,90 @@ public static class BridgeAccessibility {
    Validate(main,target,pid,project,program,false);return page;
   });
  }
+ static int[] GvtVerticalScroll(IntPtr target){
+  var info=new ScrollInfo{Size=(uint)Marshal.SizeOf(typeof(ScrollInfo)),Mask=7};
+  return GetScrollInfo(target,1,ref info)?new int[]{info.Min,info.Max,checked((int)info.Page),info.Position}:null;
+ }
+
+ [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
+ [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd,IntPtr dc);
+ [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc,int x,int y);
+
+ static int GvtBranchGlyphOffset(IntPtr target,int[] rect,bool expand){
+  // Locate the observed VSFlexGrid 9x9 branch box in this exact row. Deep
+  // descendants can shift less than the legacy name-column indent estimate.
+  var center=new Point{X=rect[0],Y=rect[1]+rect[3]/2};
+  if(!ScreenToClient(target,ref center))throw new Exception("Cannot map the GVT branch row to its client");
+  IntPtr dc=GetDC(target);
+  if(dc==IntPtr.Zero)throw new Exception("Cannot inspect the GVT branch glyph");
+  try{
+   const uint border=0x919191,bar=0xa7634b,stem=0x724229;
+   int found=-1;
+   for(int x=center.X+4;x<center.X+rect[2]-4;x++){
+    for(int top=center.Y-6;top<=center.Y-2;top++){
+     if(GetPixel(dc,x,top)!=border || GetPixel(dc,x,top+8)!=border ||
+        GetPixel(dc,x-4,top+4)!=border || GetPixel(dc,x+4,top+4)!=border ||
+        GetPixel(dc,x-2,top+4)!=bar || GetPixel(dc,x,top+4)!=bar || GetPixel(dc,x+2,top+4)!=bar)continue;
+     bool hasStem=GetPixel(dc,x,top+2)==stem && GetPixel(dc,x,top+6)==stem;
+     if(hasStem!=expand)throw new Exception("GVT branch glyph shows the opposite expansion state");
+     if(found>=0)throw new Exception("GVT branch glyph is ambiguous in the checked row");
+     found=x-center.X;
+    }
+   }
+   return found;
+  }finally{ReleaseDC(target,dc);}
+ }
+
+ public static object GvtMemberStep(long mainValue,long targetValue,int pid,string project,string program,
+   int physicalRows,int rootRow,int row,int column,string variable,string dataType,string fullName,string beforeFull,
+   string afterFull,string[] expected,string step,int glyphOffset){
+  return InvokeOwned(delegate{
+   IntPtr main=new IntPtr(mainValue),target=new IntPtr(targetValue);
+   Validate(main,target,pid,project,program,false);AssertNoInitialEditor(target);
+   bool toggle=step=="expand_once" || step=="collapse_once";
+   if(step!="observe" && step!="reveal_one" && step!="select_once" && !toggle)
+    throw new Exception("Unknown GVT member checkpoint step");
+   if((step=="select_once" && column!=4) || (toggle && column!=1) ||
+      (column==1 && (glyphOffset<8 || glyphOffset>104 || (glyphOffset-8)%16!=0)))
+    throw new Exception("Unsupported GVT member checkpoint action or glyph");
+   Node grid=Root(target);var source=new GridSource(grid,64);string[] observed;
+   var address=BridgeGridReader.GvtMemberCheckpoint(source,physicalRows,rootRow,row,column,variable,dataType,
+    fullName,beforeFull,afterFull,expected,out observed);
+   Node cell=source.Cell(address.DisplayChild,column);
+   int[] rect=ViewportLocation(cell),bounds=ViewportLocation(grid);
+   int glyph=column==1?glyphOffset:rect[2]/2;
+   int x=rect[0]+glyph,y=rect[1]+rect[3]/2;
+   int state=cell.State;int[] nameRect=ViewportLocation(source.Cell(address.DisplayChild,1));
+   int[] verticalScroll=GvtVerticalScroll(target);
+   bool visible=(state&0x18000)==0 && rect[2]>2 && rect[3]>2 && glyph>0 && glyph<rect[2]-1 &&
+    x>=bounds[0] && x<bounds[0]+bounds[2] && y>=bounds[1]+20 && y<bounds[1]+bounds[3];
+   bool selected=VisibleSelection(state,rect[0],rect[1],rect[2],rect[3],bounds[0],bounds[1],bounds[2],bounds[3]);
+   bool scroll=false,scrollAttempted=false,click=false;string stop=null;int actualGlyph=-1;
+   try{
+    Validate(main,target,pid,project,program,false);
+    if(step=="reveal_one" && !visible){
+     if(nameRect[3]<=2)throw new Exception("The GVT member is still a collapsed row placeholder");
+     scroll=!RevealInitialPoint(target,cell,grid,column==1?glyphOffset:-1,ref scrollAttempted);
+    }
+    else if(toggle || (step=="select_once" && !selected)){
+     if(!visible)throw new Exception("GVT member checkpoint is outside the current viewport");
+     if(toggle){
+      actualGlyph=GvtBranchGlyphOffset(target,rect,step=="expand_once");
+      if(actualGlyph<0 && glyphOffset>=56)throw new Exception("Cannot verify the deep GVT branch glyph in this row");
+     }
+     ClickInitialPoint(target,cell,grid,actualGlyph>=0?actualGlyph:glyphOffset,toggle,ref click);
+    }
+    Validate(main,target,pid,project,program,false);
+   }catch(Exception error){if(!click && !scrollAttempted)throw;stop=error.Message;}
+   return new Dictionary<string,object>{{"status","gvt_member_step"},{"step",step},{"physical_rows",physicalRows},
+    {"root_row",rootRow},{"row",row},{"full_name",fullName},{"observed_row",observed},{"cell_rect",rect},
+    {"grid_rect",bounds},{"name_rect",nameRect},{"vertical_scroll",verticalScroll},{"visible",visible},
+    {"selected",selected&&!click&&!scroll},{"scroll_dispatched",scroll},
+    {"click_dispatched",click},{"glyph_offset",actualGlyph>=0?actualGlyph:glyphOffset},
+    {"glyph_verified",actualGlyph>=0},{"stop",stop}};
+  });
+ }
+
  public static object GvtNameSelection(long mainValue,long targetValue,int pid,string project,string program,
    int rows,int row,string variable,string beforeFull,string afterFull,string step){
   return InvokeOwned(delegate{
@@ -1213,7 +1328,7 @@ public static class BridgeAccessibility {
    return "context_posted";
   }
   if(action=="select_verified_cell"){
-   Node visible=RevealCell(target,variable,column,expected);
+   Node visible=RevealCell(target,variable,column,expected,()=>Validate(main,target,pid,project,program,false));
    Validate(main,target,pid,project,program,false);
    Click(target,visible,false);
    WaitForSelection(delegate{
@@ -1235,7 +1350,10 @@ public static class BridgeAccessibility {
    return "selection_verified";
   }
   if(action=="select_cell" || action=="check_cell" || action=="cell_info"){
-   if(action=="select_cell"){Node visible=RevealCell(target,variable,column,expected);Click(target,visible,false);return "selection_posted";}
+   if(action=="select_cell"){
+    Node visible=RevealCell(target,variable,column,expected,()=>Validate(main,target,pid,project,program,false));
+    Validate(main,target,pid,project,program,false);Click(target,visible,false);return "selection_posted";
+   }
    BridgeGridReader.CellAddress address;List<Node> cells=FindCells(root,variable,column,expected,out address);
    if(cells.Count!=1)throw new Exception("Cell baseline/identity mismatch");
    if(action=="cell_info"){

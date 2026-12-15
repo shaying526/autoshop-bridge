@@ -9,7 +9,7 @@ import struct
 from autoshop_bridge.errors import BridgeError, FormatRejection
 from autoshop_bridge.formats import fc, tables
 from autoshop_bridge.formats.array_types import descriptor as array_descriptor, structure_element
-from autoshop_bridge.formats.declaration_types import resize_type
+from autoshop_bridge.formats.declaration_types import declaration_resize
 from autoshop_bridge.formats.scalar_types import descriptor, ARRAY_ELEMENT_CODES
 from autoshop_bridge.formats.st import MAX_NATIVE_SIZE, is_archive_62
 from autoshop_bridge.projects.identifiers import precheck_addition_names, require_new_identifier
@@ -50,10 +50,11 @@ def _set_existing(raw, operation):
             raise BridgeError("FC rename candidate failed its body and declaration readback.")
         return result
     if operation["field"] == "data_type" and variable.type_text:
-        wanted = resize_type(operation["expected"], operation["value"])
+        category = fc.CATEGORIES.get(variable.fields[0])
+        wanted = declaration_resize(operation["expected"], operation["value"], category=category, host="fc")
         if (not is_archive_62(obj.inner.raw) or variable.type_text != operation["expected"]
-                or variable.type_code != wanted.code or variable.fields != (0, 0xFFFFFFFF, 0)):
-            raise BridgeError("FC resize requires an observed 6.2 local declaration with the exact old type.")
+                or variable.type_code != wanted.code or variable.fields[1:] != (0xFFFFFFFF, 0)):
+            raise BridgeError("FC resize requires an observed 6.2 declaration with the exact old type.")
         if wanted.type_text == variable.type_text:
             return raw
         reader = fc.Reader(raw, variable.offset, variable.end)
@@ -62,8 +63,9 @@ def _set_existing(raw, operation):
         if len(result) > MAX_NATIVE_SIZE:
             raise BridgeError("FC candidate exceeds size limit.")
         saved = fc.parse(result)
-        if saved.source != obj.source or len(saved.variables) != len(obj.variables):
-            raise BridgeError("FC resize candidate changed body/count.")
+        if (saved.inner.raw != obj.inner.raw or len(saved.variables) != len(obj.variables)
+                or saved.variables[obj.variables.index(variable)].type_text != wanted.type_text):
+            raise BridgeError("FC resize candidate failed body, count or type readback.")
         return result
     numeric = {value: key for key, value in NUMERIC_SCALARS.items()}
     if (variable.type_text != "" or variable.type_code not in numeric

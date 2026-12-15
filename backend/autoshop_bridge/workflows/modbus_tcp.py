@@ -6,18 +6,18 @@ import re
 import uuid
 from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from ipaddress import IPv4Address
+from math import fsum, isfinite, prod
 from pathlib import Path
-from typing import Optional
 
 from autoshop_bridge import storage
 from autoshop_bridge.errors import BridgeError, ConflictError, FormatRejection
 from autoshop_bridge.formats import modbus_tcp as native
-from autoshop_bridge.formats import compile_allocations, tables
+from autoshop_bridge.formats import array_types, compile_allocations, tables
 from autoshop_bridge.projects import inventory
-from autoshop_bridge.projects.offline_guard import exclusive_hcp, exclusive_project_file, read_locked
-from autoshop_bridge.workflows.offline import _member, _no_links, _outside, _seal, _verify
+from autoshop_bridge.projects.offline_guard import error_code, exclusive_hcp, exclusive_project_file, read_locked
+from autoshop_bridge.workflows.offline import _digest, _member, _no_links, _outside, _seal, _verify
 from autoshop_bridge.workflows.offline_fb_creation import _project, _snapshot
 
 
@@ -27,21 +27,8 @@ _GVT_START = 0x02100000
 _GVT_END = 0x02110000
 _EASY522_EXTENDED_GVT_END = 0x02120000
 _EASY522_PROFILE = ('AutoShop V4.12.0.3', 'H6UA16', '1')
-_EASY522_D_BASE, _EASY522_D_WORDS, _ = compile_allocations.EASY522_DEVICE_AREAS['D']
-_GVT_ARRAY = re.compile(r'(?:BOOL|INT|DINT|REAL)\[([1-9][0-9]{0,9})\]')
-_REAL_ARRAY = re.compile(r'REAL\[([1-9][0-9]{0,9})\]')
+_EASY522_D_BASE, _EASY522_D_WORDS, _EASY522_D_UNIT = compile_allocations.EASY522_DEVICE_AREAS['D']
 _COMPILED_ARRAY_TYPES = {'BOOL', 'INT', 'DINT'}
-_MAX_STRUCTURE_DEPTH = 12
-
-
-@dataclass(frozen=True)
-class _StructureMember:
-    name: str
-    type_code: int
-    data_type: str
-    offset: int
-    children: Optional[dict] = None
-    array_length: Optional[int] = None
 
 
 @contextmanager
@@ -84,28 +71,34 @@ def _select(connections, number, label):
 class _Symbols:
     """Resolve named operands and hold their native declaration and allocation evidence."""
 
-    def __init__(self, handles, hcp, registration):
+    def __init__(self, handles, hcp, registration, *, allow_evidence_readers=False):
         self.handles = handles
         self.hcp = hcp
         self.registration = registration
+        self.allow_evidence_readers = allow_evidence_readers
         self.files = {}
         self.unavailable = {}
         self.definitions = None
         self.structures = {}
         self.layouts = {}
+        self.easy522_profile = None
         self.allocations = None
 
     def _read_evidence(self, name):
         path = _member(self.hcp.parent, name)
         key = path.relative_to(self.hcp.parent).as_posix()
         if key not in self.files:
-            self.files[key] = read_locked(self.handles.enter_context(exclusive_project_file(path)))
+            guard = (exclusive_project_file(path, allow_readers=True) if self.allow_evidence_readers
+                     else exclusive_project_file(path))
+            self.files[key] = read_locked(self.handles.enter_context(guard))
         return key, self.files[key]
 
     def _load(self):
         definitions = {}
         seen = set()
-        for node in inventory.registration(self.registration).findall('file'):
+        registration = inventory.registration(self.registration)
+        easy522 = self._easy522(registration)
+        for node in registration.findall('file'):
             name = node.findtext('FileName') or ''
             if Path(name).suffix.lower() != '.gvt':
                 continue
@@ -125,12 +118,22 @@ class _Symbols:
                 item = dict(name=row.name, file=key, data_type=document['data_type'], type_code=row.type_code,
                             address_raw=row.metadata['address_raw'],
                             device_address=row.metadata['device_address_text'])
+                address = item['device_address']
+                if row.type_code in (1, 4, 16, 32, 64, 128) and not address and row.gvt_retention() is True:
+                    item['retention'] = True
+                if row.type_code == 1 and address.upper().startswith('D') and '.' in address:
+                    item.update(self._d_bit_binding(row, address, easy522))
                 if row.type_code == 128:
-                    match = _GVT_ARRAY.fullmatch(item['data_type'] or '')
-                    if match is not None:
-                        item.update(array_type=item['data_type'], array_length=int(match[1]))
+                    shape = array_types.descriptor(item['data_type'])
+                    if shape is not None and shape.element_type in _SYMBOL_BIT_WIDTHS:
+                        item.update(array_type=shape.canonical, array_length=prod(shape.dimensions))
+                        if len(shape.dimensions) == 2:
+                            item['array_dimensions'] = list(shape.dimensions)
                     elif 'array_type_diagnostic' in document:
                         item['array_type_diagnostic'] = document['array_type_diagnostic']
+                    elif (shape is not None and row.metadata['array_descriptor_raw'][1] == 64
+                          and row.metadata['related_type_code'] == 128 and row.metadata['trailing_fields_raw'] == [0, 0]):
+                        item['structure_array_type'] = shape.canonical
                 definitions.setdefault(row.name.casefold(), []).append(item)
         self.definitions = definitions
 
@@ -140,15 +143,35 @@ class _Symbols:
         if self.unavailable:
             return dict(name=name, status='gvt_unavailable', tables=self.unavailable)
         root, dot, member = name.partition('.')
+        indexed_root = native.array_element_operand(root) if dot else None
+        if indexed_root is not None:
+            root, root_index = indexed_root
+        else:
+            root_index = None
         matches = self.definitions.get(root.casefold(), ())
         if len(matches) != 1:
             return dict(name=name, status='ambiguous' if matches else 'undeclared')
         item = matches[0]
         if dot:
-            return self._structure_member(name, item, member)
+            return self._structure_member(name, item, member, root_index)
         kind = item['data_type']
         matches_scalar = kind in _SYMBOL_BIT_WIDTHS and tables.TYPES.get(item['type_code']) == kind
-        return dict(item, status='resolved' if matches_scalar or 'array_length' in item else 'type_mismatch')
+        status = 'resolved' if matches_scalar or 'array_length' in item else 'type_mismatch'
+        return {'status': status, **item}
+
+    @staticmethod
+    def _d_bit_binding(row, address, easy522):
+        match = compile_allocations.EASY522_D_BIT_ADDRESS.fullmatch(address)
+        metadata = row.metadata
+        if (match is None or not easy522 or int(match[1]) >= _EASY522_D_WORDS
+                or row.type_text or metadata['related_type_code'] != 1 or metadata['trailing_fields_raw'] != [0, 0]
+                or row.gvt_retention() is not (int(match[1]) >= compile_allocations.EASY522_RETAINED_START)):
+            return dict(status='unsupported_device_address')
+        offset = int(match[1]) * _EASY522_D_UNIT + int(match[2])
+        expected = _EASY522_D_BASE + offset
+        if metadata['address_raw'] not in (tables.UNALLOCATED_ADDRESS, expected):
+            return dict(status='device_allocation_mismatch', expected_allocated_bit_address=expected)
+        return dict(device_bit_offset=offset, expected_allocated_bit_address=expected, width_bits=1)
 
     def _structure(self, kind):
         if kind not in self.structures:
@@ -167,8 +190,12 @@ class _Symbols:
             self.allocations = compile_allocations.address_rows(raw)
         return self.allocations
 
-    def _easy522(self):
-        project = inventory.registration(self.registration)
+    def _easy522(self, project=None):
+        if project is None:
+            raw = self.registration
+            if self.easy522_profile is None or self.easy522_profile[0] is not raw:
+                self.easy522_profile = (raw, raw is not None and self._easy522(inventory.registration(raw)))
+            return self.easy522_profile[1]
         keys = ('ProjVersion', 'GCMModal', 'VarAllocVersion')
         return tuple(project.findtext(key) for key in keys) == _EASY522_PROFILE
 
@@ -182,73 +209,71 @@ class _Symbols:
             return dict(status=field + '_mismatch', expected_bit_width=width)
         return None
 
-    def _structure_layout(self, structure, ancestors):
-        cache_key = (ancestors[-1], len(ancestors))
-        if cache_key in self.layouts:
-            return self.layouts[cache_key]
-        offset, members = 0, {}
-        for row in structure.rows:
-            key = row.name.casefold()
-            kind = tables.TYPES.get(row.type_code)
-            width = _SYMBOL_BIT_WIDTHS.get(kind) if not row.type_text else None
-            children = length = None
-            if key in members:
-                raise FormatRejection('Duplicate structure member.', code='unobserved_structure_members',
-                                      context=dict(unsupported_member=row.name))
-            if width is None and row.type_code in (64, 128) and self._easy522():
-                kind = row.type_text
-                if row.type_code == 64 and kind.isidentifier():
-                    child = kind.casefold()
-                    if child in ancestors or len(ancestors) >= _MAX_STRUCTURE_DEPTH:
-                        raise FormatRejection('Cyclic or excessively deep structure layout.',
-                                              code='unobserved_structure_members',
-                                              context=dict(unsupported_member=row.name, nested_structure_type=kind))
-                    try:
-                        _, definition = self._structure(kind)
-                    except (BridgeError, OSError) as exc:
-                        raise FormatRejection(str(exc), code='structure_definition_unavailable',
-                                              context=dict(unsupported_member=row.name, missing_structure_type=kind)) from exc
-                    children, width = self._structure_layout(definition, (*ancestors, child))
-                elif row.type_code == 128:
-                    match = _REAL_ARRAY.fullmatch(kind)
-                    if match is not None:
-                        length = int(match[1])
-                        width = length * _SYMBOL_BIT_WIDTHS['REAL']
-            if width is None:
-                raise FormatRejection('Unobserved native structure member layout.', code='unobserved_structure_members',
-                                      context=dict(unsupported_member=row.name, member_type_code=row.type_code,
-                                                   member_type_text=row.type_text))
-            # AutoShop packs BOOL bits, with word values and complete structures aligned to 16 bits.
-            if width != 1:
-                offset = (offset + 15) // 16 * 16
-            members[key] = _StructureMember(row.name, row.type_code, kind, offset, children, length)
-            offset += width
-        layout = members, (offset + 15) // 16 * 16
-        self.layouts[cache_key] = layout
-        return layout
-
-    def _structure_member(self, name, root, member):
+    def _structure_member(self, name, root, member, root_index):
         kind = root['data_type']
-        result = dict(root, name=name, structure_type=kind, root_name=root['name'])
-        if root['type_code'] != 64 or not kind or not kind.isidentifier():
+        result = dict(root, name=name, root_name=root['name'])
+        shape = root.get('structure_array_type')
+        linear, count = 0, 1
+        if shape is not None:
+            if root_index is None:
+                return dict(result, status='structure_array_index_required')
+            if not self._easy522():
+                return dict(result, status='unobserved_structure_array_profile')
+            array = array_types.descriptor(shape)
+            count = prod(array.dimensions)
+            linear, issue = _array_ordinal(root_index, count, array.dimensions if len(array.dimensions) == 2 else None)
+            result.update(root_array_dimensions=list(array.dimensions),
+                          root_array_index=list(root_index) if isinstance(root_index, tuple) else root_index)
+            if issue is not None:
+                return dict(result, status=issue)
+            kind = array.element_type
+        elif root_index is not None:
+            return dict(result, status='not_a_structure_array')
+        result['structure_type'] = kind
+        if (root['type_code'] != 64 and shape is None) or not kind or not kind.isidentifier():
             return dict(result, status='not_a_structure')
         try:
             structure_file, structure = self._structure(kind)
         except (BridgeError, OSError) as exc:
             return dict(result, status='structure_definition_unavailable', detail=str(exc))
         result['structure_file'] = structure_file
+        resolve = (lambda nested: self._structure(nested)[1]) if self._easy522() else None
         try:
-            members, total = self._structure_layout(structure, (kind.casefold(),))
+            members, stride = compile_allocations.structure_layout(structure, (kind.casefold(),), self.layouts,
+                                                                   resolve=resolve)
         except FormatRejection as exc:
             return dict(result, status=exc.code, detail=str(exc), **exc.context)
-        fields, path, offset = members, [], 0
+        total, element_offset = count * stride, linear * stride
+        if shape is not None:
+            result.update(root_element_bit_offset=element_offset, root_element_bit_length=stride)
+        fields, path, offset = members, [], element_offset
+        array_segments = []
         for component in member.split('.'):
-            found = fields.get(component.casefold()) if fields is not None else None
+            indexed_member = native.array_element_operand(component)
+            component_name, index = indexed_member if indexed_member is not None else (component, None)
+            found = fields.get(component_name.casefold()) if fields is not None else None
             if found is None:
                 return dict(result, status='structure_member_undeclared', missing_member=component)
             offset += found.offset
-            path.append(found.name)
             fields = found.children
+            if fields is not None and found.array_dimensions:
+                if index is None:
+                    return dict(result, status='structure_array_index_required', member_name=found.name)
+                dimensions = found.array_dimensions
+                member_count = prod(dimensions)
+                ordinal, issue = _array_ordinal(index, member_count, dimensions if len(dimensions) == 2 else None)
+                if issue is not None:
+                    return dict(result, status=issue, member_name=found.name, array_dimensions=list(dimensions))
+                element_bits = found.width // member_count
+                offset += ordinal * element_bits
+                coordinates = list(index) if isinstance(index, tuple) else [index]
+                path.append(found.name + '[' + ','.join(map(str, coordinates)) + ']')
+                array_segments.append(dict(member_path='.'.join(path), index=coordinates, dimensions=list(dimensions),
+                                           element_bit_length=element_bits, member_bit_offset=offset))
+            elif index is not None:
+                return dict(result, status='not_a_structure_array', member_name=found.name)
+            else:
+                path.append(found.name)
         if fields is not None:
             return dict(result, status='structure_member_is_structure')
         base = root['address_raw']
@@ -256,7 +281,7 @@ class _Symbols:
         bound = None
         if device:
             bound = re.fullmatch(r'D(0|[1-9][0-9]{0,3})', device, re.ASCII)
-            if bound is None or not self._easy522() or any(field.data_type != 'INT' for field in members.values()):
+            if bound is None or resolve is None:
                 return dict(result, status='unobserved_structure_device_address')
             word = int(bound[1])
             relative = word * 16
@@ -267,18 +292,28 @@ class _Symbols:
         if base == tables.UNALLOCATED_ADDRESS:
             return dict(result, status='unallocated')
         if bound is None:
-            limit = _EASY522_EXTENDED_GVT_END if base + total > _GVT_END and self._easy522() else _GVT_END
-            if not _GVT_START <= base <= limit - total or base % 16:
+            if root.get('retention'):
+                if not self._easy522():
+                    return dict(result, status='unobserved_allocated_address')
+                start, limit = compile_allocations.EASY522_RETAINED_GVT_RANGE
+            else:
+                start = _GVT_START
+                limit = _EASY522_EXTENDED_GVT_END if base + total > _GVT_END and self._easy522() else _GVT_END
+            if not start <= base <= limit - total or base % 16:
                 return dict(result, status='unobserved_allocated_address')
         issue = self._compiled_allocation_issue(root['name'], base, total, structure=True)
         if issue is not None:
             return dict(result, **issue)
         if bound is not None:
-            result.update(root_device_address=device, device_address='D{}'.format(word + offset // 16))
-        if any(field.type_code in (64, 128) for field in members.values()):
+            result.update(root_device_address=device, **_structure_device_fields(relative + offset, found.data_type))
+        if shape is not None or any(field.type_code in (64, 128) for field in members.values()):
             result.update(complex_structure=True, member_path='.'.join(path))
-        if found.array_length is not None:
-            result.update(array_type=found.data_type, array_length=found.array_length)
+        if array_segments:
+            result['structure_array_segments'] = array_segments
+        if found.array_dimensions:
+            result.update(array_type=found.data_type, array_length=prod(found.array_dimensions))
+            if len(found.array_dimensions) == 2:
+                result['array_dimensions'] = list(found.array_dimensions)
         return dict(result, status='resolved', member_name=found.name, type_code=found.type_code,
                     data_type=found.data_type, address_raw=base + offset, member_bit_offset=offset,
                     root_address_raw=base, root_width_bits=total, allocation_file=_COMPILED_ADDRESSES)
@@ -288,25 +323,45 @@ class _Symbols:
 
 
 def _symbol_operand(operand):
-    match = re.fullmatch(r'([^\[\]]+)\[([0-9]{1,10})\]', operand)
-    name = operand if match is None else match[1]
-    if not all(part.isidentifier() for part in name.split('.')):
-        return None
-    return name, None if match is None else int(match[2])
+    indexed = native.array_element_operand(operand)
+    if indexed is not None:
+        return indexed
+    if operand.isidentifier() or native.structure_member_operand(operand):
+        return operand, None
+    return None
+
+
+def _array_ordinal(index, length, dimensions):
+    if index is None:
+        return None, None
+    coordinates = isinstance(index, tuple)
+    if coordinates != (dimensions is not None):
+        return None, 'array_index_dimension_mismatch'
+    if coordinates:
+        row, column = index
+        rows, columns = dimensions
+        if not (0 <= row < rows and 0 <= column < columns):
+            return None, 'array_index_out_of_range'
+        index = row * columns + column
+    return (index, None) if 0 <= index < length else (None, 'array_index_out_of_range')
 
 
 def _array_symbol(declaration, index):
+    coordinates = isinstance(index, tuple)
     if index is not None:
-        declaration = dict(declaration, array_index=index)
+        declaration = dict(declaration, array_index=list(index) if coordinates else index)
     if declaration['status'] != 'resolved':
-        return declaration
+        return declaration, None
     length = declaration.get('array_length')
     if length is None:
-        return dict(declaration, status='index_on_scalar') if index is not None else declaration
+        if index is not None:
+            declaration = dict(declaration, status='index_on_scalar')
+        return declaration, None
+    index, issue = _array_ordinal(index, length, declaration.get('array_dimensions'))
+    if issue is not None:
+        return dict(declaration, status=issue), None
     element_type = declaration['data_type'].split('[', 1)[0]
-    if index is not None and index >= length:
-        return dict(declaration, status='array_index_out_of_range')
-    return dict(declaration, data_type=element_type)
+    return dict(declaration, data_type=element_type), index
 
 
 def _global_array_allocation(symbols, declaration, index, bits):
@@ -317,7 +372,9 @@ def _global_array_allocation(symbols, declaration, index, bits):
         return _bound_array_allocation(symbols, declaration, index, bits, element_width, width)
     if base == tables.UNALLOCATED_ADDRESS:
         return dict(declaration, status='unallocated')
-    if not _GVT_START <= base <= _EASY522_EXTENDED_GVT_END - width or (element_width > 1 and base % 16):
+    lower, upper = (compile_allocations.EASY522_RETAINED_GVT_RANGE if declaration.get('retention')
+                    else (_GVT_START, _EASY522_EXTENDED_GVT_END))
+    if not lower <= base <= upper - width or (element_width > 1 and base % 16):
         return dict(declaration, status='unobserved_allocated_address')
     if not symbols._easy522():
         status = 'unobserved_bool_array_profile' if element_width == 1 else 'unobserved_register_array_profile'
@@ -327,6 +384,19 @@ def _global_array_allocation(symbols, declaration, index, bits):
         return dict(declaration, **issue)
     return dict(declaration, array_base_address_raw=base, address_raw=base + index * element_width,
                 width_bits=bits, allocation_file=_COMPILED_ADDRESSES)
+
+
+def _retained_scalar_allocation(symbols, declaration, width):
+    address = declaration['address_raw']
+    if address == tables.UNALLOCATED_ADDRESS:
+        return dict(declaration, status='unallocated')
+    lower, upper = compile_allocations.EASY522_RETAINED_GVT_RANGE
+    if not symbols._easy522() or not lower <= address <= upper - width or (width > 1 and address % 16):
+        return dict(declaration, status='unobserved_allocated_address')
+    issue = symbols._compiled_allocation_issue(declaration['name'], address, width)
+    if issue is not None:
+        return dict(declaration, **issue)
+    return dict(declaration, width_bits=width, allocation_file=_COMPILED_ADDRESSES)
 
 
 def _bound_array_allocation(symbols, declaration, index, bits, element_width, width):
@@ -353,6 +423,26 @@ def _bound_array_allocation(symbols, declaration, index, bits, element_width, wi
                 allocation_file=_COMPILED_ADDRESSES)
 
 
+def _structure_device_fields(offset, data_type):
+    word, bit = divmod(offset, _EASY522_D_UNIT)
+    if data_type == 'BOOL' or data_type.startswith('BOOL['):
+        return dict(device_address=f'D{word}.{bit}', device_bit_offset=offset)
+    return dict(device_address=f'D{word}')
+
+
+def _structure_array_allocation(declaration, index, bits):
+    # Structure lookup has already verified the compiled root and member layout.
+    base = declaration['address_raw']
+    offset = (index or 0) * _SYMBOL_BIT_WIDTHS[declaration['data_type']]
+    resolved = dict(declaration, array_base_address_raw=base, address_raw=base + offset, width_bits=bits)
+    if index is not None:
+        member_base = declaration['member_bit_offset']
+        resolved.update(array_base_bit_offset=member_base, member_bit_offset=member_base + offset)
+    if declaration['device_address']:
+        resolved.update(_structure_device_fields(resolved['address_raw'] - _EASY522_D_BASE, resolved['data_type']))
+    return resolved
+
+
 def _local_array_range(row, code, symbols, declaration, index):
     width = _SYMBOL_BIT_WIDTHS[declaration['data_type']]
     bit = width == 1
@@ -372,10 +462,7 @@ def _local_array_range(row, code, symbols, declaration, index):
         return None, dict(declaration, status='array_range_out_of_bounds', **{field: available})
     bits = row.length * unit_width
     if 'member_bit_offset' in declaration:
-        # Structure lookup has already verified the compiled root and member layout.
-        base = declaration['address_raw']
-        declaration = dict(declaration, array_base_address_raw=base, address_raw=base + (index or 0) * width,
-                           width_bits=bits)
+        declaration = _structure_array_allocation(declaration, index, bits)
     else:
         declaration = _global_array_allocation(symbols, declaration, index or 0, bits)
     if declaration['status'] != 'resolved':
@@ -384,6 +471,8 @@ def _local_array_range(row, code, symbols, declaration, index):
         declaration['register_count'] = row.length
     if declaration['device_address']:
         area, start, _ = native.device_operand(declaration['device_address'])
+        if 'device_bit_offset' in declaration:
+            start = declaration['device_bit_offset']
         return dict(area=area, start=start, end=start + row.length - 1,
                     unit='bit' if bit else 'register'), declaration
     start = declaration['address_raw']
@@ -408,7 +497,7 @@ def _local_operand(row, symbols=None):
     if operand is None:
         return None, None
     name, index = operand
-    declaration = _array_symbol(symbols.lookup(name), index)
+    declaration, index = _array_symbol(symbols.lookup(name), index)
     if declaration['status'] != 'resolved':
         return None, declaration
     array_length = declaration.get('array_length')
@@ -416,7 +505,8 @@ def _local_operand(row, symbols=None):
     if bit != (width == 1):
         return None, dict(declaration, status='type_mismatch')
     # Indexed REAL retains its existing allocation checks for older projects.
-    if array_length is not None and (index is None or declaration['device_address']
+    if array_length is not None and (index is None or declaration['device_address'] or declaration.get('retention')
+                                         or 'array_dimensions' in declaration
                                          or declaration['data_type'] in _COMPILED_ARRAY_TYPES):
         return _local_array_range(row, code, symbols, declaration, index)
     count = 1 if bit else width // 16
@@ -425,6 +515,13 @@ def _local_operand(row, symbols=None):
     if row.length != count:
         status = 'requires_single_bit_function' if bit else 'register_width_mismatch'
         return None, dict(declaration, status=status)
+    if declaration.get('retention') and 'member_bit_offset' not in declaration:
+        declaration = _retained_scalar_allocation(symbols, declaration, width)
+        if declaration['status'] != 'resolved':
+            return None, declaration
+    if 'device_bit_offset' in declaration:
+        start = declaration['device_bit_offset']
+        return dict(area='D', start=start, end=start, unit='bit'), declaration
     unit = 'bit' if bit else 'register'
     if declaration['device_address']:
         if array_length is not None:
@@ -439,7 +536,9 @@ def _local_operand(row, symbols=None):
             return None, dict(declaration, status='unallocated')
         # The observed GVT allocator reports bit offsets even for word-sized symbols.
         allocation_width = width if array_length is None else array_length * width
-        if not _GVT_START <= start <= _EASY522_EXTENDED_GVT_END - allocation_width or (not bit and start % 16):
+        lower, upper = (compile_allocations.EASY522_RETAINED_GVT_RANGE if declaration.get('retention')
+                        else (_GVT_START, _EASY522_EXTENDED_GVT_END))
+        if not lower <= start <= upper - allocation_width or (not bit and start % 16):
             return None, dict(declaration, status='unobserved_allocated_address')
         if start + allocation_width > _GVT_END and 'allocation_file' not in declaration:
             if not symbols._easy522():
@@ -513,16 +612,22 @@ def _control_symbol(control, symbols):
     operand = native.array_element_operand(control)
     if operand is not None:
         root, index = operand
-        declaration = _array_symbol(symbols.lookup(root), index)
+        declaration, index = _array_symbol(symbols.lookup(root), index)
         if declaration['status'] == 'resolved':
-            if declaration['data_type'] == 'BOOL':
-                declaration = _global_array_allocation(symbols, declaration, index, 1)
-            else:
+            if declaration['data_type'] != 'BOOL':
                 declaration['status'] = 'type_mismatch'
-        return dict(declaration, kind='array_element', root_name=declaration['name'], name=control)
+            elif 'member_bit_offset' in declaration:
+                declaration = _structure_array_allocation(declaration, index, 1)
+            else:
+                declaration = _global_array_allocation(symbols, declaration, index, 1)
+        return dict(declaration, kind='array_element', root_name=declaration.get('root_name', declaration['name']),
+                    name=control)
     declaration = symbols.lookup(control)
-    if declaration['status'] == 'resolved' and declaration['data_type'] != 'BOOL':
-        return dict(declaration, status='type_mismatch')
+    if declaration['status'] == 'resolved':
+        if declaration['data_type'] != 'BOOL':
+            return dict(declaration, status='type_mismatch')
+        if declaration.get('retention') and 'member_bit_offset' not in declaration:
+            return _retained_scalar_allocation(symbols, declaration, 1)
     return declaration
 
 
@@ -679,6 +784,15 @@ def _spreadsheet_text(fields):
         ) else value for key, value in fields.items()}
 
 
+def _review_snapshot(baseline, groups, symbols):
+    # Bind the complete input to the review, independently of CSV filters and reporting thresholds.
+    views = [_configuration(group, i, symbols=symbols) for i, group in enumerate(groups, 1)]
+    if symbols.files:
+        baseline['symbol_tables'] = symbols.hashes()
+    digest = _digest(dict(schema=1, kind='modbus_tcp_review', baseline=baseline, connections=views))
+    return views, digest
+
+
 def review(*, project, output, connection=None, local=(), min_cycle_ms=None):
     if min_cycle_ms is not None and (type(min_cycle_ms) is not int or min_cycle_ms < 1):
         raise BridgeError('min_cycle_ms must be a positive integer.')
@@ -691,23 +805,343 @@ def review(*, project, output, connection=None, local=(), min_cycle_ms=None):
         if connection is not None:
             _select(groups, connection, 'requested')
         ordinals = tuple(range(1, len(groups) + 1)) if connection is None else (connection,)
-        views = [_configuration(group, i, symbols=symbols) for i, group in enumerate(groups, 1)]
+        views, review_sha256 = _review_snapshot(baseline, groups, symbols)
         findings = _review_findings(views, min_cycle_ms)
         artifact, count = _review_csv(views, ordinals, {name.casefold() for name in local}, baseline['config_sha256'])
-        if symbols.files:
-            baseline['symbol_tables'] = symbols.hashes()
         storage.assert_hash(Path(baseline['config']), baseline['config_sha256'])
         storage.write_new(destination, artifact)
         return dict(status='modbus_tcp_review_exported', read_only=True, **baseline, output=str(destination),
                     output_sha256=storage.sha256(artifact), output_connections=len(ordinals), output_mappings=count,
                     reviewed_connections=len(views), reviewed_mappings=sum(view['mapping_count'] for view in views),
-                    min_cycle_ms=min_cycle_ms,
+                    min_cycle_ms=min_cycle_ms, review_sha256=review_sha256,
                     finding_counts=dict(Counter(item['code'] for item in findings)), findings=findings)
+
+
+def _usage_width(item, symbols):
+    width = compile_allocations.EASY522_GVT_SCALAR_BITS.get(item['type_code'])
+    if width is not None:
+        return width
+    if 'array_type' in item:
+        shape = array_types.descriptor(item['array_type'])
+        return _SYMBOL_BIT_WIDTHS[shape.element_type] * item['array_length']
+    if 'structure_array_type' in item:
+        shape = array_types.descriptor(item['structure_array_type'])
+        kind, count = shape.element_type, prod(shape.dimensions)
+    elif item['type_code'] == 64:
+        kind, count = item['data_type'], 1
+    else:
+        raise BridgeError('Unsupported root layout.')
+    _, structure = symbols._structure(kind)
+    _, bits = compile_allocations.structure_layout(structure, (kind.casefold(),), symbols.layouts,
+                                                   resolve=lambda name: symbols._structure(name)[1])
+    return count * bits
+
+
+def _usage_address(device):
+    parsed = native.device_operand(device)
+    if parsed is None:
+        return None
+    area, index, bit = parsed
+    base, capacity, unit = compile_allocations.EASY522_DEVICE_AREAS[area]
+    return base + index * unit + (bit or 0) if index < capacity else None
+
+
+def _usage_ranges(item, symbols, compiled, issues):
+    """Correlate independent address evidence. Never silently prefer a conflicting allocation."""
+    if not symbols._easy522():
+        issues.append('unobserved_device_profile')
+        return []
+    try:
+        width = _usage_width(item, symbols)
+    except (BridgeError, OSError):
+        issues.append('unknown_root_layout')
+        return []
+    if width <= 0:
+        issues.append('empty_root_layout')
+        return []
+    starts = defaultdict(list)
+    device = item['device_address']
+    if device:
+        address = _usage_address(device)
+        bits = item['type_code'] == 1 or item.get('array_type', '').startswith('BOOL[')
+        if (address is None or bits != (device.upper().startswith('M') or '.' in device)
+                or ('.' in device and item['type_code'] != 1)):
+            issues.append('unsupported_device_binding')
+        else:
+            starts[address].append('explicit_device')
+    if item['address_raw'] != tables.UNALLOCATED_ADDRESS:
+        starts[item['address_raw']].append('native_allocation')
+    rows = compiled.get(item['name'].casefold(), [])
+    if rows:
+        if len(rows) != 1 or rows[0] is None or rows[0][0] != item['name'] or rows[0][2] != width:
+            issues.append('ambiguous_or_mismatched_compilation')
+        else:
+            starts[rows[0][1]].append('compiled_allocation')
+    if not starts:
+        issues.append('no_address_evidence')
+    if len(starts) > 1:
+        issues.append('conflicting_addresses')
+    result = []
+    for start, sources in starts.items():
+        for area, (base, count, unit) in compile_allocations.EASY522_DEVICE_AREAS.items():
+            if base <= start <= base + count * unit - width:
+                result.append(dict(area=area, first_bit=start - base, last_bit=start - base + width - 1, sources=sources))
+                break
+        else:
+            if any(lo <= start <= hi - width for lo, hi in (
+                    (_GVT_START, _EASY522_EXTENDED_GVT_END), compile_allocations.EASY522_RETAINED_GVT_RANGE)):
+                result.append(dict(area='GVT', first_bit=start, last_bit=start + width - 1, sources=sources))
+            else:
+                issues.append('unobserved_allocation')
+    return result
+
+
+def _usage_references(groups, symbols):
+    named, ranges, unresolved = defaultdict(list), defaultdict(list), []
+
+    def observe(number, group, slot, role, operand, span, binding):
+        ref = dict(connection=number, configured=bool(group.port), row=slot, role=role, operand=operand)
+        root = re.split(r'[.\[]', operand, maxsplit=1)[0].casefold()
+        device = native.device_operand(operand)
+        if device is None and root in symbols.definitions:
+            named[root].append(ref)
+        if binding is not None and binding.get('status') != 'resolved':
+            ref['binding_issue'] = binding['status']
+            unresolved.append(dict(ref, reason=binding['status']))
+            return
+        if span is not None:
+            ranges[span['area']].append((*_bit_bounds(span), ref))
+        elif role == 'mapping':
+            unresolved.append(dict(ref, reason='unresolved_mapping'))
+        elif binding is not None:
+            control = binding.get('device_address')
+            if control and native.event_device(control):
+                area, index, bit = native.device_operand(control)
+                first = index * (16 if area == 'D' else 1) + (bit or 0)
+                ranges[area].append((first, first, ref))
+            elif not control and binding.get('address_raw') not in (None, tables.UNALLOCATED_ADDRESS):
+                first = binding['address_raw']
+                ranges['GVT'].append((first, first, ref))
+            else:
+                unresolved.append(dict(ref, reason='unresolved_control_address'))
+
+    for number, group in enumerate(groups, 1):
+        if group.enable_control:
+            control = group.enable_control
+            observe(number, group, None, 'enable', control, None, _trigger_binding(control, symbols))
+        for slot, row in enumerate(group.mappings, 1):
+            observe(number, group, slot, 'mapping', row.local_start, *_local_operand(row, symbols))
+            if row.trigger_mode:
+                observe(number, group, slot, 'trigger', row.condition, None, _trigger_binding(row.condition, symbols))
+    return named, ranges, unresolved
+
+
+def _usage_report(groups, symbols, *, names=None):
+    if symbols.definitions is None:
+        symbols._load()
+    error = None
+    try:
+        compiled = symbols._compiled_roots()
+    except (BridgeError, OSError) as exc:
+        compiled, error = {}, str(exc)
+    named, ranges, unresolved = _usage_references(groups, symbols)
+    roots = []
+    for key, items in symbols.definitions.items():
+        if names is not None and key not in names:
+            continue
+        for item in items:
+            issues = []
+            if len(items) != 1:
+                issues.append('ambiguous_root')
+            if symbols.unavailable:
+                issues.append('incomplete_registration')
+            if item.get('status'):
+                issues.append(item['status'])
+            spans = _usage_ranges(item, symbols, compiled, issues)
+            references, overlaps = named.get(key, []), []
+            if any('binding_issue' in ref for ref in references):
+                issues.append('unresolved_symbol_reference')
+            for span in spans:
+                for start, end, ref in ranges[span['area']]:
+                    first, last = max(start, span['first_bit']), min(end, span['last_bit'])
+                    if first <= last and ref not in references:
+                        overlaps.append(dict(ref, area=span['area'], first_bit=first, last_bit=last, sources=span['sources']))
+            if issues:
+                status = 'unresolved'
+            elif references:
+                status = 'symbol_reference'
+            elif overlaps:
+                status = 'address_overlap'
+            else:
+                status = 'unmapped_candidate'
+            roots.append(dict(name=item['name'], file=item['file'], data_type=item['data_type'], status=status,
+                              device_address=item['device_address'], address_raw=item['address_raw'], ranges=spans,
+                              symbol_references=references, address_overlaps=overlaps, issues=issues))
+    candidates = [dict(file=row['file'], name=row['name']) for row in roots if row['status'] == 'unmapped_candidate']
+    return dict(roots=roots, counts=dict(Counter(row['status'] for row in roots)), unmapped_candidates=candidates,
+                unresolved_operands=unresolved, connection_count=len(groups),
+                mapping_count=sum(len(group.mappings) for group in groups),
+                unavailable_tables=symbols.unavailable, compiled_address_error=error,
+                scope='Static registered GVT roots against saved Modbus TCP mappings, triggers and enables, including '
+                      'hidden groups. A candidate has no observed reference or range overlap in the available evidence. '
+                      'Unresolved operands, stale compiler output, other protocols and business logic can still use it.')
+
+
+def _reference_direction(groups, ref):
+    group = groups[ref['connection'] - 1]
+    ref.update(ip=group.ip, port=group.port, connection_name=group.name,
+               direction='control', local_access='read')
+    if ref['row'] is not None:
+        mapping = group.mappings[ref['row'] - 1]
+        code = native.function_code(mapping)
+        ref.update(station=mapping.station, function_code=code, remote_start=mapping.remote_start,
+                   length=mapping.length, record_sha256=storage.sha256(mapping.raw))
+        if ref['role'] == 'mapping':
+            writes = code in _WRITE_FUNCTIONS
+            ref.update(direction='write' if writes else 'read', local_access='read' if writes else 'write')
+
+
+def _read_usage(project, names=None):
+    with _projects(project) as ((hcp,), locked), ExitStack() as handles:
+        baseline, groups = _load(hcp, locked)
+        symbols = _Symbols(handles, hcp, locked[hcp])
+        report = _usage_report(groups, symbols, names=names)
+        hashes = symbols.hashes()
+        if names is not None:
+            for item in report['roots']:
+                item['table_sha256'] = hashes[item['file']]
+                for ref in item['symbol_references'] + item['address_overlaps']:
+                    _reference_direction(groups, ref)
+            for ref in report['unresolved_operands']:
+                _reference_direction(groups, ref)
+            report['unmatched_names'] = [
+                dict(name=name, reason='incomplete_registration' if symbols.unavailable else 'no_registered_match')
+                for key, name in names.items() if key not in symbols.definitions]
+        storage.assert_hash(Path(baseline['config']), baseline['config_sha256'])
+        return dict(status='modbus_tcp_usage', read_only=True, **baseline, symbol_tables=hashes, **report)
+
+
+def usage(*, project):
+    return _read_usage(project)
+
+
+def find_usage(*, projects, names):
+    """Read each explicitly selected project independently and retain failures beside successful lookups."""
+    if not isinstance(projects, (list, tuple)) or not projects:
+        raise BridgeError('Provide one or more explicit projects.')
+    if (not isinstance(names, (list, tuple)) or not names
+            or any(not isinstance(name, str) or not name.isidentifier() for name in names)):
+        raise BridgeError('Provide one or more exact GVT root names.')
+    keys = {name.casefold(): name for name in names}
+    if len(keys) != len(names):
+        raise BridgeError('Provide distinct GVT root names.')
+    reports, seen, failures = [], set(), 0
+    for requested in projects:
+        hcp = None
+        try:
+            hcp = _project(requested)
+            if hcp in seen:
+                raise FormatRejection('Duplicate project selection.', code='modbus_tcp_duplicate_project')
+            seen.add(hcp)
+            report = _read_usage(hcp, keys)
+        except (BridgeError, OSError) as exc:
+            failures += 1
+            report = dict(status='unavailable', project=str(hcp) if hcp else None, error=str(exc),
+                          error_code=error_code(exc), context=getattr(exc, 'context', {}),
+                          requires_close_entire_project=getattr(exc, 'requires_close_entire_project', False))
+        reports.append(dict(requested_project=str(requested), **report))
+    status = 'blocked' if failures == len(reports) else 'partial' if failures else 'modbus_tcp_found'
+    return dict(status=status, read_only=True, names=list(names), projects=reports, unavailable_count=failures,
+                scope='Independent snapshots of explicitly listed projects. Name matches do not establish shared '
+                      'identity. Roots are filtered, unresolved operands cover each entire project. Direction is '
+                      'the request to read from or write to the remote station; local_access describes the PLC operand.')
+
+
+def _station_load(rows, response_ms):
+    """Nominal offered demand on one serial worker, without queue or schedule simulation."""
+    def scenario(retry, success):
+        if success and any(response_ms >= row['timeout_ms'] for row in rows):
+            return None
+        attempts, busy = [], []
+        for row in rows:
+            rate = 1000 / row['cycle_ms']
+            repeats = row['retries'] if retry else 0
+            attempts.append(rate * (1 + repeats))
+            final = response_ms if success else row['timeout_ms']
+            busy.append(1000 * (repeats * row['timeout_ms'] + final) / row['cycle_ms'])
+        required = fsum(busy)
+        return dict(attempts_per_second=fsum(attempts), busy_ms_per_second=required,
+                    serial_demand_percent=required / 10, exceeds_serial_capacity=required > 1000)
+
+    return dict(polls_per_second=fsum(1000 / row['cycle_ms'] for row in rows),
+                first_attempt_success=scenario(False, True), last_attempt_success=scenario(True, True),
+                all_attempts_timeout=scenario(True, False))
+
+
+def _polling_load(groups, response_ms, cycle_ms, retries):
+    stations, excluded = defaultdict(list), []
+    for number, group in enumerate(groups, 1):
+        for index, row in enumerate(group.mappings, 1):
+            ref = dict(connection=number, row=index, station=row.station, ip=group.ip, port=group.port,
+                       local_start=row.local_start, function_code=native.function_code(row))
+            if not group.port or row.trigger_mode:
+                excluded.append(dict(ref, reason='unconfigured_connection' if not group.port else 'event_trigger'))
+                continue
+            period = int(row.condition) if re.fullmatch(r'[0-9]{1,10}', row.condition) else None
+            interval = period if cycle_ms is None else cycle_ms
+            limit = row.fields[0] if retries is None else retries
+            ref.update(configured_period=row.condition, configured_retries=row.fields[0], timeout_ms=group.timeout_ms,
+                       enable_control=group.enable_control, cycle_ms=interval, retries=limit)
+            if not interval:
+                excluded.append(dict(ref, reason='missing_or_zero_period'))
+            elif not group.timeout_ms:
+                excluded.append(dict(ref, reason='missing_timeout'))
+            elif limit > 15:
+                excluded.append(dict(ref, reason='unsupported_retries'))
+            else:
+                ref['response_before_timeout'] = response_ms < group.timeout_ms
+                stations[group.ip, group.port, row.station].append(ref)
+    results = [dict(ip=ip, port=port, station=station, rows=rows, **_station_load(rows, response_ms))
+               for (ip, port, station), rows in stations.items()]
+    return dict(stations=results, included_rows=sum(len(rows) for rows in stations.values()), excluded_rows=excluded)
+
+
+def estimate(*, project, response_ms, cycle_ms=None, retries=None):
+    if (type(response_ms) not in (float, int) or response_ms <= 0
+            or (type(response_ms) is float and not isfinite(response_ms))):
+        raise BridgeError('response_ms must be a positive finite number.')
+    if cycle_ms is not None:
+        _integer(cycle_ms, 'cycle_ms', 1, 9999999999)
+    if retries is not None:
+        _integer(retries, 'retries', 0, 15)
+    with _projects(project) as ((hcp,), locked):
+        baseline, groups = _load(hcp, locked)
+        result = _polling_load(groups, response_ms, cycle_ms, retries)
+        storage.assert_hash(Path(baseline['config']), baseline['config_sha256'])
+        return dict(status='modbus_tcp_estimated', read_only=True, measured=False, **baseline, **result,
+                    inputs=dict(response_ms=response_ms, cycle_override_ms=cycle_ms, retries_override=retries),
+                    assumptions=[
+                        'Offline scenario only. No network or PLC measurement, scheduling or freshness guarantee.',
+                        'Each cyclic mapping issues one poll per period. All configured enables are assumed active.',
+                        'Rows are grouped by IP, port and station. Each station is considered in isolation on one '
+                        'serial worker, without inter-station contention, batching, backoff or reconnect time.',
+                        'Each retry follows a full connection timeout. A successful final attempt takes response_ms. '
+                        'Success scenarios are null if any included response is at or beyond its timeout.',
+                        'Demand above 100% exceeds the assumed serial budget. Rates describe offered work, not throughput.',
+                    ])
 
 
 def _field_changes(before, after, fields):
     return {field: dict(left=before.get(field), right=after.get(field))
             for field in fields if before.get(field) != after.get(field)}
+
+
+def _mapping_field_changes(before, after):
+    fields = _field_changes(before, after, ('name', 'station', 'function_code', 'remote_start',
+                                            'local_start', 'local_range', 'length', 'retries', 'native_tail'))
+    polling = _field_changes(before['polling'], after['polling'], ('mode', 'condition', 'cycle_ms'))
+    fields.update({f'polling.{field}': values for field, values in polling.items()})
+    return fields
 
 
 def _mapping_changes(left, right, removed, added):
@@ -724,10 +1158,7 @@ def _mapping_changes(left, right, removed, added):
         if after is None:
             continue
         if left_ordinals[key] == [before['row']] and right_ordinals[key] == [after['row']]:
-            fields = _field_changes(before, after, ('name', 'station', 'function_code', 'remote_start',
-                                                    'local_start', 'local_range', 'length', 'retries', 'native_tail'))
-            polling = _field_changes(before['polling'], after['polling'], ('mode', 'condition', 'cycle_ms'))
-            fields.update({f'polling.{field}': values for field, values in polling.items()})
+            fields = _mapping_field_changes(before, after)
             if fields:
                 changed.append(dict(local=before['local_start'], left_row=before['row'],
                                     right_row=after['row'], fields=fields))
@@ -738,7 +1169,28 @@ def _mapping_changes(left, right, removed, added):
     return changed, ambiguous
 
 
-def _difference(old, old_index, new, new_index, local, left_symbols=None, right_symbols=None):
+def _explicit_row_pairs(old, new, pairs, left_symbols, right_symbols):
+    result = []
+    for left, right in pairs:
+        for side, index, rows in (('left', left, old.mappings), ('right', right, new.mappings)):
+            if not 1 <= index <= len(rows):
+                raise FormatRejection('An explicit Modbus TCP row ordinal is outside the selected connection.',
+                                      code='modbus_tcp_diff_row_pair',
+                                      context=dict(side=side, row=index, available_rows=len(rows)))
+        before = _mapping(old.mappings[left - 1], left, left_symbols)
+        after = _mapping(new.mappings[right - 1], right, right_symbols)
+        fields = _mapping_field_changes(before, after)
+        trigger_binding = _field_changes(before['polling'], after['polling'], ('trigger_binding',))
+        if trigger_binding:
+            fields['polling.trigger_binding'] = trigger_binding['trigger_binding']
+        identities = ('row', 'local_start', 'record_sha256')
+        result.append(dict(left={key: before[key] for key in identities},
+                           right={key: after[key] for key in identities}, fields=fields))
+    return result
+
+
+def _difference(old, old_index, new, new_index, local, left_symbols=None, right_symbols=None, *, row_pairs=()):
+    explicit = _explicit_row_pairs(old, new, row_pairs, left_symbols, right_symbols)
     left = [(i, row) for i, row in enumerate(old.mappings, 1) if _matches(row, local)]
     right = [(i, row) for i, row in enumerate(new.mappings, 1) if _matches(row, local)]
     subtract_left = Counter(row.raw for _, row in right)
@@ -773,7 +1225,11 @@ def _difference(old, old_index, new, new_index, local, left_symbols=None, right_
     right_connection = _connection_evidence(new, new_index, right_symbols)
     parameter_changes = _field_changes(left_connection, right_connection,
                                        ('name', 'ip', 'port', 'timeout_ms', 'enable_control', 'native_tail'))
-    mapping_changes, ambiguous = _mapping_changes(left, right, removed, added)
+    paired_left = {i for i, _ in row_pairs}
+    paired_right = {i for _, i in row_pairs}
+    mapping_changes, ambiguous = _mapping_changes(left, right,
+                                                  [row for row in removed if row['row'] not in paired_left],
+                                                  [row for row in added if row['row'] not in paired_right])
     result = dict(left=left_connection, right=right_connection,
                   parameters_changed=old.raw != new.raw, parameter_changes=parameter_changes,
                   removed=removed, added=added, mapping_changes=mapping_changes,
@@ -783,42 +1239,68 @@ def _difference(old, old_index, new, new_index, local, left_symbols=None, right_
         result['symbol_bindings_changed'] = sorted(changes, key=lambda item: item['left']['row'])
     if trigger_changes:
         result['trigger_bindings_changed'] = sorted(trigger_changes, key=lambda item: item['left']['row'])
+    if explicit:
+        result['row_pairs'] = explicit
     return result
 
 
-def diff(*, left, right, left_connection=None, right_connection=None, local=()):
+def compare_connections(left_rows, right_rows, *, connection_pair=None, local=(), row_pairs=(),
+                        left_symbols=None, right_symbols=None):
+    keys = {item.casefold() for item in local}
+    left_ids, right_ids = range(1, len(left_rows) + 1), range(1, len(right_rows) + 1)
+    if connection_pair is not None:
+        left_connection, right_connection = connection_pair
+        _select(left_rows, left_connection, 'left')
+        _select(right_rows, right_connection, 'right')
+        left_ids, right_ids = (left_connection,), (right_connection,)
+        paired = [(left_connection, right_connection)]
+    else:
+        if row_pairs:
+            raise BridgeError('Explicit Modbus TCP row pairs require both connection ordinals.')
+        left_counts = Counter(row.endpoint for row in left_rows)
+        right_counts = Counter(row.endpoint for row in right_rows)
+        matched = {row.endpoint: i for i, row in enumerate(right_rows, 1)
+                   if left_counts[row.endpoint] == right_counts[row.endpoint] == 1}
+        paired = [(i, matched[row.endpoint]) for i, row in enumerate(left_rows, 1) if row.endpoint in matched]
+    paired_left, paired_right = {i for i, _ in paired}, {j for _, j in paired}
+    return dict(matched=[_difference(left_rows[i - 1], i, right_rows[j - 1], j, keys, left_symbols, right_symbols,
+                                     row_pairs=row_pairs)
+                         for i, j in paired],
+                unmatched_left=[_configuration(left_rows[i - 1], i, keys, left_symbols) for i in left_ids
+                                if i not in paired_left],
+                unmatched_right=[_configuration(right_rows[j - 1], j, keys, right_symbols) for j in right_ids
+                                 if j not in paired_right])
+
+
+def diff(*, left, right, left_connection=None, right_connection=None, local=(), row_pair=()):
     if (left_connection is None) != (right_connection is None):
         raise BridgeError('Supply both connection ordinals to compare an explicitly mapped pair.')
+    pairs, used_left, used_right = [], set(), set()
+    for value in row_pair:
+        match = re.fullmatch(r'([1-9][0-9]{0,4})=([1-9][0-9]{0,4})', value)
+        if match is None:
+            raise BridgeError('Use --row-pair LEFT_ROW=RIGHT_ROW with positive original row numbers.')
+        i, j = map(int, match.groups())
+        if i in used_left or j in used_right:
+            raise BridgeError('Each original row may appear in at most one pair on its side.')
+        pairs.append((i, j))
+        used_left.add(i)
+        used_right.add(j)
+    if pairs and left_connection is None:
+        raise BridgeError('Explicit Modbus TCP row pairs require both connection ordinals.')
     with _projects(left, right) as ((source, target), locked), ExitStack() as handles:
         left_baseline, left_rows = _load(source, locked)
         right_baseline, right_rows = _load(target, locked)
         left_symbols = _Symbols(handles, source, locked[source])
         right_symbols = _Symbols(handles, target, locked[target])
-        keys = {item.casefold() for item in local}
-        left_ids, right_ids = range(1, len(left_rows) + 1), range(1, len(right_rows) + 1)
-        if left_connection is not None:
-            _select(left_rows, left_connection, 'left')
-            _select(right_rows, right_connection, 'right')
-            left_ids, right_ids = (left_connection,), (right_connection,)
-            paired = [(left_connection, right_connection)]
-        else:
-            left_counts = Counter(row.endpoint for row in left_rows)
-            right_counts = Counter(row.endpoint for row in right_rows)
-            matched = {row.endpoint: i for i, row in enumerate(right_rows, 1)
-                       if left_counts[row.endpoint] == right_counts[row.endpoint] == 1}
-            paired = [(i, matched[row.endpoint]) for i, row in enumerate(left_rows, 1) if row.endpoint in matched]
-        result = dict(
-            status='modbus_tcp_diff', read_only=True, left=left_baseline, right=right_baseline,
-            matched=[_difference(left_rows[i - 1], i, right_rows[j - 1], j, keys, left_symbols, right_symbols)
-                     for i, j in paired],
-            unmatched_left=[_configuration(left_rows[i - 1], i, keys, left_symbols) for i in left_ids
-                            if not any(i == a for a, _ in paired)],
-            unmatched_right=[_configuration(right_rows[j - 1], j, keys, right_symbols) for j in right_ids
-                             if not any(j == b for _, b in paired)],
-        )
+        pair = (left_connection, right_connection) if left_connection is not None else None
+        comparison = compare_connections(left_rows, right_rows, local=local, connection_pair=pair, row_pairs=pairs,
+                                         left_symbols=left_symbols, right_symbols=right_symbols)
+        result = dict(status='modbus_tcp_diff', read_only=True, left=left_baseline, right=right_baseline, **comparison)
         for baseline, symbols in ((left_baseline, left_symbols), (right_baseline, right_symbols)):
             if symbols.files:
                 baseline['symbol_tables'] = symbols.hashes()
+            storage.assert_hash(Path(baseline['config']), baseline['config_sha256'])
         return result
 
 
@@ -927,6 +1409,27 @@ def _transformed_row(row, transform, local_override):
     return requested, 'transformed_local_range_out_of_bounds' if local_invalid else None
 
 
+def _register_remap(source_span, target_span, source_symbol, target_symbol, source_symbols, target_symbols):
+    """An explicit full-width D range and one standalone GVT register scalar, with no value conversion."""
+    if not source_span or not target_span or (source_symbol is None) == (target_symbol is None):
+        return None
+    if source_symbol is None:
+        registers, scalar, declaration, device_project = source_span, target_span, target_symbol, source_symbols
+    else:
+        registers, scalar, declaration, device_project = target_span, source_span, source_symbol, target_symbols
+    if (registers['area'] != 'D' or registers['unit'] != 'register' or scalar['area'] != 'GVT'
+            or declaration.get('status') != 'resolved' or declaration.get('device_address')
+            or 'array_length' in declaration or 'member_bit_offset' in declaration
+            or declaration.get('data_type') not in ('INT', 'DINT', 'REAL')):
+        return None
+    width = _SYMBOL_BIT_WIDTHS[declaration['data_type']]
+    if ((registers['end'] - registers['start'] + 1) * 16 != width or scalar['end'] - scalar['start'] + 1 != width
+            or (device_project is not None and device_project._easy522() and registers['end'] >= _EASY522_D_WORDS)):
+        return None
+    return dict(symbol_side='target' if source_symbol is None else 'source', data_type=declaration['data_type'],
+                width_bits=width, value_conversion=False)
+
+
 def _preflight(source, target, source_connection, rows, target_connection, source_symbols=None, target_symbols=None,
                local=(), target_locals=(), target_triggers=(), transform=None, include_direction=False):
     selected = _select(source, source_connection, 'source')
@@ -985,13 +1488,22 @@ def _preflight(source, target, source_connection, rows, target_connection, sourc
         if declaration is not None:
             result.update(target_local_symbol=declaration, target_local_range=target_span)
         symbolic_pair = source_declaration is not None and declaration is not None
-        device_operands = all(binding is None or ('root_device_address' in binding and 'array_type' in binding)
+        device_operands = all(binding is None or 'device_bit_offset' in binding
+                              or ('root_device_address' in binding and ('array_type' in binding or
+                                                                         'structure_array_type' in binding))
                               for binding in (source_declaration, declaration))
         same_device_area = (device_operands and source_span is not None and target_span is not None
                             and source_span['area'] == target_span['area'])
+        register_remap = None
+        if address:
+            register_remap = _register_remap(source_span, target_span, source_declaration, declaration,
+                                             source_symbols, target_symbols)
+            if register_remap:
+                result['register_remap'] = register_remap
         if transform_error:
             result.update(disposition='conflict', reason=transform_error)
-        elif (address or requested.local_start != original.local_start) and not (symbolic_pair or same_device_area):
+        elif (address or requested.local_start != original.local_start) and not (
+                symbolic_pair or same_device_area or register_remap):
             result.update(disposition='conflict', reason='unsupported_target_local_remap')
         elif trigger and source_trigger is None:
             result.update(disposition='conflict', reason='requires_event_trigger')
@@ -1051,14 +1563,21 @@ def _batch_selections(selections):
     connections = {'source_connection', 'target_connection'}
     hashes = {'expect_source_connection_sha256', 'expect_target_connection_sha256'}
     lists = {'rows': int, 'local': str, 'target_locals': str, 'target_triggers': str}
-    allowed = connections | hashes | lists.keys() | {'transform'}
+    allowed = connections | hashes | lists.keys() | {'transform', 'new_connection'}
     for ordinal, value in enumerate(selections, 1):
-        if not isinstance(value, dict) or not connections <= value.keys() or value.keys() - allowed:
-            raise BridgeError('Selection {} requires explicit source/target connections and supported selection fields.'.format(ordinal))
-        pair = value['source_connection'], value['target_connection']
-        if any(type(number) is not int or number < 1 for number in pair) or pair in pairs:
-            raise BridgeError('Selection {} requires a distinct pair of positive connection ordinals.'.format(ordinal))
-        pairs.add(pair)
+        if (not isinstance(value, dict) or 'source_connection' not in value or value.keys() - allowed
+                or ('target_connection' in value) == ('new_connection' in value)):
+            raise BridgeError('Selection {} requires a source and exactly one existing or new target.'.format(ordinal))
+        if any(type(value[key]) is not int or value[key] < 1 for key in connections & value.keys()):
+            raise BridgeError('Selection {} requires positive connection ordinals.'.format(ordinal))
+        if 'new_connection' in value:
+            if 'expect_target_connection_sha256' in value:
+                raise BridgeError('Selection {} cannot pin the hash of a new connection.'.format(ordinal))
+        else:
+            pair = value['source_connection'], value['target_connection']
+            if pair in pairs:
+                raise BridgeError('Selection {} requires a distinct pair of connection ordinals.'.format(ordinal))
+            pairs.add(pair)
         for field, kind in lists.items():
             if field in value and (not isinstance(value[field], list) or any(type(item) is not kind for item in value[field])):
                 raise BridgeError('Selection {} requires a list of {} values for {}.'.format(ordinal, kind.__name__, field))
@@ -1087,26 +1606,47 @@ def _batch_connection(connection, number, expected, side, ordinal):
 def _batch_preflight(source, target, selections, source_symbols=None, target_symbols=None, *, include_direction=False):
     staged = list(target)
     counts, groups = Counter(), []
-    for ordinal, selection in enumerate(_batch_selections(selections), 1):
-        first, last = selection['source_connection'], selection['target_connection']
+    selections = _batch_selections(selections)
+    existing_targets = {item['target_connection'] for item in selections if 'target_connection' in item}
+    new_targets = set()
+    for ordinal, selection in enumerate(selections, 1):
+        first = selection['source_connection']
         source_node = _select(source, first, 'source for selection {}'.format(ordinal))
-        target_node = target[last - 1] if last <= len(target) else None
         source_identity = _batch_connection(source_node, first, selection.get('expect_source_connection_sha256'),
                                             'source', ordinal)
-        target_identity = _batch_connection(target_node, last, selection.get('expect_target_connection_sha256'),
-                                            'target', ordinal)
-        details, added = _preflight(source, staged, first, selection.get('rows', ()), last,
-                                    source_symbols=source_symbols, target_symbols=target_symbols,
-                                    local=selection.get('local', ()), target_locals=selection.get('target_locals', ()),
-                                    target_triggers=selection.get('target_triggers', ()), transform=selection.get('transform'),
-                                    include_direction=include_direction)
+        request = dict(source_connection=first, rows=selection.get('rows', ()), local=selection.get('local', ()),
+                       target_locals=selection.get('target_locals', ()), target_triggers=selection.get('target_triggers', ()),
+                       transform=selection.get('transform'), include_direction=include_direction)
+        if 'new_connection' in selection:
+            request['new_connection'] = selection['new_connection']
+            details, proposed = _new_connection_import(source, staged, request, source_symbols, target_symbols)
+            change = details['connection_change']
+            last = details['target_connection']
+            target_identity = change['before']
+            if change['disposition'] != 'conflict':
+                if last in new_targets or (last in existing_targets and change['disposition'] == 'already_present'):
+                    raise BridgeError('Selection {} reuses a target reserved by a new connection.'.format(ordinal))
+                new_targets.add(last)
+                staged = proposed
+        else:
+            last = selection['target_connection']
+            target_node = target[last - 1] if last <= len(target) else None
+            target_identity = _batch_connection(target_node, last, selection.get('expect_target_connection_sha256'),
+                                                'target', ordinal)
+            # An insertion can occupy a formerly missing or hidden slot. An explicit
+            # ordinal always refers to the original target, even after an insertion.
+            layout = staged if target_node and target_node.port else target
+            details, added = _preflight(source, layout, target_connection=last, source_symbols=source_symbols,
+                                        target_symbols=target_symbols, **request)
+            _stage_rows(staged, last, added)
         counts.update(details['counts'])
         report = dict(selection=ordinal, source_connection=source_identity, target_connection=target_identity,
                       requested_target_connection=last, records=details['records'], counts=details['counts'])
+        if 'connection_change' in details:
+            report['connection_change'] = details['connection_change']
         if 'transform' in selection:
             report['transform'] = selection['transform']
         groups.append(report)
-        _stage_rows(staged, last, added)
     return dict(selections=groups, counts=dict(counts),
                 available_target_connections=[_summary(node, i) for i, node in enumerate(target, 1)]), staged
 
@@ -1180,6 +1720,17 @@ def _build(source_hcp, source, target_hcp, target, locked, request, source_symbo
     source_base, source_rows = _load(source_hcp, locked, source)
     target_base, target_rows = _load(target_hcp, locked, target)
     if 'selections' in request:
+        if 'expect_source_review_sha256' in request or 'expect_target_review_sha256' in request:
+            for side, baseline, groups, symbols in (
+                    ('source', source_base, source_rows, source_symbols),
+                    ('target', target_base, target_rows, target_symbols)):
+                expected = request.get('expect_' + side + '_review_sha256')
+                _, actual = _review_snapshot(baseline, groups, symbols)
+                if expected != actual:
+                    raise FormatRejection('Modbus TCP {} review baseline changed. Review again.'.format(side),
+                                          code='modbus_tcp_review_changed',
+                                          context=dict(side=side, expected_sha256=expected, review_sha256=actual))
+                baseline['review_sha256'] = actual
         details, staged = _batch_preflight(source_rows, target_rows, request['selections'], source_symbols, target_symbols,
                                            include_direction=request.get('include_direction', False))
     elif 'new_connection' in request:
@@ -1189,8 +1740,8 @@ def _build(source_hcp, source, target_hcp, target, locked, request, source_symbo
                                         target_symbols=target_symbols, **request)
         staged = list(target_rows)
         _stage_rows(staged, details['target_connection'], additions)
-    connection_change = details.get('connection_change', {})
-    blocked = bool(details['counts'].get('conflict')) or connection_change.get('disposition') == 'conflict'
+    changes = [item['connection_change'] for item in details.get('selections', [details]) if 'connection_change' in item]
+    blocked = bool(details['counts'].get('conflict')) or any(change['disposition'] == 'conflict' for change in changes)
     candidate = None if blocked else native.serialize(staged)
     transformed = [(item['requested_target_connection'], item['records'])
                    for item in details.get('selections', ()) if 'transform' in item]
@@ -1202,12 +1753,21 @@ def _build(source_hcp, source, target_hcp, target, locked, request, source_symbo
         observed = native.parse(candidate)
         if _connection_contents(staged) != _connection_contents(observed):
             raise BridgeError('Rebuilt Modbus TCP configuration differs from the complete planned output.')
-        if connection_change.get('disposition') == 'add':
-            index = details['target_connection'] - 1
-            if _connection_contents((*observed[:index], *observed[index + 1:])) != _connection_contents(target_rows):
-                raise BridgeError('Rebuilt Modbus TCP configuration changed an existing connection or mapping.')
-        elif [node.raw for node in observed] != [node.raw for node in target_rows]:
-            raise BridgeError('Rebuilt Modbus TCP connection records differ from the original.')
+        created = {change['after']['connection'] for change in changes if change['disposition'] == 'add'}
+        appended = Counter()
+        for item in details.get('selections', [details]):
+            number = item.get('requested_target_connection', item['target_connection'])
+            appended[number] += item['counts'].get('add', 0)
+        retained = []
+        for number, node in enumerate(observed, 1):
+            count = appended[number]
+            if number in created:
+                if len(node.mappings) != count:
+                    raise BridgeError('New Modbus TCP connection differs from the selected mapping count.')
+            else:
+                retained.append(replace(node, mappings=node.mappings[:-count]) if count else node)
+        if _connection_contents(retained) != _connection_contents(target_rows):
+            raise BridgeError('Rebuilt Modbus TCP configuration changed an existing connection or mapping.')
     for baseline, symbols in ((source_base, source_symbols), (target_base, target_symbols)):
         if symbols is not None and symbols.files:
             baseline['symbol_tables'] = symbols.hashes()
@@ -1240,10 +1800,15 @@ def plan(*, source, target, source_connection, rows=None, target_connection=None
 def batch_plan(*, source, target, selections, output=None):
     _no_links(selections)
     document = storage.read_json(selections)
-    if (not isinstance(document, dict) or document.keys() != {'schema', 'selections'}
+    required = {'schema', 'selections'}
+    pins = {'expect_source_review_sha256', 'expect_target_review_sha256'}
+    if (not isinstance(document, dict) or document.keys() not in (required, required | pins)
             or type(document['schema']) is not int or document['schema'] != 1):
-        raise BridgeError('Expected a schema 1 Modbus TCP batch selections file.')
-    return _import_plan(source, target, dict(selections=document['selections']), output)
+        raise BridgeError('Expected schema 1 selections with either both source and target review digests or neither.')
+    for field in pins & document.keys():
+        if not isinstance(document[field], str) or not re.fullmatch(r'[0-9a-f]{64}', document[field]):
+            raise BridgeError('{} requires a lowercase SHA-256.'.format(field))
+    return _import_plan(source, target, {k: v for k, v in document.items() if k != 'schema'}, output)
 
 
 def _import_plan(source, target, request, output):
@@ -1329,6 +1894,8 @@ def apply(*, plan_file, expect_plan_sha256, backup_root, experimental=False):
 
             if 'selections' in document:
                 evidence = dict(selections=document['selections'], counts=document['counts'])
+                if 'review_sha256' in document['source']:
+                    evidence['review_baselines'] = {side: document[side]['review_sha256'] for side in ('source', 'target')}
             else:
                 evidence = dict(records=document['records'], target_connection=document['target_connection'])
                 if 'connection_change' in document:
@@ -1388,10 +1955,10 @@ def _edit_row(row, fields, symbols=None):
     return replace(after, raw=native.encode_mapping(after))
 
 
-def _edited_connections(connections, connection, changes, symbols=None):
+def _edited_connections(connections, connection, changes, symbols=None, *, com0=False):
     selected = _select(connections, connection, 'target')
-    if selected.port == 0:
-        raise BridgeError('Select a configured Modbus TCP connection.')
+    if (selected.port == 0) != com0:
+        raise BridgeError('Select a configured Modbus TCP connection.' if not com0 else 'Expected COM0 mapping group.')
     if not isinstance(changes, list) or not changes:
         raise BridgeError('Provide mapping changes for the selected connection.')
     rows = list(selected.mappings)
@@ -1411,9 +1978,7 @@ def _edited_connections(connections, connection, changes, symbols=None):
             if (change.keys() - {'add', 'before_row', 'if_exists'} or not isinstance(change['add'], dict)
                     or not {'local_start', 'remote_start'} <= change['add'].keys()):
                 raise BridgeError('An add requires local_start and remote_start, with optional before_row.')
-            # Defaults read from AutoShop's newly added, unedited mapping.
-            typical = native.Mapping(0, b'', 'slave', 255, 0, 0, '1000', 0, 1, 'D200', (1, 1, 255, 0))
-            row = _edit_row(typical, change['add'], symbols)
+            row = _edit_row(native.default_mapping(), change['add'], symbols)
             record = dict(before=None, after=None, disposition='add')
             if 'if_exists' in change:
                 if change['if_exists'] != 'skip' or 'before_row' in change:
@@ -1828,36 +2393,163 @@ def connection_apply(*, plan_file, expect_plan_sha256, backup_root, experimental
                        guard=lambda: storage.assert_hash(plan_file, expect_plan_sha256))
 
 
-def restore(*, project, backup, expect_current_sha256, backup_root, experimental=False):
-    if not experimental:
-        raise BridgeError('Modbus TCP restore requires --experimental and a closed project.')
+def _restore_selected_rows(live, saved, pairs, inserts):
+    """Apply all positions against the two original sequences, preserving untouched payloads."""
+    replacements, before, used = {}, defaultdict(list), set()
+    end = len(live) + 1
+    for inserting, requests in ((False, pairs), (True, inserts)):
+        for value in requests:
+            match = re.fullmatch(r'(end|[1-9][0-9]{0,4})=([1-9][0-9]{0,4})', value) if isinstance(value, str) else None
+            if not match or (not inserting and match[1] == 'end'):
+                raise BridgeError('Expected CURRENT=BACKUP (end=BACKUP is allowed only for --insert-row).')
+            slot = end if match[1] == 'end' else int(match[1])
+            source = int(match[2])
+            if (slot >= end and match[1] != 'end') or source > len(saved):
+                raise FormatRejection('Modbus TCP restore row outside the current or backup mapping table.',
+                                      code='modbus_tcp_restore_row_range',
+                                      context=dict(selection=value, current_rows=len(live), backup_rows=len(saved)))
+            if source in used or (not inserting and slot in replacements):
+                raise BridgeError('Specify each backup row and each replacement destination at most once.')
+            used.add(source)
+            if inserting:
+                before[slot].append(source)
+            else:
+                replacements[slot] = source
+
+    result, selected = [], []
+    for slot in range(1, end + 1):
+        for source in before.get(slot, ()):
+            row = saved[source - 1]
+            result.append(row)
+            selected.append(dict(action='insert', before_current_row=slot if slot != end else None,
+                                 backup_row=source, final_row=len(result), record_sha256=storage.sha256(row.raw)))
+        if slot == end:
+            break
+        old = live[slot - 1]
+        if slot not in replacements:
+            result.append(old)
+            continue
+        source = replacements[slot]
+        row = saved[source - 1]
+        result.append(row)
+        selected.append(dict(action='replace' if row.raw != old.raw else 'unchanged', current_row=slot,
+                             backup_row=source, final_row=len(result), before_sha256=storage.sha256(old.raw),
+                             record_sha256=storage.sha256(row.raw),
+                             fields=_mapping_field_changes(_mapping(old, slot), _mapping(row, source))))
+    return tuple(result), selected
+
+
+def _restore_mappings(current, original, connection, rows, symbols, *, row_pair=(), insert_row=(), evidence=None):
+    live = _select(current, connection, 'current')
+    saved = _select(original, connection, 'backup')
+    if live.raw != saved.raw or not live.port:
+        raise ConflictError('Mapping restore requires an unchanged, visible connection at the same ordinal.')
+    incoming = None
+    if row_pair or insert_row:
+        if rows:
+            raise BridgeError('Use --row separately from explicit replacements and insertions.')
+        mappings, selected = _restore_selected_rows(live.mappings, saved.mappings, row_pair, insert_row)
+        incoming = {record['final_row'] for record in selected if record['action'] != 'unchanged'}
+        if evidence is not None:
+            evidence['selected_rows'] = selected
+    elif rows:
+        if len(live.mappings) != len(saved.mappings):
+            raise ConflictError('Mapping slot restore requires equal row counts.')
+        if any(type(i) is not int or not 1 <= i <= len(saved.mappings) for i in rows) or len(set(rows)) != len(rows):
+            raise BridgeError('Choose distinct one-based mapping slots in the selected connection.')
+        chosen = set(rows)
+        mappings = tuple(saved.mappings[i - 1] if i in chosen else row for i, row in enumerate(live.mappings, 1))
+    else:
+        mappings = saved.mappings
+    result = list(current)
+    result[connection - 1] = replace(live, mappings=mappings)
+    # Validate only incoming records, against the final layout including simultaneous swaps.
+    for index, row in enumerate(mappings, 1):
+        if incoming is not None:
+            if index not in incoming:
+                continue
+        elif index <= len(live.mappings) and row.raw == live.mappings[index - 1].raw:
+            continue
+        fields = dict(local_start=row.local_start)
+        if row.trigger_mode:
+            fields['trigger'] = row.condition
+        _edit_row(row, fields, symbols)
+        for number, group in enumerate(result, 1):
+            for slot, other in enumerate(group.mappings, 1):
+                if (number, slot) != (connection, index):
+                    reason = _collision(row, other, symbols)
+                    if reason:
+                        raise ConflictError('Restored row {} conflicts with connection {} row {}: {}.'.format(
+                            index, number, slot, reason))
+    candidate = native.serialize(result)
+    if _connection_contents(native.parse(candidate)) != _connection_contents(result):
+        raise BridgeError('Restored Modbus TCP mappings failed complete record readback.')
+    return candidate
+
+
+def _restore_stage(path, backup, expected, checks, *, allow_unchanged):
+    meta_path, raw_path = backup / 'backup.json', backup / 'original.native'
+    _no_links(meta_path)
+    _no_links(raw_path)
+    checks[meta_path] = storage.sha256(inventory.bounded_read(meta_path))
+    meta = storage.read_json(meta_path)
+    original = inventory.bounded_read(raw_path)
+    checks[raw_path] = storage.sha256(original)
+    if (meta.get('schema') != 1 or meta.get('target_path') != str(path)
+            or meta.get('reason') not in ('modbus_tcp_import', 'modbus_tcp_edit', 'modbus_tcp_connection_edit',
+                                         'modbus_tcp_restore')
+            or meta.get('size') != len(original) or meta.get('sha256') != checks[raw_path]):
+        raise BridgeError('Backup does not match this Modbus TCP configuration or its recorded integrity.')
+    if expected != meta.get('planned_after_sha256') and not (allow_unchanged and expected == meta['sha256']):
+        raise ConflictError('Configuration is outside this backup’s before/after state or the chain is discontinuous.')
+    return original, dict(backup=str(backup), reason=meta['reason'], from_sha256=expected, to_sha256=meta['sha256'])
+
+
+def restore(*, project, backup, expect_current_sha256, backup_root=None, experimental=False,
+            preview=False, prior_backups=None, connection=None, rows=None, row_pair=(), insert_row=(),
+            expect_candidate_sha256=None):
+    if not preview and (not experimental or backup_root is None):
+        raise BridgeError('Modbus TCP restore requires --experimental, --backup-root and a closed project.')
+    if (rows or row_pair or insert_row) and connection is None:
+        raise BridgeError('Mapping slots require --connection.')
+    if expect_candidate_sha256 is not None and not re.fullmatch(r'[0-9a-fA-F]{64}', expect_candidate_sha256):
+        raise BridgeError('Expected candidate SHA-256 must contain 64 hexadecimal characters.')
     if not re.fullmatch(r'[0-9a-fA-F]{64}', expect_current_sha256):
         raise BridgeError('Expected current SHA-256 must contain 64 hexadecimal characters.')
-    with _projects(project) as ((hcp,), locked):
-        backup, backup_root = _outside(backup, hcp.parent), _outside(backup_root, hcp.parent)
+    with _projects(project) as ((hcp,), locked), ExitStack() as handles:
+        backups = [_outside(item, hcp.parent) for item in (backup, *(prior_backups or ()))]
+        if len(set(backups)) != len(backups):
+            raise BridgeError('Each Modbus TCP backup can appear only once.')
         path = _member(hcp.parent, native.FILE_NAME)
-        meta_path, raw_path = backup / 'backup.json', backup / 'original.native'
-        _no_links(meta_path)
-        _no_links(raw_path)
-        meta_bytes = inventory.bounded_read(meta_path)
-        meta = storage.read_json(meta_path)
-        original = inventory.bounded_read(raw_path)
-        if (meta.get('schema') != 1 or meta.get('target_path') != str(path)
-                or meta.get('reason') not in ('modbus_tcp_import', 'modbus_tcp_edit', 'modbus_tcp_connection_edit',
-                                             'modbus_tcp_restore')
-                or meta.get('size') != len(original) or meta.get('sha256') != storage.sha256(original)):
-            raise BridgeError('Backup does not match this Modbus TCP configuration or its recorded integrity.')
         old = expect_current_sha256.lower()
-        current = storage.assert_hash(path, old)
-        if old not in (meta.get('sha256'), meta.get('planned_after_sha256')):
-            raise ConflictError('Current configuration is outside this backup’s before/after state.')
-        native.parse(original)
-        native.parse(current)
+        current = previous = native.parse(storage.assert_hash(path, old))
+        checks, stages, expected = {}, [], old
+        for item in backups:
+            candidate, stage = _restore_stage(path, item, expected, checks, allow_unchanged=len(backups) == 1)
+            saved = native.parse(candidate)
+            if preview:
+                stage['difference'] = compare_connections(previous, saved)
+            stages.append(stage)
+            previous, expected = saved, stage['to_sha256']
+        evidence = dict(restored_from=str(backups[-1]), stages=stages, connection=connection, rows=rows or [])
+        symbols = None
+        if connection is not None:
+            symbols = _Symbols(handles, hcp, locked[hcp])
+            candidate = _restore_mappings(current, saved, connection, rows, symbols,
+                                          row_pair=row_pair, insert_row=insert_row, evidence=evidence)
+        evidence['candidate_sha256'] = storage.sha256(candidate)
+        if expect_candidate_sha256 is not None and evidence['candidate_sha256'] != expect_candidate_sha256.lower():
+            raise ConflictError('Modbus TCP recovery candidate differs from the expected preview.')
 
         def guard():
-            storage.assert_hash(meta_path, storage.sha256(meta_bytes))
-            storage.assert_hash(raw_path, meta['sha256'])
+            for file, digest in checks.items():
+                _no_links(file)
+                storage.assert_hash(file, digest)
 
         guard()
-        return _commit(hcp, locked, path, old, original, backup_root, 'modbus_tcp_restore',
-                       'modbus_tcp_restored', guard=guard, restored_from=str(backup))
+        if preview:
+            storage.assert_hash(path, old)
+            return dict(status='modbus_tcp_restore_preview', read_only=True, target=str(path), current_sha256=old,
+                        difference=compare_connections(current, native.parse(candidate)), **evidence)
+        return _commit(hcp, locked, path, old, candidate, _outside(backup_root, hcp.parent), 'modbus_tcp_restore',
+                       'modbus_tcp_restored', guard=guard, symbols=symbols, **evidence)

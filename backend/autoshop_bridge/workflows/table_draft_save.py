@@ -10,7 +10,7 @@ from autoshop_bridge.windows.declaration_edit import _read_gvt_companion
 from autoshop_bridge.windows.instance_session import WindowsInstanceSession
 from autoshop_bridge.windows.table_session import WindowsTableSession, normalize_rows
 from autoshop_bridge.workflows import instance_draft_save
-from autoshop_bridge.workflows.table_diff import _int_array_names, _projected_editor, compare_table
+from autoshop_bridge.workflows.table_diff import _gvt_scalar_array_types, _projected_editor, compare_table
 
 
 TABLE_SUFFIXES = frozenset(('.gvt', '.stru', '.fbi'))
@@ -120,7 +120,7 @@ def _require_active(adapter):
 def _rows(adapter, native):
     _require_active(adapter)
     return _projected_editor(normalize_rows(
-        adapter.draft_grid(int_array_names=_int_array_names(native)), native.kind), native.kind)
+        adapter.draft_grid(int_array_names=_gvt_scalar_array_types(native)), native.kind), native.kind)
 
 
 def capture(scope, adapter, target, initial_instances=()):
@@ -199,7 +199,8 @@ def verify(scope, adapter, target, expected, original, *, accept_native=None):
     raw = bounded_read(target)
     if expected['draft_kind'] == 'fbi':
         allow_refresh = (original != raw and adapter.text(adapter.main).startswith('AutoShop V4.12.0.3  '))
-        instance_draft_save.verify(original, raw, expected, scope, allow_flag_refresh=allow_refresh)
+        instance_draft_save.verify(original, raw, expected, scope, allow_flag_refresh=allow_refresh,
+                                   allow_strings=getattr(adapter, 'nested_string_initials_supported', False) is True)
     else:
         saved = tables.parse(raw, original.kind)
         _verify_records(original, saved, expected['rows'])

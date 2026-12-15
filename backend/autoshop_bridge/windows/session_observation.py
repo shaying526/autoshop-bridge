@@ -63,7 +63,7 @@ def _active_document(adapter, snapshot):
             if doc["hwnd"] == active:
                 return dict(doc)
         raise BridgeError("The active document changed during observation.")
-    return None
+    raise BridgeError("Enabled AutoShop window has documents but no active MDI document.")
 
 
 def _dialog_info(adapter, dialog):
@@ -99,16 +99,52 @@ def _documents(adapter, snapshot, active):
     return resolved
 
 
-def _observe(driver, selected):
+def _observe(driver, selected, progress):
+    progress["stage"] = "window_snapshot"
     snapshot = driver.snapshot()
     if (snapshot["identity"]["main"] != selected["hwnd"]
             or snapshot["identity"]["pid"] != selected["pid"]
             or snapshot["title"] != selected["title"]
             or snapshot["state"] != selected["state"]):
         raise BridgeError("Selected AutoShop window changed before inspection.")
+    progress["stage"] = "active_document"
     active = _active_document(driver.a, snapshot)
-    dialogs = [_dialog_info(driver.a, dialog) for dialog in snapshot["dialogs"]]
-    return snapshot, active, _documents(driver.a, snapshot, active), dialogs
+    progress["stage"] = "dialog_controls"
+    dialogs = []
+    for dialog in snapshot["dialogs"]:
+        progress["dialog_hwnd"] = dialog["hwnd"]
+        dialogs.append(_dialog_info(driver.a, dialog))
+        progress.pop("dialog_hwnd")
+    progress["stage"] = "document_controls"
+    documents = _documents(driver.a, snapshot, active)
+    for field in ("dirty", "cell_edits"):
+        for item in snapshot[field]:
+            if "hwnd" in item and sum(bool(driver.a.user.IsChild(d["hwnd"], item["hwnd"])) for d in documents) != 1:
+                raise BridgeError("Editor control cannot be attributed to exactly one document.")
+    return snapshot, active, documents, dialogs
+
+
+def _diagnostics(session):
+    """Describe observed identities and ownership only. No prompt response is inferred."""
+    names = {}
+    for doc in session["documents"]:
+        caption = doc["title"].rstrip().removesuffix("*").rstrip().casefold()
+        names.setdefault(caption, []).append(doc["hwnd"])
+    dialogs = []
+    for dialog in session["dialogs"]:
+        if not dialog["owned_by_window"]:
+            ownership = "unverified"
+        elif dialog["owner_hwnd"] == session["identity"]["main"]:
+            ownership = "direct"
+        else:
+            ownership = "indirect"
+        dialogs.append(dict(hwnd=dialog["hwnd"], ownership=ownership,
+                            visible_label_count=len(dialog["visible_labels"]), action_inferred=False))
+    return dict(duplicate_document_captions=[dict(caption=caption, handles=handles)
+                                            for caption, handles in names.items() if len(handles) > 1],
+                dialogs=dialogs, disabled_without_observed_dialog=not session["enabled"] and not dialogs,
+                active_document_status="observed" if session["active_document"] else
+                "window_disabled" if not session["enabled"] else "no_documents")
 
 
 def _blockers(snapshot):
@@ -129,34 +165,47 @@ def read(project, pid=None, *, desktop=None, driver_factory=WindowsProjectDriver
     hcp = project_path(Path(project).absolute())
     if pid is not None and not 0 < pid <= 0xFFFFFFFF:
         raise BridgeError("PID must be a positive Windows process ID.")
-    desktop = desktop if desktop is not None else WindowsDesktop()
-    windows = _windows(desktop, hcp.parent)
-    selected, selection = _select(windows, pid)
     base = dict(schema=1, project_file=str(hcp), requested_pid=pid, read_only=True,
-                selection=selection, windows=windows)
+                selection="not_observed", windows=[])
+    progress = dict(stage="window_enumeration", observation=1)
     try:
+        desktop = desktop if desktop is not None else WindowsDesktop()
+        windows = _windows(desktop, hcp.parent)
+        selected, selection = _select(windows, pid)
+        base.update(selection=selection, windows=windows)
         if selected is None:
+            progress["observation"] = 2
             if _windows(desktop, hcp.parent) != windows:
                 raise BridgeError("AutoShop windows changed between the two observations.")
             return dict(base, status="project_session_observed", project_state="unbound",
                         observation_complete=True, blockers=[selection], session=None)
         if selection == "exact_project":
+            progress["stage"] = "project_identity"
             verify_unique_project_hcp(hcp)
+        progress["stage"] = "window_binding"
         driver = driver_factory(hcp, selected["pid"])
-        first = _observe(driver, selected)
-        snapshot, active, documents, dialogs = _observe(driver, selected)
+        first = _observe(driver, selected, progress)
+        progress["observation"] = 2
+        snapshot, active, documents, dialogs = _observe(driver, selected, progress)
         if selection == "exact_project":
+            progress["stage"] = "project_identity"
             verify_unique_project_hcp(hcp)
-        if first != (snapshot, active, documents, dialogs) or _windows(desktop, hcp.parent) != windows:
+        progress["stage"] = "session_comparison"
+        if first != (snapshot, active, documents, dialogs):
             raise BridgeError("AutoShop session changed between the two observations.")
+        progress["stage"] = "window_enumeration"
+        if _windows(desktop, hcp.parent) != windows:
+            raise BridgeError("AutoShop windows changed between the two observations.")
     except (BridgeError, OSError) as exc:
+        progress.update(error_type=type(exc).__name__, winerror=getattr(exc, "winerror", None))
         return dict(base, status="project_session_unavailable", project_state="unknown",
                     observation_complete=False, blockers=["incomplete_session_observation"],
-                    session=None, error=str(exc))
+                    session=None, error=str(exc), failure=progress)
 
     session = dict(identity=snapshot["identity"], snapshot_sha256=snapshot_sha256(snapshot),
                    title=snapshot["title"], enabled=snapshot["enabled"], active_document=active,
                    documents=documents, dirty=snapshot["dirty"], cell_edits=snapshot["cell_edits"],
                    dialogs=dialogs, duplicate_windows=snapshot["duplicates"])
     return dict(base, status="project_session_observed", project_state=snapshot["state"],
-                observation_complete=True, blockers=_blockers(snapshot), session=session)
+                observation_complete=True, blockers=_blockers(snapshot), session=session,
+                diagnostics=_diagnostics(session))

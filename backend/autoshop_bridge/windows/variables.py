@@ -7,7 +7,7 @@ from pathlib import Path
 from autoshop_bridge.errors import BridgeError, FormatRejection
 from autoshop_bridge.formats import st
 from autoshop_bridge.formats.fb import parse, parse_ladder_declarations, Reader, array_comment_display
-from autoshop_bridge.formats.declaration_types import resize_type, type_changes
+from autoshop_bridge.formats.declaration_types import declaration_resize, resize_type, type_changes
 from autoshop_bridge.formats.offline_variables import rebuild_fb, validate_ladder_addition
 from autoshop_bridge.formats.scalar_types import STRING_DEFAULT_LENGTH
 from autoshop_bridge.formats.tables import identifier, string
@@ -122,9 +122,8 @@ def validate_changes(document, rows, types=None, *, project_names=(), easy522=Fa
                                            project_names=project_names,
                                            soft_element_names=easy522_soft_element(op["value"]) if easy522 else ())
             elif op["field"] == "data_type":
-                if row["category"] != "VAR":
-                    raise BridgeError("FB resize requires an existing local declaration.")
-                wanted = resize_type(op["expected"], op["value"])
+                wanted = declaration_resize(op["expected"], op["value"], category=row["category"],
+                                            initial=row.get("initial_raw"))
                 if op["expected"] != op["value"]:
                     row.update(initial_raw="", initial_value="..." if wanted.code == 128 else "")
             else:
@@ -689,7 +688,9 @@ def edit(
         if resizing:
             if ladder or any(op["op"] != "set" for op in operations):
                 raise BridgeError("Existing type changes require a LiteST FB set batch.")
-            resize_preview = type_changes(parse(raw), parse(rebuild_fb(raw, operations)), operations)
+            resize_candidate = rebuild_fb(raw, operations)
+            resize_preview = type_changes(parse(raw), parse(resize_candidate), operations)
+        interface_resize = any("interface_category" in item for item in resize_preview)
         if rename_requested and ladder:
             return _edit_ld_renames(adapter, target, opened, project, raw, before, document, operations,
                                     registration, protected, observe, save=save, close_after=close_after,
@@ -776,6 +777,10 @@ def edit(
                         raise BridgeError("Type-selector preflight changed the document.")
             for op in operations:
                 type_context.check(context)
+                if interface_resize:
+                    assert_hash(target, expected.lower())
+                    if adapter.read().source.decode("utf-8") != expected_body or adapter.grid() != current:
+                        raise BridgeError("FB body or declaration grid changed before interface edit.")
                 if op["op"] == "add":
                     new_row_number = str(len(current) + 1)
                     actual = adapter.set_cell(
@@ -959,7 +964,16 @@ def edit(
                 assert_hash(target, expected.lower())
                 type_context.check(context)
                 phase = "save_dispatch"
-                adapter.save()
+                if interface_resize:
+                    def guard_interface():
+                        type_context.check(context)
+                        actual = observe()
+                        if any(actual[k] != v for k, v in after.items() if k != "observed_at"):
+                            raise BridgeError("FB interface buffer changed before save.")
+                        assert_hash(target, expected.lower())
+                    adapter.save(before_dispatch=guard_interface)
+                else:
+                    adapter.save()
                 phase = "saved_readback"
                 if ladder:
                     observed = observe()
@@ -974,6 +988,8 @@ def edit(
                 else:
                     new_hash = verify_saved(adapter, target, after)
                     new_raw = assert_hash(target, new_hash)
+                    if interface_resize and not rename_requested and new_raw != resize_candidate:
+                        raise BridgeError("Saved FB interface differs from the complete native candidate.")
                     native_validation = verify_native_preserved(
                         raw, new_raw, operations, context["types"], current,
                         expected_source=expected_body.encode("utf-8") if rename_requested else None,

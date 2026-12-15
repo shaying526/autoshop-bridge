@@ -151,7 +151,8 @@ def normalize_rows(raw, kind):
     return rows
 
 
-def assert_native_table(obj, rows, *, strict_array_names=(), strict_retention_names=(), exact_array_initials=()):
+def assert_native_table(obj, rows, *, strict_array_names=(), strict_retention_names=(), exact_array_initials=(),
+                        equivalent_scalar_initials=()):
     strict_arrays=set(strict_array_names);verified_arrays=[];unverified_arrays=[]
     strict_retentions = set(strict_retention_names)
     display_comment = structure_comment_display if obj.kind == 'stru' else comment_display
@@ -166,6 +167,7 @@ def assert_native_table(obj, rows, *, strict_array_names=(), strict_retention_na
                 "Table editor/native name or comment differs: {}.".format(native.name)
             )
         dtype = native.type_text or TYPES.get(native.type_code)
+        native_array = None
         if native.type_code==128:
             try:
                 if obj.kind=='gvt':
@@ -206,7 +208,15 @@ def assert_native_table(obj, rows, *, strict_array_names=(), strict_retention_na
             )
         if obj.kind == "gvt":
             if native.type_code == 128 and native.name in exact_array_initials and native.initial_raw != ui["initial_raw"]:
-                raise BridgeError("Table editor/native ARRAY initial value differs: " + native.name)
+                same_initial = False
+                if (native_array is not None and native.name in equivalent_scalar_initials
+                        and native.initial_raw and ui['initial_raw']):
+                    from autoshop_bridge.formats.offline_globals import scalar_array_explicit_initials
+
+                    same_initial = (scalar_array_explicit_initials(native.initial_raw, native_array)
+                                    == scalar_array_explicit_initials(ui['initial_raw'], native_array))
+                if not same_initial:
+                    raise BridgeError("Table editor/native ARRAY initial value differs: " + native.name)
             if (native.name in strict_retentions
                     and GVT_RETENTION_DISPLAY.get(native.gvt_retention()) != ui["retention"]):
                 raise BridgeError("Table editor/native GVT retention differs: " + native.name)
@@ -520,6 +530,7 @@ class WindowsTableSession(WindowsSession):
         )
 
     def raw_grid(self, *, allow_view_preparation=True):
+        self._flat_edit_candidate = None
         self.assert_no_cell_edit()
         if self.kind == "gvt":
             self._gvt_verified_frame = None
@@ -634,20 +645,35 @@ class WindowsTableSession(WindowsSession):
                                    display_row_numbers=result['display_row_numbers'])
         return result['rows']
 
-    def draft_grid(self, *, int_array_names=()):
+    def draft_grid(self, *, int_array_names=(), require_array_previews=False, draft_array_types=None):
         if not int_array_names:
             return self.raw_grid(allow_view_preparation=False)
-        rows, inventory, _ = self._read_gvt_frame_pair()
+        if draft_array_types:
+            rows, inventory, _ = self._read_gvt_frame_pair(draft_array_types=draft_array_types)
+        else:
+            rows, inventory, _ = self._read_gvt_frame_pair()
         if rows is None:
             raise BridgeError('The live GVT root fields are incomplete without view preparation.')
         # The compact declaration cache may still contain the old initializer
-        # when an array leaf has changed. Use only the verified physical root.
+        # after an edit, or omit it entirely for a named structure array.
         initials = {root['full_name']: root['row'][3] for root in inventory['roots']
                     if root['full_name'] in int_array_names and root['row'][4] == '...'}
+        missing = set(int_array_names) - initials.keys()
+        if require_array_previews and missing:
+            raise BridgeError('Missing physical GVT ARRAY initializer preview: ' + ', '.join(sorted(missing)))
         column = GLOBAL_COLUMNS['initial_raw']
         name_column = GLOBAL_COLUMNS['name']
         return [dict(row, **{column: initials.get(row[name_column], '')})
                 if row[name_column] in int_array_names else row for row in rows]
+
+    @contextmanager
+    def gvt_array_initial_readback(self, names):
+        previous = getattr(self, '_gvt_array_initial_names', ())
+        self._gvt_array_initial_names = tuple(names)
+        try:
+            yield
+        finally:
+            self._gvt_array_initial_names = previous
 
     def _gvt_warm_viewport(self, *, inserted=None):
         """Scroll so that AutoShop materializes its own verified physical fields."""
@@ -773,6 +799,27 @@ class WindowsTableSession(WindowsSession):
         return copy.deepcopy(frame)
 
     @staticmethod
+    def _draft_array_cache_edits(frame, saved_types):
+        """Use the frozen type only to qualify a stale cache during a read-only draft capture."""
+        grid = frame.get('grid')
+        differences = grid['metadata'].get('observed_edit_cache_differences') if grid is not None else None
+        if not isinstance(differences, list):
+            raise BridgeError('Missing GVT draft ARRAY cache observations.')
+        verified = {}
+        for item in differences:
+            if (not isinstance(item, list) or len(item) != 6 or not isinstance(item[0], str)
+                    or item[1] != 2 or not isinstance(item[4], str) or not isinstance(item[5], str)
+                    or saved_types.get(item[0]) != item[4]):
+                raise BridgeError('Unexpected GVT cache difference outside a saved ARRAY type.')
+            name, _, _, _, cached, live = item
+            before, after = array_descriptor(cached), array_descriptor(live)
+            if (before is None or after is None or before.element_type != after.element_type
+                    or len(before.dimensions) != len(after.dimensions)):
+                raise BridgeError('GVT draft cache differs outside a same-rank ARRAY resize: ' + name)
+            verified[name, 'data_type'] = ({cached}, live)
+        return verified
+
+    @staticmethod
     def _verify_field_readbacks(frame, edits):
         """Check the actual physical values and their compact aliases after writes."""
         grid = frame.get("grid")
@@ -847,7 +894,7 @@ class WindowsTableSession(WindowsSession):
             raise BridgeError("GVT field cache mismatch evidence is incomplete.")
         return readbacks
 
-    def _read_gvt_frame_pair(self, context=None):
+    def _read_gvt_frame_pair(self, context=None, *, draft_array_types=None):
         """Two bounded complete real frames, stable across the guarded calls."""
         from autoshop_bridge.storage import sha256
         from autoshop_bridge.windows.grid_protocol import unpack_grid
@@ -865,8 +912,9 @@ class WindowsTableSession(WindowsSession):
                       process_identity=copy.deepcopy(identity), native_source_baseline=copy.deepcopy(baseline["states"]))
         self.last_read_frame_verification = record
         edits = getattr(self, "_gvt_field_edits", {})
+        observing_draft_types = bool(draft_array_types and context['dirty'] and not edits)
         move_action = self._gvt_move_frame_action(context['dirty'])
-        if edits:
+        if edits or observing_draft_types:
             action = move_action + "_field_edit" if move_action else "grid_after_field_edit"
         else:
             action = move_action or "grid_hybrid_frame"
@@ -889,7 +937,11 @@ class WindowsTableSession(WindowsSession):
                     if not options or alias != [removed[1], int(removed[0])]:
                         raise BridgeError("GVT removed-root cache differs from the authenticated move source.")
                     record["removed_move_alias"] = alias
-            readbacks = self._verify_field_readbacks(frame, edits) if edits else {}
+            if observing_draft_types and frame['grid'] is not None:
+                observed_edits = self._draft_array_cache_edits(frame, draft_array_types)
+                readbacks = self._verify_field_readbacks(frame, observed_edits)
+            else:
+                readbacks = self._verify_field_readbacks(frame, edits) if edits else {}
             if readbacks:
                 record["field_readbacks"] = readbacks
             inventory = copy.deepcopy(frame["inventory"]); inventory["stable_two_pass"] = True
@@ -976,12 +1028,18 @@ class WindowsTableSession(WindowsSession):
     def select_cell_for_edit(self, grid, variable, field, expected):
         """Select one GVT cell from a one-use complete UI frame checkpoint."""
         self.last_cell_checkpoint_selection = None
+        flat = getattr(self, '_flat_edit_candidate', None)
+        self._flat_edit_candidate = None
         if self.kind != "gvt":
             return super().select_cell_for_edit(grid, variable, field, expected)
         if getattr(self, "_large_gvt_edit", None) is not None:
             checkpoint, context = self._large_gvt_cell_checkpoint(grid, variable, field, expected)
             return self._select_gvt_checkpoint(grid, context, "actual_large_grid_root", None, lambda: checkpoint)
         cached = getattr(self, "_gvt_verified_frame", None)
+        if cached is None and flat and field in GVT_EDITOR_FIELDS and variable in flat['rows']:
+            row = flat['rows'][variable]
+            if row['data_type'] in _GVT_PLAIN_SCALARS and row['id'] and row['bit_length']:
+                return self._select_flat_field(grid, flat, row, field, expected)
         if cached is None:
             self.raw_grid()  # A simple layout retains its original selector.
             cached = getattr(self, "_gvt_verified_frame", None)
@@ -1025,7 +1083,7 @@ class WindowsTableSession(WindowsSession):
             return
         raise BridgeError('GVT multiline comment has no visible focus target in the same declaration.')
 
-    def _select_gvt_checkpoint(self, grid, context, source, frame_sha256, checkpoint_builder):
+    def _select_gvt_checkpoint(self, grid, context, source, frame_sha256, checkpoint_builder, *, observe_only=False):
         identity, baseline, handles = context["identity"], context["baseline"], context["handles"]
         record = dict(status="selecting", source=source, native_values_used=False, frame_sha256=frame_sha256,
                       expected_dirty=context["dirty"], checkpoint_consumed_once=True, steps=[])
@@ -1061,6 +1119,8 @@ class WindowsTableSession(WindowsSession):
                         or receipt.get("phase") != phase or scroll and step != "reveal_one"
                         or click and step != "select_once"):
                     raise BridgeError("GVT cell selection dispatch receipt differs.")
+                if observe_only and not receipt['selection_verified']:
+                    raise BridgeError('Flat GVT cell lost its selection before F2.')
                 if scroll or click:
                     step = "observe"  # Dispatch never permits immediate F2.
                     continue
@@ -1342,7 +1402,10 @@ class WindowsTableSession(WindowsSession):
             self._gvt_root_preparing = False
 
     def grid(self):
-        rows = normalize_rows(self.raw_grid(), self.kind)
+        self._flat_edit_candidate = None
+        names = getattr(self, '_gvt_array_initial_names', ())
+        raw = self.draft_grid(int_array_names=names, require_array_previews=True) if names else self.raw_grid()
+        rows = normalize_rows(raw, self.kind)
         prepared = getattr(self, "_large_gvt_edit", None)
         if prepared is not None:
             metadata = self.last_grid_read
@@ -1356,10 +1419,64 @@ class WindowsTableSession(WindowsSession):
                     if not row[key]:
                         row[key] = before[key]  # May be hidden again after moving the viewport.
             prepared["current"] = copy.deepcopy(rows)
+        elif getattr(self, '_flat_edit_guard', None) and self._flat_field_layout(rows):
+            self._flat_edit_candidate = dict(rows={row['name']: row.copy() for row in rows}, dirty=self.dirty())
         return rows
+
+    def _flat_field_layout(self, rows):
+        frame = self.last_grid_read or {}
+        return (self.kind == 'gvt' and frame.get('watch_joined_by_name') is True
+                and frame.get('declaration_value_source') == 'name_joined_live_overrides'
+                and frame.get('appended_live_declaration_rows') == frame.get('expanded_monitor_rows') == 0
+                and frame.get('physical_rows') == len(rows) + 2
+                and frame.get('live_declaration_rows') == frame.get('declaration_rows') == len(rows)
+                and len(rows) >= 32 and frame.get('accessible_children') == len(rows) + 20 <= 1024
+                and all(row['name'] == row['full_name'] and row['row'] == str(i)
+                        for i, row in enumerate(rows, 1)))
+
+    def _select_flat_field(self, grid, flat, row, field, expected):
+        """Previous read supplies expectations only. Recheck live order and the selected row."""
+        from autoshop_bridge.windows.gvt_member_editor import _physical_names
+
+        context = dict(self._flat_edit_guard, dirty=flat['dirty'])
+
+        def guard():
+            self._gvt_prepare_guard(context['identity'], context['baseline'], context['handles'], context['dirty'])
+            mdi = self.user.GetParent(self.program_window)
+            if grid != self.hwnd or self.window_message(mdi, 0x0229) != self.program_window:
+                raise BridgeError('Flat GVT selection requires the original active grid.')
+
+        guard()
+        if row[field] != expected:
+            raise BridgeError('Flat GVT cell baseline differs from the last complete read.')
+        names = _physical_names(self, grid)
+        guard()
+        if names[1:-1] != list(flat['rows']):
+            raise BridgeError('Flat GVT physical name order changed before selection.')
+        number = int(row['row'])
+        cells = {label: row[key] for key, label in GLOBAL_COLUMNS.items()}
+        values = [cells[label] for label in _GVT_PHYSICAL_COLUMNS]
+        checkpoint = dict(physical_rows=len(names), source_row=number, display_row=number,
+                          column_index=_GVT_PHYSICAL_COLUMNS.index(GLOBAL_COLUMNS[field]),
+                          expected_source_row=values, expected_display_row=values,
+                          before_full_name=names[number - 1], after_full_name=names[number + 1],
+                          variable=row['name'], expected=expected, spare=False)
+        # Original selector resolves logical and physical identity before and after its click.
+        super().select_cell_for_edit(grid, row['name'], field, expected)
+        guard()
+        self._select_gvt_checkpoint(grid, context, 'flat_verified_selection', None,
+                                    lambda: checkpoint, observe_only=True)
+        self.last_cell_checkpoint_selection = None  # Retain ordinary multiline comment handling.
+        guard()
 
     def prepare_large_field_edit_rows(self, rows):
         frame = self.last_grid_read or {}
+        self._flat_edit_guard = self._flat_edit_candidate = None
+        if self._flat_field_layout(rows):
+            self._flat_edit_guard = dict(identity=self._gvt_prepare_process_identity(),
+                                         baseline=self._gvt_prepare_source_baseline(),
+                                         handles=(self.main, self.pid, self.program_window, self.hwnd))
+            return None  # Still prepare any missing actual IDs and lengths.
         if self.kind != "gvt" or frame.get("accessible_children", 0) <= 1024 or not frame.get("physical_root_rows"):
             return None
         positions = frame["physical_root_rows"]

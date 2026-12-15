@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from autoshop_bridge.errors import BridgeError, FormatRejection
 from autoshop_bridge.formats import fb, tables
 from autoshop_bridge.formats.array_types import descriptor as array_descriptor
-from autoshop_bridge.formats.declaration_types import resize_type
+from autoshop_bridge.formats.declaration_types import declaration_resize
 from autoshop_bridge.formats.scalar_types import descriptor, ARRAY_ELEMENT_CODES
 from autoshop_bridge.formats.structure import comment_initializer, flat_scalar_definition
 from autoshop_bridge.formats.st import MAX_NATIVE_SIZE, is_archive_62
@@ -452,6 +452,19 @@ def _record(op, definitions, *, ladder=False):
                 k for k, v in fb.CATEGORIES.items() if v == category), 1, 0xFFFFFFFF, 0))
 
 
+def declaration_defaults(operation):
+    """Resolve omitted LiteST add fields before sealing the offline request."""
+    if not isinstance(operation, dict) or operation.get("op") != "add":
+        return operation
+    op = dict(operation)
+    op.setdefault("comment", "")
+    if "initial_value" not in op:
+        scalar = descriptor(op.get("data_type"))
+        defaults = {1: "OFF", 4: "0", 16: "0", 32: "0.000000", 2048: "", 8192: "0", 4096: "192.168.1.0"}
+        op["initial_value"] = None if scalar is None or op.get("category") == "INOUT" else defaults[scalar.code]
+    return op
+
+
 def rebuild_fb(raw, operations, structure_definitions=None, *, ladder=False):
     """Return bytes with exact existing-record/prefix/embedded-object preservation.
 
@@ -460,8 +473,8 @@ def rebuild_fb(raw, operations, structure_definitions=None, *, ladder=False):
     Registration and stale-hash checks belong to the caller. Neither
     addresses nor opaque tail fields can be supplied through this API.
     """
-    if not isinstance(operations, list) or not 1 <= len(operations) <= 32:
-        raise BridgeError("Expected 1..32 explicit FB variable operations.")
+    if not isinstance(operations, list) or not 1 <= len(operations) <= (32 if ladder else 128):
+        raise BridgeError("Expected 1..{} explicit FB variable operations.".format(32 if ladder else 128))
     try:
         precheck_addition_names(dict(schema=1, operations=operations))
     except UnicodeError as exc:
@@ -522,11 +535,12 @@ def rebuild_fb(raw, operations, structure_definitions=None, *, ladder=False):
                 value = reader.string()
                 spans[key] = (start, reader.pos, value)
             if op["field"] == "data_type":
-                wanted = resize_type(op["expected"], op["value"])
+                wanted = declaration_resize(op["expected"], op["value"],
+                                            category=fb.CATEGORIES.get(row.fields[0]), initial=row.initial_raw)
                 if (ladder or row.name not in existing_names or not is_archive_62(before.inner.raw) or row.type_text != op["expected"]
-                        or row.type_code != wanted.code or row.fields != (0, 1, 0xFFFFFFFF, 0)
+                        or row.type_code != wanted.code or row.fields[1:] != (1, 0xFFFFFFFF, 0)
                         or (row.type_code == 128 and row.initial_raw)):
-                    raise BridgeError("FB resize requires an observed 6.2 local declaration with an exact type and an empty ARRAY default.")
+                    raise BridgeError("FB resize requires an observed 6.2 declaration with an exact type and an empty ARRAY default.")
                 if row.type_text != wanted.type_text:
                     start, end, _ = spans["initial_value"]
                     result = (result[:row.offset] + tables.string(wanted.type_text) + result[type_end:start]

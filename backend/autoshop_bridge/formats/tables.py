@@ -363,7 +363,7 @@ class Table:
                 row = matches[0]
                 field = op["field"]
                 if field == "data_type" and current.kind == "stru":
-                    encoded = _structure_member_type(row, op["expected"], op["value"])
+                    encoded = _structure_member_type(row, op["expected"], op["value"], structure_definitions)
                     if op["expected"] == op["value"]:
                         continue
                     end = row.spans["name"][0]
@@ -455,8 +455,8 @@ class Table:
         return result
 
 
-def _structure_member_type(row, expected, value):
-    """Encode only the observed numeric member and one-dimensional ARRAY layouts."""
+def _structure_member_type(row, expected, value, structure_definitions):
+    """Encode the observed scalar and one- or two-dimensional array descriptors."""
     if not isinstance(expected, str) or not isinstance(value, str) or expected != row.document()["data_type"]:
         raise BridgeError("Structure member type baseline differs: {}.".format(row.name))
     if not row.type_text and row.type_code in ADD_TYPES.values() and value in ADD_TYPES:
@@ -464,11 +464,17 @@ def _structure_member_type(row, expected, value):
     if row.type_code == 128:
         before, after = array_descriptor(row.type_text), array_descriptor(value)
         if (before is not None and after is not None and before.canonical == row.type_text
-                and after.canonical == value and len(before.dimensions) == len(after.dimensions) == 1
-                and before.element_type == after.element_type and before.element_type in ADD_TYPES):
+                and after.canonical == value and all(
+                    descriptor(array.element_type) is None or array.element_type in TYPES.values()
+                    for array in (before, after))):
+            definitions = {} if structure_definitions is None else structure_definitions
+            for element in dict.fromkeys((before.element_type, after.element_type)):
+                if descriptor(element) is None:
+                    structure_element(element, definitions)
             return string(after.type_text) + struct.pack("<I", after.code)
-    raise BridgeError("Structure member type change requires a BOOL/INT/DINT/REAL scalar or a one-dimensional "
-                      "array resize with the same element type: {}.".format(row.name))
+    raise BridgeError("Structure member type change requires a BOOL/INT/DINT/REAL scalar or a one- or "
+                      "two-dimensional array of BOOL/INT/DINT/REAL/BYTE/IP or an exact registered structure: "
+                      "{}.".format(row.name))
 
 
 def structure_type_changes(before, after, operations):

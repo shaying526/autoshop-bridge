@@ -1,5 +1,22 @@
 # 梯形图网络写入 / Edit LD networks
 
+## 大接口项目 FB
+
+闭态文件模式下，6.2 LiteST 项目 FB 支持 21 IN、8 OUT 的已识别标量布局。先创建 FB、声明接口并登记实例，再用 insert_project_call 指定 block、instance、目标空网络 network、使能 execute 和完整 pins 字典。按接口名逐一提供实参，局部 VAR 不传。实测 29 个 BOOL 引脚及 7 个局部变量，图形宽 4 高 34。后续网络若涉及 EXECUTE 移位则拒绝。库 MC 指令另用 insert_mc_rung。
+
+## MAIN 中的运动控制库指令
+
+Easy522 V4.12.0.3 普通 LD 6.2 闭态文件模式使用 ladder-network-plan / ladder-network-apply。先用 axis-read --project 工程.hcp --consumer MAIN.LD 核对已识别的轴名。使用准确轴名，勿根据轴编号推断从站。用 insert_network 创建空网后，再用 insert_mc_rung 写入一个触点及一个库指令框。无须用工程 FB 名称代替库指令。下例仅说明 JSON 形状，替换为目标工程实际绑定。
+
+```json
+{"op":"insert_mc_rung","network":17,"contact":"M950","instruction":"MC_Power","pins":{"Axis":"Axis_0","Status":"M0","Busy":"-","Error":"-","ErrorID":"-"}}
+{"op":"insert_mc_rung","network":18,"contact":"M950","instruction":"MC_ReadActualPosition","pins":{"Axis":"Axis_0","Valid":"-","Busy":"-","Position":"D20","Error":"-","ErrorID":"-"}}
+{"op":"insert_mc_rung","network":19,"contact":"M950","instruction":"MC_MoveAbsolute","pins":{"Axis":"Axis_0","Position":"E0","Velocity":"E5","Acceleration":"E3","Deceleration":"E3","CurveType":"K0","Direction":"K0","Done":"-","Busy":"-","CommandAborted":"-","Error":"-","ErrorID":"-"}}
+```
+
+每次只提交一条对象，按回读重新计划下一次。上例的触点和参数仅用于离线格式验证。前两条原生标签为 Enable，第三条为 Execute。必须显式提供各引脚，未用输出填 "-"。不自动推断触发沿、类型或轴关系。另可指定 contact_type。暂不支持编辑器、LD FB 或需移动 EXECUTE 登记的插入。完成后核对整图并按授权重新打开离线 F7，若基线变化则重新核对后复验。
+
+
 末尾追加方式适用于 AutoShop V4.11.0.5 中已登记的梯形图 FB，且末尾保留一个默认空网络。支持追加常开触点驱动的 `MC_ResetFollowingError` 网络。触点接左母线，再接块的 `Execute`。块的其余七个引脚由清单指定。按编号删除的请求见下方「删除空网络或注释网络」。
 
 以下 PowerShell 示例假定 `$bridge` 指向 Skill 的 `backend/autoshop_bridge_cli.py`，`$hcp` 是目标工程的完整 HCP 路径。计划、备份、回执放在工程目录外，使用新的输出路径。两种方式使用同一清单，分别在各自的工程副本执行。
@@ -121,6 +138,30 @@ V4.12.0.3 Easy522 的 LD FB 内部一入一出 BOOL LiteST FB 调用也支持改
 
 沿用 `ladder-network-plan --mode file` 与 `ladder-network-apply --experimental`，以调用方程序为 `--program`。预检生成的计划摘要绑定该工程、原调用及当前 FB 接口。应用后回读实际引脚及连接，重开并编译。
 
+### 为已有项目 FB 调用接新增输入
+
+先保存 LiteST FB 接口。工程关闭后，用 `--section project-calls` 查各调用的网络号、图元 ID、类型、实例、引脚及当前实参。`add_project_call_input` 为指定调用接入已登记的第二个 BOOL 输入，适用于 V4.12.0.3 的独立 `MAIN.LD` 或 LD 子程序中一个常开触点接一入一出 LiteST FB 的原生布局。现有接线和实参通过完整回读核对，扩展后的调用须能装进原网络。
+
+```json
+{"op":"add_project_call_input","network":16,"element_id":4601,"block":"FB_SimpleCycle","instance":"fbSimpleCycle","pin":"Permit","value":"M24"}
+```
+
+以当前调用宿主为 `--program`，沿用 `ladder-network-plan --mode file` 及 `ladder-network-apply --experimental`。预检绑定已登记的 FB、全局实例、原引脚及目标网络；对其他调用分别确认。保存后以实际引脚回读为准，并重开编译。
+
+### 同批修改接口和多处 LD 调用
+
+用 `code-query --relation callers --include-ladder-calls` 查调用范围。关闭工程后，在同一份 `offline-*` 清单为 FB 提交声明及可选正文，并给每个选定的 `.LD` 文件列出 `ladder_operations`。即使 `.LD` 排在 FB 之前，预检也会以本批拟保存的 FB 接口核对新增引脚。下列网络号、图元和实参均须以本次读取结果为准。
+
+```json
+{"schema":1,"targets":[
+  {"file":"FB_SimpleCycle.FB","variable_operations":[{"op":"add","category":"IN","name":"Permit","data_type":"BOOL","initial_value":"OFF","comment":""}]},
+  {"file":"MAIN.LD","ladder_operations":[{"op":"add_project_call_input","network":16,"element_id":4601,"block":"FB_SimpleCycle","instance":"fbSimpleCycle","pin":"Permit","value":"M24"}]},
+  {"file":"SBR_OnlyLD.LD","ladder_operations":[{"op":"add_project_call_input","network":15,"element_id":4301,"block":"FB_SimpleCycle","instance":"fbSimpleCycle","pin":"Permit","value":"M25"}]}
+]}
+```
+
+沿用 `offline-export/check/build/apply`。每个目标文件只列一次，每批最多 100 条梯形图操作。`project_call_inputs` 列出已核对的旧引脚、新引脚及依赖。有拒绝项时，`error_context.operations` 按请求顺序报告可用项、失败项和原因，整批停止。应用前完成全部备份；如果写入中途停止，回执记录实际落盘文件，可用 `offline-restore` 在当前哈希吻合时恢复。显式检查其它宿主的调用，并在重开后执行全部编译。
+
 ### 删除空网络或注释网络
 
 使用相同的 `--mode file` 预检及应用命令，替换请求 JSON。
@@ -198,9 +239,19 @@ $saved = python -B $bridge ladder-network-apply --plan-file "$plan" --expect-pla
 python -B $bridge ladder-network-execute-confirm --receipt-file $saved.registration_receipt --expect-receipt-sha256 $saved.registration_receipt_sha256
 ```
 
+### 复用串并联混合网络
+
+AutoShop V4.12.0.3 Easy522 的 6.2 档案可复用两路或三路并联后接一只单列常开或常闭公共触点的网络，也可复用一条并联支路内串接单列触点的网络。用原网号、完整标题和目标锚点预检 `move_network` 或 `copy_network`。`network.mixed_parallel_branches` 列出支路数。
+
+```json
+{"op":"copy_network","network":1,"expected_title":"启动支路","anchor_network":3,"expected_anchor_title":"输出检查","position":"before"}
+```
+
+跨对象复制在同一请求里提供 `source_program`，可用 `operand_map` 显式替换原触点和线圈操作数。文件模式要求目标工程关闭。编辑器模式使用活动目标标签、可恢复的剪贴板和显式 `--save`。保存后回读全部网络和连接。若回执含 HCP 待确认项，正常关闭后运行 `ladder-network-execute-confirm`，再通过重开 F7 核对编译写回。
+
 ### 同工程跨对象复制普通网络
 
-`--program` 指定目标对象，`source_program` 指定同工程内的源对象。`network` 和 `expected_title` 核对源网号及标题，`anchor_network` 和 `expected_anchor_title` 核对目标原网号及标题。指令支持已识别的 6.2 标题空网、单至三个串联触点与普通或 SET／RST 线圈，以及两个并联触点合流接一个普通线圈。目标布局按该宿主的原生宽度重新构造。并联触点可为常开、常闭、上升沿或下降沿，操作数及线圈名称最多 13 个字符。预检的 `network.parallel_rung` 提供上下支路、线圈和汇合组。
+`--program` 指定目标对象，`source_program` 指定同工程内的源对象。`network` 和 `expected_title` 核对源网号及标题，`anchor_network` 和 `expected_anchor_title` 核对目标原网号及标题。指令支持已识别的 6.2 标题空网、单至三个串联触点与普通或 SET／RST 线圈，以及两只或三只并联触点合流接一个普通线圈。目标布局按该宿主的原生宽度重新构造。并联触点可为常开、常闭、上升沿或下降沿，操作数及线圈名称最多 13 个字符。预检的 `network.parallel_rung` 提供各支路、线圈和汇合组。
 
 ```json
 {"op":"copy_network","source_program":"SBR_OnlyLD","network":19,"expected_title":"网络注释","anchor_network":9,"expected_anchor_title":"网络注释","position":"before","operand_map":{"M8000":"xEnableExtendedRequest","M906":"xConveyorReadyOutput"}}
@@ -221,9 +272,17 @@ python -B $bridge ladder-network-apply --plan-file "$planOut" --expect-plan-sha2
 
 两支并联网可在两种模式下复制到已识别的锚网前后，也可在同一梯形图内复制或移动。编辑器在中间插入时增加一个原生绘图行，检查新增网和顺移后的下一网，再录入触点及线圈，用原生竖线命令连接两支。显式保存后重新解析完整图和连接。
 
+三支并联网可在支持整图回读的活动标签内复制或移动。中间插入时预留七个绘图单位。移动先完整核对插入的网络，再删除原位置并核对最终图。编辑器保存使用 `--save`，回执报告保存后的原生连接和实际编号变化。含 EXECUTE 的目标可复制三路网络，先核对新网四个操作数，完整接线在原生保存后验证。收到登记待确认回执时，正常关闭后执行 `ladder-network-execute-confirm`。在含 EXECUTE 的同一图内移动三路网络使用文件模式。
+
 ### 跨工程复制网络
 
-在上述 `copy_network` 请求中同时填写 `source_project` 和 `source_program`。源工程用绝对 HCP 路径指定，并保持关闭。目标照常由 `--project` 和 `--program` 指定。文件及编辑器两模式可复制受支持的空网、普通串联网、两支并联网或单 EXECUTE 源网。
+在上述 `copy_network` 请求中同时填写 `source_project` 和 `source_program`。源工程用绝对 HCP 路径指定，并保持关闭。目标照常由 `--project` 和 `--program` 指定。文件及编辑器两模式可复制受支持的空网、普通串联网、两支或三支并联网及单 EXECUTE 源网。
+
+下面将源 LD FB 的第 15 网复制到目标第 15 网之前，重绑中支路与线圈。目标工程由 `ladder-network-plan` 指定。预检会固定两个工程的文件摘要，为新网预留七个绘图单位，并列出重绑后的操作数及合流连接。编辑器模式在目标标签应用 `--save` 前需要可完整恢复的剪贴板。
+
+```json
+{"op":"copy_network","source_project":"C:/PLC/Source/Fixture.hcp","source_program":"SourceFb","network":15,"anchor_network":15,"position":"before","expected_title":"网络注释","expected_anchor_title":"目标锚点","operand_map":{"M921":"M925","M923":"M926"}}
+```
 
 ```json
 {"op":"copy_network","source_project":"C:/AutoShopTests/Source/BaseLD.hcp","source_program":"SBR_OnlyLD","network":2,"expected_title":"跨对象并联样本","anchor_network":2,"expected_anchor_title":"网络注释","position":"before","operand_map":{"M883":"M890"}}
@@ -517,6 +576,208 @@ MAIN、普通 LD 子程序和 6.2 LD FB 可用同一命令。将单条 `contact`
 ```
 
 沿用上面的文件或编辑器命令。回执的 `network.parallel_contacts` 按上、下排列出图元，`network.join_connection` 给出实测合流连接。编辑器应用后先核对完整的两条支路和线圈，再显式保存并读回磁盘。若预检报告绘图区不足，选择有足够行高的空网。
+
+### 文件直改三触点并联
+
+在 V4.12.0.3 的普通 6.2 LD 程序和 LD FB 里，工程关闭后可将三个单列触点从左母线接到同一个普通线圈。目标空网需要六个原生绘图单位。按从上到下的顺序发送 `parallel_contacts`，用 `ladder-network-plan --mode file` 预检，再用计划摘要应用。回执列出三只触点、线圈及合流连接，写入后核对中间竖线记录和完整网络。
+
+```json
+{"op":"insert_coil_rung","network":15,"parallel_contacts":[{"type":"normally_open","operand":"M920"},{"type":"normally_closed","operand":"M921"},{"type":"rising_edge","operand":"M922"}],"coil":"M923"}
+```
+
+重开工程后用 `compile-run` 核对本轮编译。AutoShop 可能重分配合流与末端连接号，并仅缓存线圈所在的绘图行。Bridge 在图元、操作数和完整连接拓扑一致时记录这些编译差量。
+
+### 编辑器三触点并联
+
+用同一 `insert_coil_rung` 请求和 `ladder-network-plan --mode editor`。选择已打开的准确项目和干净的目标标签，提供 PID 和关工程时采集的登记基线。Bridge 核对整图及足够高的空网，添加三只触点、线圈和中间竖线，并核对合流关系及非目标逻辑。写入缓冲后可以用 `ladder-network-editor-save` 单独保存，也可以在应用时显式指定 `--save`。若 AutoShop 使 `steps.dat` 或目标的编译缓存失效，保存回执以 `native_generated_file_invalidations` 列出实际差异。重开后用 `compile-run` 核对本次编译。
+
+整图读取和粘贴会核对并恢复剪贴板。支持已验证的纯文本及 Windows `CanIncludeInClipboardHistory` 标志。在恢复期间遇到格式或序号变化，命令停在对应阶段；先从回执确定是否派发了缓冲或保存，再核对当前状态。
+
+### 增删已有网络的末条并联支路
+
+`set_parallel_contacts` 用于 V4.12.0.3 的 6.2 原生 MAIN、普通 LD 和 LD FB。`expected` 和 `value` 都按从上到下列出单列触点，保留支路的类型与操作数须完全相同，每次只增加或删除最下面的一只触点。目标使用普通线圈。
+
+一只触点扩展为两路、两路扩展为三路时，空间不足可增加两个绘图单位，并按原生布局顺移后续网络。普通 LD 和 LD FB 的内嵌 ST `EXECUTE` 连带顺移见下面的配对登记流程。交换 `expected` 和 `value` 可删除末支路，原上方触点、线圈及其连接保持。F7 可能回缩空白绘图行。
+
+```json
+{"op":"set_parallel_contacts","network":1,"coil":"M930","expected":[{"type":"normally_open","operand":"M900"}],"value":[{"type":"normally_open","operand":"M900"},{"type":"normally_closed","operand":"M904"}]}
+```
+
+两路增加为三路时，新增末触点及中间竖线。三路减到两路时，删除这两条原生图元记录。
+
+```json
+{"op":"set_parallel_contacts","network":15,"coil":"M923","expected":[{"type":"normally_open","operand":"M920"},{"type":"normally_closed","operand":"M921"}],"value":[{"type":"normally_open","operand":"M920"},{"type":"normally_closed","operand":"M921"},{"type":"rising_edge","operand":"M922"}]}
+```
+
+保存为 `changes.json` 后用 `ladder-network-plan --mode file` 或 `--mode editor` 预检。文件模式使用关闭工程，应用时带计划哈希和工程外的备份目录。编辑器模式提供 PID 和登记基线，在两步之间核对隔离触点，在完成后核对整图。先改缓冲时提供 `--buffer-receipt`，再用 `ladder-network-editor-save` 显式保存，也可在应用时直接指定 `--save`。保存回执中的 `network.join_connection` 是回读值，AutoShop 可能重新分配连接号。
+
+移除时交换上例的 `expected` 和 `value`。每次保持准确的旧触点列表，重开并用 `compile-run` 核对当次编译。若编辑器返回 `detached_contact`，回执记录了已完成的中间阶段，先核对当前草稿和备份再继续。
+
+在 V4.12.0.3 Easy522 的普通 LD 和 LD FB 中，若删除支路可能使后续 EXECUTE 在 F7 后上移，预检的 `network.compile_execute_relocation` 会列出受影响的引用和绘图行位移。闭态文件保存保留原始坐标。编辑器用显式 `--save`，按选中网络删除并核对落盘的完整图形。随后按[编译登记确认](capabilities.md#编译回缩后的-execute-登记确认)核对本次 F7 和关闭后的 HCP。
+
+编译回缩后如需撤回删除，正常关闭工程，用原应用回执中的原生图备份预检 `{"op":"restore","backup":"<绝对备份路径>"}`。若子登记坐标也需恢复，预检列出 `execute_registration`，应用写入并核对图与 HCP。用本次配对恢复回执的 `backup` 同时撤回两份文件时，按下方的 `restore_execute_parallel_contacts` 流程。
+
+#### 并联扩行时顺移 EXECUTE
+
+V4.12.0.3 Easy522 的普通 LD 和 LD FB 若在后续含 EXECUTE 的图中增加第一条或第三条并联支路，仍沿用上面的 `set_parallel_contacts`。确有顺移时，预检的 `network.execute_registration` 列出每个原引用的新旧坐标。现有 EXECUTE 正文和引用保持，后续网络按原顺序顺移两个绘图单位。
+
+文件模式的 `pair_verified` 表示已写入并核对目标图和 HCP。恢复时向 `ladder-network-plan` 提交 `{"op":"restore_execute_parallel_contacts","backup":"<应用回执中的绝对备份目录>"}`。当前两份原生文件的摘要须与同一个备份阶段一致。
+
+编辑器模式调用应用时显式传 `--save`。保存回执在登记确认前为 `ladder_network_editor_registration_pending`。在已授权的正常关闭之后，使用同一次 `registration_receipt` 和摘要确认。
+
+```powershell
+python -B $bridge ladder-network-execute-confirm --receipt-file $saved.registration_receipt --expect-receipt-sha256 $saved.registration_receipt_sha256
+```
+
+确认后可重开运行 F7。涉及后续 EXECUTE 的删支路及编译回缩继续按单独布局取证，如需撤回闭态扩行可使用上述配对恢复。
+
+### 新增 TONR 和修改引脚
+
+V4.12.0.3 Easy522 的 6.2 梯形图支持在空网插入常开 M 触点和 TPR、TONR、TOFR 或 TACR。定时器占四列和六个原生绘图单位。空网空间不足时，按已观察的原生布局顺移后续网络。`PT` 接受 K 常数或 D 起址，`R` 与 `Q` 使用 M，`ET` 使用 D。请求显式指定 `instruction`，桥接器据此生成显示串和四个原生引脚记录。
+
+```json
+{"op":"insert_timer_rung","instruction":"TOFR","network":15,"contact":"M950","pins":{"PT":"K1000","R":"M951","Q":"M952","ET":"D610"}}
+```
+
+修改时，从梯形图读取回执取指令名、网络编号、图元 ID 和引脚的准确旧值。此操作保留另外三个引脚和接线。
+
+```json
+{"op":"set_timer_pin","instruction":"TOFR","network":15,"element_id":4301,"pin":"PT","expected":"K1000","value":"D614"}
+```
+
+原 `insert_tonr_rung` 和 `set_tonr_pin` 可按原请求格式操作 TONR。
+
+文件模式用 `ladder-network-plan --mode file` 预检，并用计划哈希及工程外备份位置应用。编辑器模式提供 PID 和登记基线。新增时先核对触点再插入定时器，改引脚时核对块、引脚次序和当前操作数。常规图可先生成 `--buffer-receipt`，再用 `ladder-network-editor-save` 显式保存。重开后用 `compile-run` 核对本次编译，再核对显示文本、原生实际值和连接。
+
+普通 LD 或 LD FB 新增定时器顺移后续 EXECUTE 时，预检的 `network.execute_registration` 列出引用及新旧坐标。文件模式成对写入目标图和 HCP，可用 `{"op":"restore_execute_timer","backup":"<绝对路径>"}` 从 `insert_timer_rung` 的应用回执取唯一备份成对撤回。原 `insert_tonr_rung` 使用 `restore_execute_tonr`。
+
+编辑器预检出现 `editor_binding=selected_timer`、`selected_timer_pin`、`selected_tonr` 或 `selected_tonr_pin` 时，应用须直接传 `--save`。通过原位控件核对四个引脚，保存后回读整图和非目标文件。混合图上的这条路径核对已登记 EXECUTE 及目标网，即使视图中有已展开的内嵌 ST 控件也使用原位选择。若回执带 `registration_receipt`，正常关闭工程，再用 `ladder-network-execute-confirm --receipt-file <登记回执> --expect-receipt-sha256 <回执摘要>` 确认。若确认仍有待更新坐标，重开目标图运行 F7，再关闭检查 HCP。改引脚且登记未移动时，显式保存的回执直接报告磁盘回读结果。
+
+### 新增数据传送、自增和算术指令
+
+V4.12.0.3 Easy522 的 6.2 归档可用 `insert_word_rung` 在空网接入 M 触点及选定指令。默认使用常开触点，可用 `contact_type` 指定触点类型。传送 MOV、MOVP、DMOV、DMOVP 提供 `source` 和 `destination`。INC、INCP、DINC、DINCP、DEC、DDEC 提供读写 `target`。单字及双字算术 ADD、DADD、SUB、DSUB、MUL、DMUL、DIV、DDIV 提供 `left`、`right` 和 `destination`。写入目标用 D 起址，输入还可以用 K 常数。已有图元改值使用 `set_word_operand`，同时指定准确指令名、原网号、图元 ID、实参名和旧值。
+
+```json
+{"op":"insert_word_rung","instruction":"MOV","network":1,"contact":"M950","operands":{"source":"K150","destination":"D640"}}
+```
+
+```json
+{"op":"set_word_operand","instruction":"INCP","network":10,"element_id":4601,"operand":"target","expected":"D648","value":"D649"}
+```
+
+算术指令请求可用一个 D 输入、一个 K 常数和一个 D 结果地址。
+
+```json
+{"op":"insert_word_rung","instruction":"DADD","network":1,"contact":"M950","operands":{"left":"D614","right":"K5","destination":"D640"}}
+```
+
+用 `ladder-network-plan` 预检，再用 `ladder-network-apply` 和计划 SHA-256 应用。空网空间不足时，按原生指令占用的四个或六个绘图单位扩行。若移动已登记 EXECUTE，文件模式配对写入图和 HCP，`{"op":"restore_execute_word","backup":"<绝对路径>"}` 可从这批应用的唯一备份还原。
+
+编辑器使用原位操作数控件核对实际值，应用时传 `--save`，再回读整图。若回执包含登记回执，正常关闭工程后执行 `ladder-network-execute-confirm`。若确认显示旧坐标待更新，重开后用 `compile-run` 核对本次 F7，并在关闭后核对实际 HCP。编译回执将已核对的连接和行缓存变化列为 `verified_ladder_order_changes`。
+
+### 带上下限的软件计数
+
+`comparison` 将 LD 或 LDD 比较串在触点与字指令之间。计数步以 `rising_edge` 接入脉冲，在比较满足时执行 INC、DINC、DEC 或 DDEC。比较宽度与计数值宽度相同，比较和字指令使用同一 D 起址。
+
+以下三个 JSON 分别保存到请求文件，给同一梯形图的三个已有空网逐项预检和应用。把复位网放在计数网之后，到值输出放在复位之后。示例从 0 向上计数，在单字上限停止，到 10 时输出 M952。
+
+```json
+{"op":"insert_word_rung","network":1,"instruction":"INC","contact":"M950","contact_type":"rising_edge","comparison":{"instruction":"LD<","left":"D720","right":"K32767"},"operands":{"target":"D720"}}
+```
+
+```json
+{"op":"insert_word_rung","network":3,"instruction":"MOV","contact":"M951","operands":{"source":"K0","destination":"D720"}}
+```
+
+```json
+{"op":"insert_comparison_rung","network":10,"instruction":"LD>=","left":"D720","right":"K10","coil":"M952"}
+```
+
+双字减计数可将计数步换为 DDEC 和 `LDD>` 比较 `K0`，用 DMOV 复位到所需起始值，完成条件用 `LDD<=` 比较 `K0`。为计数值留出连续两个 D 寄存器。编辑器逐项使用 `--save`，文件模式逐项使用本次计划哈希和唯一备份。确认一项落盘和登记协调后再预检下一项。
+
+### 新增比较触点和改操作数
+
+V4.12.0.3 Easy522 的 6.2 梯形图支持 `LD=`、`LD<>`、`LD<`、`LD>`、`LD<=`、`LD>=` 及对应的 `LDD` 形式。比较输入可用 D 区起址或十进制 K 常数，K 常数允许负值。输出接普通 M 线圈。需要扩展空网时，按已观察的行位置顺移后续网络。MAIN 已编译的行缓存和 AutoShop 一样保留到下次 F7。普通 LD 和 LD FB 新增比较网若移动后续 EXECUTE，预检在 `network.execute_registration` 列出已有引用和新旧坐标。
+
+文件模式按同一计划成对写入图形和 HCP。撤回时使用应用回执的备份路径预检 `{"op":"restore_execute_comparison","backup":"<绝对路径>"}`。恢复要求图形和 HCP 同时匹配备份记录的同一阶段。
+
+编辑器若回显 `editor_binding=selected_comparison`，应用时直接传 `--save`。保存后正常关闭工程，再用 `ladder-network-execute-confirm` 和同次登记回执的摘要作只读确认。回执若列出 `registration.existing_coordinates_pending`，表示 AutoShop 仍保存了已核对的旧坐标。重开目标图运行本次 F7，再关闭查看最终 HCP 登记。
+
+```json
+{"op":"insert_comparison_rung","network":2,"instruction":"LD>=","left":"D614","right":"K1000","coil":"M930"}
+```
+
+```json
+{"op":"set_comparison_operand","network":2,"element_id":400,"operand":"right","expected":"K1000","value":"D616"}
+```
+
+分别保存请求，使用 `ladder-network-plan` 的 `file` 或 `editor` 模式。第二份请求的 `element_id` 和旧值取自新一次回读。用计划哈希和唯一备份位置应用。已有全图缓冲读取能力的图可用 `--buffer-receipt` 配合 `ladder-network-editor-save`。
+
+含 EXECUTE 的图若回显 `editor_binding=selected_comparison_operand`，用显式 `--save`。编辑器用原位控件核对比较块的两个旧输入，修改指定输入并核对两个新值。磁盘回读核对完整图形、其他源文件和 EXECUTE 坐标。此流程无需复制图形到剪贴板。关闭并重开后用 `compile-run` 取得本次诊断。
+
+### 在已有网络中插入串联比较
+
+`insert_series_comparison` 用于 V4.12.0.3 Easy522 的 MAIN、普通 LD 和 LD FB。选中至少一只前置触点之后的图元，提供该图元的 ID 和当前显示文本。目标网络是从左母线到普通线圈的单行串联，原触点和线圈顺序保持。文件模式要求目标工程关闭。编辑器模式先核对新增横线，再在同一位置插入串联比较，单独验证缓冲与显式保存。
+
+```json
+{"op":"insert_series_comparison","network":1,"element_id":101,"expected":"M930","instruction":"LDD<>","left":"D614","right":"K1000"}
+```
+
+比较占四列和六个绘图单位。绘图行不足时，CLI 会移动符合布局的后续网并核对连接。有后续 EXECUTE 发生顺移时，文件模式配对更新目标图与 HCP。撤回这次配对插入用 `{"op":"restore_execute_series_comparison","backup":"<应用回执中的绝对目录>"}`。编辑器预检返回 `editor_binding=selected_series_comparison` 时，应用传 `--save`，正常关闭后用 `ladder-network-execute-confirm` 确认。仍待 F7 更新的坐标可在重开编译后复核。预检及应用使用本页的 `ladder-network-plan` 和 `ladder-network-apply`。通过 `--buffer-receipt` 保留编辑器缓冲回执，再用 `ladder-network-editor-save` 持久保存。保存或 F7 后可重新读取原图元、比较及后接图元的实际连接。
+
+### 在已有网络中插入普通触点
+
+V4.12.0.3 Easy522 的 MAIN、普通 LD 和 LD FB 使用 `insert_series_contact`。在已有单行串联网中，以右侧原图元的 ID 和显示文本定位，可在线圈前、已有触点之间或首列插入。新首触点接左母线，原触点和线圈以原相对顺序右移。
+
+```json
+{"op":"insert_series_contact","network":1,"element_id":101,"expected":"M930","type":"rising_edge","operand":"M904"}
+```
+
+`type` 可使用 `normally_open`、`normally_closed`、`rising_edge` 或 `falling_edge`。在单列布局中，操作数是最多 13 个字符的设备名、变量名或单级结构成员。LD FB 的常开和常闭触点另支持 14 到 30 字符的双列布局。
+
+文件模式在工程关闭后预检和写入。编辑器模式先核对原位置并回读单格横线，再写入触点并核对整图。用 `--buffer-receipt` 取得缓冲回执，随后用 `ladder-network-editor-save` 显式保存。F7 回执会核对已观察的双列接点重分配。含 EXECUTE 的图使用文件模式。
+
+### 删除已有串联触点
+
+V4.12.0.3 Easy522 的 MAIN、普通 LD 和 LD FB 可按原网号、图元 ID 和旧显示文本删除一只常开、常闭、边沿或比较触点。回路须是从母线到普通线圈的单行串联，删除后须保留至少一个条件。删除首只触点时，下一只触点接回左母线。删除中间触点时，原前后图元重新相连。原线圈保留，右侧图元左移。
+
+```json
+{"op":"delete_series_contact","network":1,"element_id":101,"expected":"LD>= D614 K1000"}
+```
+
+两种模式均用 `ladder-network-plan` 和 `ladder-network-apply` 预检并应用。编辑器先核对选中图元，通过 `--buffer-receipt` 检查缓冲，再用 `ladder-network-editor-save` 显式保存。删除串联网中最后一个比较触点，若 F7 将移动后续 EXECUTE，预检列出 `network.compile_execute_relocation`。此布局的编辑器应用需显式传 `--save`。F7 返回 `compile_registration_pending` 时，正常关闭工程后用 `compile-run-confirm` 核对回缩原生图与 HCP。需恢复本次删除时，用原应用回执的原生备份预检 `{"op":"restore","backup":"<绝对路径>"}`。若图形已回缩，应用回执将验证配对恢复。删除一个网中最后一只高比较块时，文件直改与 AutoShop 保存一样保留原绘图行，`compile-run` 可以核对 F7 后已观察的后续网统一上移、连接编号和缓存回写。
+
+### 在并联合流后增删公共串联触点
+
+V4.12.0.3 Easy522 的 6.2 档案支持两只或三只并联触点合流后接普通线圈的网络。在线圈前插入一只单列常开或常闭触点时，用线圈的原始图元 ID 和显示文本定位。示例中的 `M908` 对合流后的所有支路生效。
+
+```json
+{"op":"insert_series_contact","network":1,"element_id":101,"expected":"M930","type":"normally_open","operand":"M908"}
+```
+
+删除时先读取公共触点的实际图元 ID 与显示文本。删除后全部支路重新直接驱动原线圈。
+
+```json
+{"op":"delete_series_contact","network":1,"element_id":101,"expected":"M908"}
+```
+
+通过 `ladder-network-plan` 核对 `network.series.parallel_branch_ids` 中的支路和 `following_id` 指向的线圈，再用 `ladder-network-apply` 和计划 SHA-256 应用。编辑器操作需要 `--save`。保存后回读核对整图及后续 EXECUTE 登记。F7 回执会核对已经观察的编译连接编号与行缓存变化。
+
+### 在单条并联支路内增删触点
+
+在 V4.12.0.3 Easy522 的普通 LD 或 LD FB 中，可在两路或三路并联的普通线圈网络里，选定一条只有一个触点的支路，串入单列常开或常闭触点。用该支路原触点的 ID 和显示文本定位。其他支路用横线维持原有条件。
+
+```json
+{"op":"insert_series_contact","network":1,"element_id":300,"expected":"M904","type":"normally_open","operand":"M912"}
+```
+
+删除时读取要移除的触点及其当前图元 ID。该支路的另一只触点保留。先保存成横线，在下次 F7 按原生规则缩回列宽。
+
+```json
+{"op":"delete_series_contact","network":1,"element_id":300,"expected":"M912"}
+```
+
+文件模式在工程关闭后使用 `ladder-network-plan` 和 `ladder-network-apply`。编辑器模式须传 `--save`。预检列出 `network.series.branch_inlets`，回读核对原支路、线圈、其他网络及后续 EXECUTE。F7 可能把其他支路的横线移到触点后面，一并核对实际导通关系。
 
 ### 置位和复位线圈
 

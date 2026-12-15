@@ -161,7 +161,13 @@ def read_snapshot(configuration, generated, axes, index, subindex, *, consumer=N
     return items
 
 
-def read(project, axis, pdo="6061:00", consumer=None):
+def pdo_address(pdo):
+    if not re.fullmatch(r"[0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,2}", pdo):
+        raise BridgeError("PDO must be a hexadecimal index:subindex, such as 6061:00.")
+    return tuple(int(value, 16) for value in pdo.split(":"))
+
+
+def _load_inputs(project, consumer, *, generated):
     hcp = regular_file(select_project(project))
     try:
         before = bounded_read(hcp)
@@ -170,10 +176,9 @@ def read(project, axis, pdo="6061:00", consumer=None):
                               code="ethercat_hcp_unavailable",
                               context=dict(stage="direct_hcp", path=str(hcp), os_error=str(exc))) from exc
     registered = registration(before).findall("file")
-    if not re.fullmatch(r"[0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,2}", pdo):
-        raise BridgeError("PDO must be a hexadecimal index:subindex, such as 6061:00.")
-    index, subindex = (int(value, 16) for value in pdo.split(":"))
-    files = {"EtherCat.dat": "36", "SYS_ETHERCAT.ecgvt": "52"}
+    files = {"EtherCat.dat": "36"}
+    if generated:
+        files["SYS_ETHERCAT.ecgvt"] = "52"
     if consumer is not None:
         if Path(consumer).suffix.lower() != ".ld":
             raise BridgeError("Select an exact registered LD file for the optional consumer query.")
@@ -191,11 +196,46 @@ def read(project, axis, pdo="6061:00", consumer=None):
         if hcp.parent not in path.parents:
             raise BridgeError("EtherCAT input resolves outside the project.")
         sources[name] = (path, bounded_read(path))
+    return hcp, before, sources
+
+
+def _verify_inputs(hcp, before, sources):
+    if bounded_read(hcp) != before or any(bounded_read(path) != raw for path, raw in sources.values()):
+        raise ConflictError("EtherCAT registration or source files changed during observation.")
+
+
+def read_axes(project, consumer=None):
+    """Report observed axis records and exact direct MC axis operands, without inferring station order."""
+    hcp, before, sources = _load_inputs(project, consumer, generated=False)
+    regions = _axis_regions(sources["EtherCat.dat"][1])
+    references = []
+    if consumer:
+        from tools.diagnostics.inspect_autoshop_ladder import inspect_program_bytes
+        graph = inspect_program_bytes(sources[consumer][1], read_only_archive_62=True)
+        for element in graph["elements"]:
+            block = element.get("block", {})
+            if element["kind_raw"] != 14 or not block.get("name", "").startswith("MC_"):
+                continue
+            for pin in block["pins"]:
+                if pin["name"] == "Axis" and pin["direction_code"] == 0:
+                    references.append(dict(network=element["network_marker_ordinal"], element_id=element["id"],
+                                           instruction=block["name"], operand=pin["actual"],
+                                           exact_name_match=pin["actual"] in regions))
+    _verify_inputs(hcp, before, sources)
+    return dict(status="axis_read", read_only=True, project=str(hcp), consumer=consumer,
+                axes=[dict(name=name, record_offset=start) for name, (start, _) in regions.items()],
+                mc_references=references, scope="observed_ethercat_axes_and_direct_ld_mc_inputs",
+                unverified=["station_binding", "mechanical_parameters", "indirect_references"],
+                hcp_sha256=sha256(before), files={name: sha256(raw) for name, (_, raw) in sources.items()})
+
+
+def read(project, axis, pdo="6061:00", consumer=None):
+    hcp, before, sources = _load_inputs(project, consumer, generated=True)
+    index, subindex = pdo_address(pdo)
     items = read_snapshot(sources["EtherCat.dat"][1], sources["SYS_ETHERCAT.ecgvt"][1],
                           axis, index, subindex,
                           consumer=(consumer, sources[consumer][1]) if consumer else None)
-    if bounded_read(hcp) != before or any(bounded_read(path) != raw for path, raw in sources.values()):
-        raise ConflictError("EtherCAT registration or source files changed during observation.")
+    _verify_inputs(hcp, before, sources)
     return dict(status="ethercat_pdo_read", read_only=True, project=str(hcp), pdo=f"{index:04X}:{subindex:02X}",
                 esi_status="not_checked",
                 consumer=consumer, axes=items, hcp_sha256=sha256(before),

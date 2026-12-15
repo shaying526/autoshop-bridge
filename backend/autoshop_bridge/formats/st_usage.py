@@ -88,6 +88,42 @@ def _argument_role(argument, index, end):
     return dict(access='unresolved', access_evidence='st_argument_direction_unresolved', **details)
 
 
+def _named_binding(values, start, stop):
+    if start + 1 < stop and IDENT.fullmatch(values[start]) and values[start + 1] in (':=', '=>'):
+        return values[start], values[start + 1]
+    return None, None
+
+
+def named_call_arguments(text):
+    """Index named arguments by the caller's 1-based source line and column."""
+    tokens = list(TOKEN.finditer(masked_source(text)))
+    values = [token.group() for token in tokens]
+    _, closes, commas, _, valid = _delimiters(values)
+    if not valid:
+        return {}
+    newlines = [-1, *(match.start() for match in re.finditer('\n', text))]
+
+    def coordinates(offset):
+        line = bisect_right(newlines, offset) - 1
+        return line + 1, offset - newlines[line]
+
+    calls = {}
+    for index, opening, _ in _chains(values, closes):
+        if opening not in closes or values[opening] != '(':
+            continue
+        boundaries = [opening, *commas.get(opening, ()), closes[opening]]
+        arguments = []
+        for left, stop in zip(boundaries, boundaries[1:]):
+            label, binding = _named_binding(values, left + 1, stop)
+            if label is None:
+                continue
+            line, column = coordinates(tokens[left + 1].start())
+            actual = text[tokens[left + 2].end():tokens[stop].start()].strip()
+            arguments.append(dict(name=label, binding=binding, actual=actual, line=line, column=column))
+        calls[coordinates(tokens[index].start())] = arguments
+    return calls
+
+
 def source_accesses(text):
     """Return lexical roles, leaving undecidable argument directions unresolved."""
     tokens = list(TOKEN.finditer(masked_source(text)))
@@ -100,9 +136,9 @@ def source_accesses(text):
         boundaries = [opening, *commas.get(opening, ()), closes[opening]]
         frames = []
         for left, stop in zip(boundaries, boundaries[1:]):
-            start, mode, parameter = left + 1, None, None
-            if start + 1 < stop and IDENT.fullmatch(values[start]) and values[start + 1] in (':=', '=>'):
-                parameter, mode = values[start:start + 2]
+            start = left + 1
+            parameter, mode = _named_binding(values, start, stop)
+            if parameter is not None:
                 start += 2
             value_operators = operators.get(opening, ())
             expression = bisect_right(value_operators, stop - 1) > bisect_right(value_operators, start - 1)

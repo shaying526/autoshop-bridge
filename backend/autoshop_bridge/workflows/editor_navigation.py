@@ -283,7 +283,7 @@ def goto_declaration(baseline, *, project, program, declaration, pid=None,
                             native_unchanged=True, buffer_unchanged=True)
 
             def capture():
-                return draft_snapshot(scope, adapter, target) if body_editor else _snapshot(adapter, target)
+                return draft_snapshot(scope, adapter, target) if body_editor else _snapshot(adapter, target, kind)
 
             phase = 'declaration_readback'
             before = capture()
@@ -307,6 +307,14 @@ def goto_declaration(baseline, *, project, program, declaration, pid=None,
 
             phase = 'selection_readback'
             after = capture()
+            if kind == 'gvt' and before['variables'] != after['variables'] and not before['modified']:
+                from autoshop_bridge.windows.table_session import gvt_metadata_growth
+                growth = gvt_metadata_growth(before['variables'], after['variables'])
+                if growth:
+                    # Scrolling may reveal previously blank row IDs and bit lengths.
+                    # All other fields and the document identity must still match.
+                    result['materialized_fields'] = growth
+                    before = dict(before, variables=after['variables'])
             assert_editor_snapshot(before, after, 'Editor changed during declaration navigation: {}.', draft=body_editor)
             adapter.assert_no_cell_edit()
             grid = adapter.variable_grid()

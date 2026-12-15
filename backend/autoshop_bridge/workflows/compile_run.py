@@ -1,5 +1,6 @@
 """Explicit AutoShop compile dispatch and separate native/visual evidence."""
 
+import json
 import re
 from contextlib import ExitStack
 from datetime import datetime, timedelta
@@ -10,9 +11,12 @@ from time import monotonic, sleep
 from autoshop_bridge import storage
 from autoshop_bridge.errors import BridgeError
 from autoshop_bridge.formats import compile_allocations
-from autoshop_bridge.formats.compile_locations import declaration_abort, needs_full_declaration_pane, source_locations
+from autoshop_bridge.formats.compile_locations import (
+    allocation_progress, declaration_abort, needs_full_declaration_pane, pane_errors, pane_warnings, source_locations,
+)
 from autoshop_bridge.formats.compile_panel import read_summary
-from autoshop_bridge.projects import inventory, registration_baseline, registration_evidence
+from autoshop_bridge.projects import inventory, litest_registration, registration_baseline, registration_evidence
+from autoshop_bridge.projects.offline_guard import exclusive_hcp
 from autoshop_bridge.windows.editor import WindowMessageError
 from autoshop_bridge.workflows.offline import _no_links, _outside
 from tools.diagnostics.inspect_autoshop_compile import CompileListChanged, CompileViewportError
@@ -272,17 +276,86 @@ def capture_tail(panel, path, *, tail_rows=8):
                 sha256=storage.sha256(''.join(page['sha256'] for page in pages).encode('ascii')))
 
 
-def map_diagnostic_locations(result, project, receipt, panel, output, capture, after, confirmed_run):
-    """Optional additional locations never change the independently verified outcome."""
-    from autoshop_bridge.windows.compile_font import CompileFont
-    from tools.diagnostics.inspect_autoshop_ladder import inspect_program_bytes
+def _pane_diagnostic_context(result, receipt, severity):
+    start = datetime.fromisoformat(result['dispatched_at']).astimezone().replace(tzinfo=None, microsecond=0)
+    finish = datetime.fromisoformat(result['completed_at'] or result['readback_at']).astimezone().replace(tzinfo=None)
+    registered = sorted({(row['file'], Path(row['file']).suffix.casefold() in ('.st', '.fc', '.fb'))
+                         for row in receipt['registration_rows'] if row['file']})
+    messages = sorted({item['message'] for item in result['diagnostics'] if item['severity'] == severity})
+    return start, finish, dict(footer_row=result['pane_summary']['footer_row_index'], registered=registered,
+                               messages=messages)
 
-    diagnostics = result['diagnostics']
-    candidates = _diagnostic_sources(project, receipt, diagnostics, result['artifacts'], confirmed_run)
-    expected = result['whole_project_error_count']
+
+def _compile_pane_errors(result, receipt, capture, font, *, locations=()):
+    start, finish, context = _pane_diagnostic_context(result, receipt, 'error')
+    ladder = tuple(item for item in locations if item['kind'] == 'ladder_element')
+    return pane_errors(capture, font, start, finish, expected_errors=result['whole_project_error_count'],
+                       ladder_locations=ladder, **context)
+
+
+def read_compile_warnings(result, project, receipt, panel, output, tail, after):
+    from autoshop_bridge.windows.compile_font import CompileFont
+    from tools.diagnostics.inspect_autoshop_ladder import inspect_bytes, inspect_program_bytes
+
+    capture = result.get('diagnostic_location_pane', tail)
+    if min(page['start'] for page in capture['pages']) > 0:
+        capture = capture_tail(panel, output / 'warnings-pane.png', tail_rows=tail['row_count'])
+    if read_summary(capture) != read_summary(tail):
+        raise CompilePaneChanged('The compile footer changed during warning capture.')
+    hashes = receipt['native_hashes']
+    diagrams = {}
+
+    def ladder_coil(relative, row, column):
+        suffix = Path(relative).suffix.casefold()
+        if suffix not in ('.fb', '.ld') or relative not in hashes:
+            return None
+        if relative not in diagrams:
+            path = project / relative
+            _no_links(path)
+            raw = storage.assert_hash(path, hashes[relative])
+            try:
+                diagram = (inspect_bytes(raw, allow_archive_62=True) if suffix == '.fb'
+                           else inspect_program_bytes(raw, read_only_archive_62=True))
+            except BridgeError:
+                diagrams[relative] = {}
+            else:
+                diagrams[relative] = {node['id']: node for node in diagram['elements']
+                                      if node['kind_raw'] == 6 and node['network_marker_ordinal'] and node['text']}
+        node = diagrams[relative].get(row * 100 + column)
+        if node is None or (node['row_raw'], node['column_raw']) != (row, column):
+            return None
+        return dict(kind='ladder_element', program=Path(relative).stem, native_file=relative,
+                    native_sha256=hashes[relative], network=node['network_marker_ordinal'], element_id=node['id'],
+                    operand=node['text'], grid_row_raw=row, grid_column_raw=column)
+
+    start, finish, context = _pane_diagnostic_context(result, receipt, 'warning')
+    with CompileFont() as font:
+        warnings, count = pane_warnings(capture, font, start, finish, ladder_coil=ladder_coil, **context)
+    check = capture_tail(panel, output / 'warnings-footer-proof.png')
+    if check['sha256'] != tail['sha256'] or read_artifacts(project, compiling=True) != after:
+        raise CompilePaneChanged('The pane or native artifacts changed during warning readback.')
+    for relative in diagrams:
+        storage.assert_hash(project / relative, hashes[relative])
+    unmatched = set(context['messages']) - {warning['message'] for warning in warnings}
+    if unmatched:
+        result['unmatched_native_warning_messages'] = sorted(unmatched)
+        count = None
+    result.update(compile_warning_pane=capture, compile_pane_warnings=warnings,
+                  whole_project_warning_count=count,
+                  compile_pane_warning_text_complete=count is not None and len(warnings) == count)
+    if count is not None:
+        result['warning_count_evidence'] = 'fresh_complete_autoshop_compile_pane_warning_rows'
+
+
+def _ladder_error_resolver(project, receipt):
+    from tools.diagnostics.inspect_autoshop_ladder import inspect_bytes, inspect_program_bytes
+
     hashes = receipt['native_hashes']
     ladder_files = tuple(row['file'] for row in receipt['registration_rows']
-                         if row['file'] in hashes and Path(row['file']).suffix.lower() == '.ld')
+                         if row['file'] in hashes and (
+                             Path(row['file']).suffix.lower() == '.ld'
+                             or (Path(row['file']).suffix.lower() == '.fb'
+                                 and row.get('file_type') == '45' and row.get('program_type') == '7')))
     diagrams = {}
 
     def ladder_element(relative, row, column):
@@ -291,18 +364,47 @@ def map_diagnostic_locations(result, project, receipt, panel, output, capture, a
             _no_links(path)
             raw = storage.assert_hash(path, hashes[relative])
             try:
-                diagrams[relative] = inspect_program_bytes(raw, read_only_archive_62=True)['elements']
+                diagram = (inspect_bytes(raw, allow_archive_62=True) if path.suffix.lower() == '.fb'
+                           else inspect_program_bytes(raw, read_only_archive_62=True))
+                diagrams[relative] = diagram['elements']
             except BridgeError:
                 diagrams[relative] = []
         hits = [item for item in diagrams[relative] if (item['row_raw'], item['column_raw']) == (row, column)]
         if len(hits) != 1:
             return None
         node = hits[0]
-        if node['kind_raw'] not in (0, 1, 6) or not node['network_marker_ordinal'] or not node['text']:
+        if not node['network_marker_ordinal'] or not node['text']:
             return None
-        return dict(kind='ladder_element', program=path.stem, native_file=relative,
-                    native_sha256=hashes[relative], network=node['network_marker_ordinal'],
-                    element_id=node['id'], operand=node['text'], grid_row_raw=row, grid_column_raw=column)
+        location = dict(kind='ladder_element', program=path.stem, native_file=relative,
+                        native_sha256=hashes[relative], network=node['network_marker_ordinal'],
+                        element_id=node['id'], grid_row_raw=row, grid_column_raw=column)
+        if node['kind_raw'] in (0, 1, 6):
+            return dict(location, operand=node['text'])
+        # CALL_FB diagnostics all point at the block's origin, including
+        # errors on the second and later pins. Match actuals, never EN/ENO.
+        block = node.get('block') or {}
+        if node['kind_raw'] != 15 or not block.get('instance_name') or not node['text'].startswith('CALL_FB '):
+            return None
+        pins = block['pins']
+        operands = [pin['actual'] for pin in pins]
+        if node['text'] != ' '.join(['CALL_FB', block['name'], block['instance_name'], *operands]):
+            return None
+        return tuple(dict(location, operand=pin['actual'], block_name=block['name'],
+                          instance_name=block['instance_name'], pin_index=index,
+                          pin_name=pin['name'], pin_direction_code=pin['direction_code'])
+                     for index, pin in enumerate(pins) if pin['actual'] and pin['name'])
+
+    return ladder_files, ladder_element
+
+
+def map_diagnostic_locations(result, project, receipt, panel, output, capture, after, confirmed_run):
+    """Optional additional locations never change the independently verified outcome."""
+    from autoshop_bridge.windows.compile_font import CompileFont
+
+    diagnostics = result['diagnostics']
+    candidates = _diagnostic_sources(project, receipt, diagnostics, result['artifacts'], confirmed_run)
+    expected = result['whole_project_error_count']
+    ladder_files, ladder_element = _ladder_error_resolver(project, receipt)
 
     def match(evidence, font):
         return source_locations(evidence, candidates, font, expected_errors=expected,
@@ -310,7 +412,8 @@ def map_diagnostic_locations(result, project, receipt, panel, output, capture, a
 
     with CompileFont() as font:
         mapped = match(capture, font)
-        if len(mapped) < expected:
+        errors, complete = _compile_pane_errors(result, receipt, capture, font, locations=mapped.values())
+        if len(mapped) < expected or not complete:
             # Some diagram and project diagnostics precede the per-unit
             # status rows and do not have a corresponding .rst file.
             extra_rows = min(128, capture['row_count'])
@@ -323,6 +426,7 @@ def map_diagnostic_locations(result, project, receipt, panel, output, capture, a
                     raise CompilePaneChanged('The pane or the native diagnostics changed during source location capture.')
                 result['diagnostic_location_pane'] = extended
                 mapped = match(extended, font)
+                errors, complete = _compile_pane_errors(result, receipt, extended, font, locations=mapped.values())
     for relative, digest in {(item['native_file'], item['native_sha256']) for item in mapped.values()}:
         storage.assert_hash(project / relative, digest)
     locations = []
@@ -339,6 +443,7 @@ def map_diagnostic_locations(result, project, receipt, panel, output, capture, a
             locations.append(dict(item, native_diagnostic_indices=[selector]))
     result['diagnostic_source_locations'] = sorted(locations, key=lambda item: item['pane_row_index'])
     result['verified_source_location_count'] = len(mapped)
+    result.update(compile_pane_errors=errors, compile_pane_error_text_complete=complete)
 
 
 def complete_declaration_pane(panel, output, label, tail):
@@ -401,7 +506,8 @@ def confirm_compile_result(result, summary, unresolved_deltas):
                       outcome_evidence='fresh_stable_autoshop_compile_footer')
 
 
-def verified_ladder_order_changes(project, rows, deltas, backups, *, allow_compiler_connections=False):
+def verified_ladder_order_changes(project, rows, deltas, backups, *, allow_compiler_connections=False,
+                                  failed_easy522=False):
     """Resolve byte changes using the actual backup and readback digests for this compile."""
     from autoshop_bridge.formats.ladder_network import compile_connection_changes, same_archive_records
 
@@ -425,6 +531,14 @@ def verified_ladder_order_changes(project, rows, deltas, backups, *, allow_compi
                 before, after, function_block=diagrams[relative] == '7', allow_active_row_rebuild=True,
                 allow_fb_archive_upgrade=True)
                 if not equivalent and allow_compiler_connections and diagrams[relative] in ('0', '1', '7') else None)
+            if not equivalent and failed_easy522 and diagrams[relative] in ('0', '7'):
+                # A failed Easy522 F7 can renumber MAIN and LD FB connections.
+                # Never admit row rebuilds, upgrades or compaction on this path.
+                connection_changes = compile_connection_changes(before, after, function_block=diagrams[relative] == '7')
+                if connection_changes and (set(connection_changes) != {'connections', 'added_active_rows'}
+                                           or connection_changes['added_active_rows']
+                                           or not connection_changes['connections']):
+                    connection_changes = None
         except BridgeError:
             continue
         if equivalent:
@@ -434,6 +548,15 @@ def verified_ladder_order_changes(project, rows, deltas, backups, *, allow_compi
             evidence = ('same_ladder_archive_except_compiler_ld_fb_archive_upgrade_and_connection_numbering'
                         if connection_changes.get('inner_archive_upgrade') else
                         'same_ladder_archive_except_compiler_connection_numbering_and_active_rows')
+            if failed_easy522:
+                evidence = 'same_ladder_archive_except_connection_numbering_on_failed_compile'
+            compaction = connection_changes.get('compiler_network_compaction')
+            if compaction:
+                evidence = ('same_ladder_archive_except_compiler_serial_row_compaction_and_connection_numbering'
+                            if compaction['row_span_after'] == 3 else
+                            'same_ladder_archive_except_compiler_parallel_row_compaction_and_connection_numbering')
+            if connection_changes.get('compiler_parallel_leg_normalization'):
+                evidence = 'same_ladder_archive_except_compiler_parallel_wire_layout_and_connection_numbering'
             verified[relative] = dict(hashes, backup=str(backups[relative]), **connection_changes,
                                       evidence=evidence)
     return verified
@@ -453,12 +576,145 @@ def _source_pair(project, relative, hashes, backup):
     return values
 
 
+def _paired_compactions(hcp, raw, deltas, backups):
+    from autoshop_bridge.formats import ladder_network as ladder
+
+    if not deltas or not _easy522_allocator(raw):
+        return None
+    parents = {}
+    for row in inventory.registration(raw).findall('file'):
+        name = (row.findtext('FileName') or '').replace('\\', '/')
+        identity = (row.findtext('FileType'), row.findtext('ProgType'), Path(name).suffix.casefold())
+        if name in deltas and identity in (('1', '1', '.ld'), ('45', '7', '.fb')):
+            if name in parents:
+                return None
+            parents[name] = row
+    if parents.keys() != deltas.keys() or not deltas.keys() <= backups.keys():
+        return None
+
+    predicted = raw
+    proofs = {}
+    for name, hashes in deltas.items():
+        if not all(hashes.values()):
+            return None
+        role = parents[name].findtext('ProgType')
+        fb = role == '7'
+        before, after = _source_pair(hcp.parent, name, hashes, backups[name])
+        proof = ladder.compile_connection_changes(before, after, function_block=fb, allow_active_row_rebuild=True,
+                                                  allow_execute_relocation=True)
+        if not proof or 'compiler_network_compaction' not in proof:
+            return None
+        previous = ladder.execute_locations(ladder.execute_insert_document(before, fb=fb))
+        current = ladder.execute_locations(ladder.execute_insert_document(after, fb=fb))
+        if previous == current or previous.keys() != current.keys():
+            return None
+        parent_id = parents[name].get('id')
+        predicted = litest_registration.relocate_execute_rows(predicted, parent_id, previous, current, program_type=role)
+        proofs[name] = dict(hashes=hashes, proof=proof, parent_id=parent_id, moved=[
+            dict(reference=ref, before=list(previous[ref]), after=list(current[ref]))
+            for ref in sorted(previous) if previous[ref] != current[ref]])
+    return predicted, proofs
+
+
+def confirm(result_file, expect_result_sha256):
+    """Confirm an earlier observed compile using the now-closed project's direct HCP."""
+    _no_links(result_file)
+    report = storage.regular_file(result_file).resolve()
+    try:
+        result = json.loads(storage.assert_hash(report, expect_result_sha256))
+    except (UnicodeError, ValueError) as exc:
+        raise BridgeError('Invalid pending compile result JSON.') from exc
+    if (not isinstance(result, dict) or result.get('status') != 'compile_registration_pending'
+            or result.get('report') != str(report) or not isinstance(result.get('project'), str)):
+        raise BridgeError('Expected the original pending compile result.')
+    project = Path(result['project'])
+    if not project.is_absolute():
+        raise BridgeError('Pending compile result requires an absolute project path.')
+    _no_links(project)
+    hcp = inventory.select_project(project)
+    _outside(report, hcp.parent)
+    pending = result.get('execute_registration_confirmation')
+    if (not isinstance(pending, dict)
+            or set(pending) != {'diagrams', 'backups', 'original_hcp_sha256', 'expected_hcp_sha256',
+                                'registered_file_states', 'native_hashes', 'folder_sha256'}
+            or not isinstance(pending['diagrams'], dict) or not pending['diagrams']
+            or not isinstance(pending['backups'], dict) or set(pending['backups']) != {hcp.name, *pending['diagrams']}
+            or not all(isinstance(path, str) for path in pending['backups'].values())
+            or not all(isinstance(proof, dict) and isinstance(proof.get('hashes'), dict)
+                       and set(proof['hashes']) == {'before', 'after'} for proof in pending['diagrams'].values())
+            or not isinstance(result.get('pane_summary'), dict)
+            or result.get('whole_project_error_count') != 0
+            or result['pane_summary'].get('whole_project_error_count') != 0
+            or result['pane_summary'].get('completed_at') != result.get('completed_at')
+            or not isinstance(result.get('completed_at'), str)
+            or not isinstance(result.get('diagnostics'), list)
+            or not all(isinstance(item, dict) and item.get('severity') != 'error' for item in result['diagnostics'])):
+        raise BridgeError('Invalid pending compilation registration evidence.')
+
+    def backup_path(name):
+        path = _outside(pending['backups'][name], hcp.parent)
+        if not path.is_relative_to(report.parent/'backups'):
+            raise BridgeError('Compile backup is outside the original evidence directory.')
+        return path
+
+    backups = {name: backup_path(name) for name in pending['diagrams']}
+    original_file = backup_path(hcp.name)/'original.native'
+    _no_links(original_file)
+    baseline = storage.assert_hash(storage.regular_file(original_file), pending['original_hcp_sha256'])
+    with storage.target_lock(hcp), exclusive_hcp(hcp) as actual:
+        if inventory.select_project(hcp.parent) != hcp:
+            raise BridgeError('The project directory no longer has the same unique HCP.')
+        rows = registration_evidence._rows(baseline, hcp.parent)
+
+        def verify_files():
+            if (registration_evidence._registered_file_states(hcp.parent, rows) != pending['registered_file_states']
+                    or registration_evidence._native_hashes(hcp.parent, rows) != pending['native_hashes']):
+                raise BridgeError('Project files changed after the observed compile.')
+            if pending['folder_sha256'] is not None:
+                storage.assert_hash(hcp.with_name('folder.txt'), pending['folder_sha256'])
+
+        verify_files()
+        deltas = {name: entry['hashes'] for name, entry in pending['diagrams'].items()}
+        replay = _paired_compactions(hcp, baseline, deltas, backups)
+        if replay is None or replay[1] != pending['diagrams'] or storage.sha256(replay[0]) != pending['expected_hcp_sha256']:
+            raise BridgeError('The compacted diagram differs from the observed compile evidence.')
+        matched, incidental = litest_registration.compare_saved_registration(
+            inventory.registration(actual), inventory.registration(replay[0]))
+        if not matched:
+            raise BridgeError('The closed HCP does not match the expected EXECUTE relocation.')
+        verify_files()
+    confirm_compile_result(result, result['pane_summary'], {})
+    result.update(phase='complete', read_only=True, registration_verified=True,
+                  registration=dict(sha256=storage.sha256(actual), incidental_changes=incidental))
+    return result
+
+
 def _fresh_artifact(name, before, after, confirmed_run):
     artifact = after.get(name)
     if (artifact is None or artifact.get('read_error') or artifact == before.get(name)
             or not confirmed_run[0] <= artifact['modified_ns'] < confirmed_run[1]):
         return None
     return artifact
+
+
+def _late_address_list_window(before, after, confirmed_run, observed_ns):
+    """Corroborate a changed address list finalized just after a successful footer second."""
+    address_list = after.get(compile_allocations.ADDRESS_LIST, {})
+    modified = address_list.get('modified_ns')
+    if (address_list.get('read_error') or not address_list.get('data') or not address_list.get('sha256')
+            or address_list['sha256'] == before.get(compile_allocations.ADDRESS_LIST, {}).get('sha256')
+            or modified is None or not confirmed_run[1] <= modified <= observed_ns):
+        return confirmed_run
+    program = _fresh_artifact('Output.prg', before, after, confirmed_run)
+    user = _fresh_artifact('userprog.prg', before, after, confirmed_run)
+    variables = _fresh_artifact(compile_allocations.VARIABLE_INFO, before, after, confirmed_run)
+    if not (program and user and variables and user.get('variable_generation_id')
+            and user['variable_generation_id'] == variables.get('variable_generation_id')):
+        return confirmed_run
+    program_written = max(program['modified_ns'], user['modified_ns'])
+    if modified - program_written > 1_000_000_000:
+        return confirmed_run
+    return confirmed_run[0], modified + 1
 
 
 def _easy522_allocator(hcp_raw):
@@ -591,24 +847,38 @@ def verified_fci_allocations(project, rows, deltas, backups, before, after, conf
     return {name: dict(hashes, backup=str(backups[name]), changes=changes, address_list_sha256=artifact['sha256'],
                        evidence=proof)}
 
-def confirm_declaration_abort(result, project, receipt, capture, previous, source_deltas):
-    from autoshop_bridge.formats.tables import parse
+def _declaration_sources(project, receipt):
+    from autoshop_bridge.formats import fb, fc, instances, tables
+
+    roles = {'.fbi': ('47', '3'), '.stru': ('31', '3'), '.fb': ('81', '7'), '.fc': ('82', '8')}
+    registered = {row['file']: (row.get('file_type'), row.get('program_type'))
+                  for row in receipt.get('registration_rows', ())}
+    declarations = {}
+    for relative, digest in receipt['native_hashes'].items():
+        path = project / relative
+        suffix = path.suffix.casefold()
+        if suffix != '.gvt' and (suffix not in roles or registered.get(relative) != roles[suffix]):
+            continue
+        _no_links(path)
+        raw = storage.assert_hash(path, digest)
+        try:
+            if suffix == '.fbi':
+                rows = instances.parse(raw)['instances']
+            elif suffix in ('.fb', '.fc'):
+                rows = (fb if suffix == '.fb' else fc).parse(raw).variables
+            else:
+                rows = tables.parse(raw, suffix[1:]).rows
+        except BridgeError:
+            continue
+        declarations[relative] = (digest, rows)
+    return declarations
+
+
+def confirm_declaration_abort(result, project, receipt, capture, previous, source_deltas, *, main_backups=None):
     from autoshop_bridge.windows.compile_font import CompileFont
 
     def load_tables():
-        declarations = {}
-        for relative, digest in receipt['native_hashes'].items():
-            path = project / relative
-            if path.suffix.casefold() != '.gvt':
-                continue
-            _no_links(path)
-            raw = storage.assert_hash(path, digest)
-            try:
-                table = parse(raw, 'gvt')
-            except BridgeError:
-                continue
-            declarations[relative] = (digest, [(row.name, row.type_text, row.type_code) for row in table.rows])
-        return declarations
+        return _declaration_sources(project, receipt)
 
     with CompileFont() as font:
         observation = declaration_abort(capture, font, load_tables if not source_deltas else None)
@@ -627,6 +897,17 @@ def confirm_declaration_abort(result, project, receipt, capture, previous, sourc
         return False
     result.update(pane_summary=summary, completed_at=None, failed_phase=summary['phase'],
                   whole_project_error_count=summary['whole_project_error_count'])
+    if source_deltas and main_backups is not None:
+        verified = _verified_allocation_abort_main_changes(project, receipt['registration_rows'], source_deltas, main_backups)
+        if verified:
+            result['verified_ladder_order_changes'] = verified
+            source_deltas = {name: change for name, change in source_deltas.items() if name not in verified}
+        if verified and not source_deltas:
+            with CompileFont() as font:
+                observation = declaration_abort(capture, font, load_tables)
+            if observation is None or observation[0] != summary:
+                raise BridgeError('The allocation failure pane changed during diagnostic verification.')
+            locations = observation[1]
     if source_deltas:
         result.update(status='compile_result_uncertain', error='The compiled source baseline changed during readback.')
         return True
@@ -637,7 +918,23 @@ def confirm_declaration_abort(result, project, receipt, capture, previous, sourc
         result['diagnostics'].append(dict(source='compile_pane', severity='error', message=location['pane_message'],
                                           registered_object=location['native_file'], location_scope='declaration',
                                           source_location=location))
+    if 'registration_rows' in receipt:
+        with CompileFont() as font:
+            errors, complete = _compile_pane_errors(result, receipt, capture, font)
+        result.update(compile_pane_errors=errors, compile_pane_error_text_complete=complete)
     return True
+
+
+def _verified_allocation_abort_main_changes(project, rows, deltas, backups):
+    mains = {'/'.join(inventory.member_path(row['file'])) for row in rows
+             if row['file'] and row['file_type'] == '1' and row['program_type'] == '0'
+             and Path(row['file']).suffix.casefold() == '.ld'}
+    if len(mains) != 1 or not set(deltas) <= mains:
+        return {}
+    verified = verified_ladder_order_changes(project, rows, deltas, backups, allow_compiler_connections=True)
+    return {name: change for name, change in verified.items()
+            if not change.get('added_active_rows') and not change.get('removed_active_rows')
+            and not change.get('connection_cursor')}
 
 
 def require_visible_compile_window(driver):
@@ -687,14 +984,25 @@ def wait_for_window(driver, deadline):
         sleep(min(0.15, max(0, deadline - monotonic())))
 
 
-def observe_compile_output(driver, panel, project, output, before_state, preimage, deadline):
+def _allocation_progress(capture):
+    if capture['row_count'] != 3:
+        return None
+    from autoshop_bridge.windows.compile_font import CompileFont
+
+    with CompileFont() as font:
+        return allocation_progress(capture, font)
+
+
+def observe_compile_output(driver, panel, project, output, before_state, preimage, deadline, *, wait_on_allocation=False):
     """The command can acknowledge before even starting the compile worker."""
     last_changed = None
+    stable = None
     transient = None
     transient_reads = 0
     list_rebindings = 0
     previous_images = {page['sha256'] for page in preimage['pages']}
     while monotonic() < deadline:
+        stable = None
         with TemporaryDirectory(prefix='pane-', dir=output) as staging:
             wait_for_window(driver, deadline)
             try:
@@ -724,20 +1032,27 @@ def observe_compile_output(driver, panel, project, output, before_state, preimag
                 if capture['row_count'] and capture['sha256'] != preimage['sha256'] and images - previous_images:
                     current = (capture['sha256'], after)
                     if current == last_changed:
-                        for page in capture['pages']:
-                            source = Path(page['path'])
-                            target = output / source.name
-                            source.rename(target)
-                            page['path'] = str(target)
-                        if transient_reads:
-                            capture.update(transient_reads=transient_reads, last_transient_error=transient)
-                        if list_rebindings:
-                            capture['list_rebindings'] = list_rebindings
-                        return state, capture, after
+                        progress = _allocation_progress(capture) if wait_on_allocation else None
+                        saved = [Path(page['path']).read_bytes() for page in capture['pages']]
+                        stable = state, capture, after, saved
+                        if progress is None:
+                            break
+                        capture['allocation_progress'] = progress
                     last_changed = current
                 else:
                     last_changed = None
         sleep(min(1.5, max(0, deadline - monotonic())))
+    if stable is not None:
+        state, capture, after, saved = stable
+        for page, data in zip(capture['pages'], saved):
+            target = output / Path(page['path']).name
+            storage.write_new(target, data)
+            page['path'] = str(target)
+        if transient_reads:
+            capture.update(transient_reads=transient_reads, last_transient_error=transient)
+        if list_rebindings:
+            capture['list_rebindings'] = list_rebindings
+        return state, capture, after
     message = 'No stable changed compile output was observed within the deadline.'
     if transient:
         message += ' Last transient readback error: ' + transient
@@ -869,7 +1184,9 @@ def run(project, pid, registration_file, output, timeout=60, experimental=False,
                 raise BridgeError('Compile command acknowledgement failed: ' + str(c.WinError(c.get_last_error())))
             result.update(command_returned=True, observed_command_return_at=storage.utc_now(), phase='waiting_for_output')
             after_state, postimage, after = observe_compile_output(driver, panel, hcp.parent, output,
-                                                                   before_state, preimage, deadline)
+                                                                   before_state, preimage, deadline,
+                                                                   wait_on_allocation=recognized_version)
+            artifacts_observed_at = storage.utc_now()
             result.update(phase='readback', panes=[preimage, postimage], pane_changed=True)
             current = registration_evidence._native_hashes(hcp.parent, receipt['registration_rows'])
             deltas = {n:dict(before=source_hashes.get(n), after=current.get(n))
@@ -912,25 +1229,42 @@ def run(project, pid, registration_file, output, timeout=60, experimental=False,
                           readback_at=readback_at, source_file_deltas=deltas,
                           registered_non_source_deltas=registered_deltas, artifacts=changes,
                           diagnostics=diagnostics, raw_complete_project_log_available=False)
+            progress = postimage.pop('allocation_progress', None)
+            if progress is not None:
+                started, allocation = (datetime.fromisoformat(progress[key]).astimezone()
+                                       for key in ('started_at_local', 'phase_started_at_local'))
+                dispatch_second = datetime.fromisoformat(dispatched_at).replace(microsecond=0)
+                if dispatch_second <= started <= allocation <= datetime.fromisoformat(readback_at):
+                    result['last_observed_compile_phase'] = dict(progress, wait_limit_seconds=timeout)
             if summary is not None:
                 unresolved = {**deltas, **{name: delta for name, delta in registered_deltas.items()
                                           if name != 'CrossTable.crs'}}
+                paired = None
                 if deltas or compile_allocations.VARIABLE_ID in registered_deltas:
                     try:
                         backups = {**evidence.backups, **extra_backups}
-                        easy522 = summary['whole_project_error_count'] == 0 and _easy522_allocator(scope.raw)
+                        is_easy522 = _easy522_allocator(scope.raw)
+                        easy522 = summary['whole_project_error_count'] == 0 and is_easy522
+                        observed_ns = int(datetime.fromisoformat(artifacts_observed_at).timestamp() * 1_000_000_000)
+                        address_window = (_late_address_list_window(before, after, confirmed_run, observed_ns)
+                                          if easy522 else confirmed_run)
                         rows = receipt['registration_rows']
-                        order_changes = verified_ladder_order_changes(hcp.parent, rows, deltas, backups,
-                                                                       allow_compiler_connections=easy522)
+                        order_changes = verified_ladder_order_changes(
+                            hcp.parent, rows, deltas, backups, allow_compiler_connections=easy522,
+                            failed_easy522=is_easy522 and summary['whole_project_error_count'] > 0)
                         allocations = {kind: verified_allocations(hcp.parent, rows, deltas, backups, before, after,
-                                                                 confirmed_run, kind=kind, source_hashes=source_hashes)
+                                                                 address_window, kind=kind, source_hashes=source_hashes)
                                        for kind in ('gvt', 'fbi')} if easy522 else {}
                         if easy522:
                             allocations['fci'] = verified_fci_allocations(hcp.parent, rows, deltas, backups, before, after,
-                                                                           confirmed_run)
+                                                                           address_window)
                         metadata = (verified_variable_id(hcp.parent, rows, registered_deltas, backups,
                                                          before, after, confirmed_run) if easy522 else {})
-                        if order_changes or any(allocations.values()) or metadata:
+                        verified = set(order_changes).union(metadata, *allocations.values())
+                        outstanding = {name: delta for name, delta in unresolved.items() if name not in verified}
+                        if easy522 and not any(item['severity'] == 'error' for item in diagnostics):
+                            paired = _paired_compactions(hcp, scope.raw, outstanding, backups)
+                        if order_changes or any(allocations.values()) or metadata or paired:
                             if (registration_evidence._native_hashes(hcp.parent, receipt['registration_rows']) != current
                                     or registration_evidence._registered_file_states(hcp.parent, receipt['registration_rows'])
                                     != new_states or ((any(allocations.values()) or metadata)
@@ -939,16 +1273,36 @@ def run(project, pid, registration_file, output, timeout=60, experimental=False,
                             driver.verify_responsive(after_state)
                     except (BridgeError, OSError) as exc:
                         result['source_comparison_error'] = str(exc)
+                        paired = None
                     else:
                         result['verified_ladder_order_changes'] = order_changes
                         for kind, proven in allocations.items():
                             if proven:
                                 result['verified_' + kind + '_allocation_changes'] = proven
+                        if address_window != confirmed_run and any(allocations.values()):
+                            result['late_address_list_evidence'] = dict(
+                                footer_second_end_ns=confirmed_run[1],
+                                sha256=after[compile_allocations.ADDRESS_LIST]['sha256'],
+                                modified_ns=after[compile_allocations.ADDRESS_LIST]['modified_ns'],
+                                program_modified_ns={name: after[name]['modified_ns'] for name in ('Output.prg', 'userprog.prg')},
+                                variable_generation_id=after['userprog.prg']['variable_generation_id'],
+                            )
                         if metadata:
                             result['verified_registered_compile_metadata'] = metadata
-                        verified = set(order_changes).union(metadata, *allocations.values())
-                        unresolved = {name: delta for name, delta in unresolved.items() if name not in verified}
-                confirm_compile_result(result, summary, unresolved)
+                        unresolved = outstanding
+                if paired is None:
+                    confirm_compile_result(result, summary, unresolved)
+                else:
+                    predicted, proofs = paired
+                    relevant_backups = {name: str(backups[name]) for name in (*proofs, hcp.name)}
+                    result.update(status='compile_registration_pending', phase='closed_registration_required',
+                                  pane_summary=summary, completed_at=summary['completed_at'],
+                                  whole_project_error_count=summary['whole_project_error_count'],
+                                  execute_registration_confirmation=dict(diagrams=proofs, backups=relevant_backups,
+                                      original_hcp_sha256=storage.sha256(scope.raw),
+                                      expected_hcp_sha256=storage.sha256(predicted), registered_file_states=new_states,
+                                      native_hashes=current,
+                                      folder_sha256=after_folder_hash if folder_digest is not None else None))
                 if result['status'] == 'compile_failed':
                     try:
                         diagnostic_basis = dict(compile_basis, native_hashes=current)
@@ -956,6 +1310,12 @@ def run(project, pid, registration_file, output, timeout=60, experimental=False,
                                                  postimage, after, confirmed_run)
                     except (BridgeError, OSError, ValueError) as exc:
                         result['source_location_error'] = str(exc)
+                if result['status'] in ('compile_succeeded', 'compile_failed', 'compile_registration_pending'):
+                    try:
+                        read_compile_warnings(result, hcp.parent, dict(compile_basis, native_hashes=current),
+                                              panel, output, postimage, after)
+                    except (BridgeError, OSError, ValueError) as exc:
+                        result['warning_evidence_error'] = str(exc)
             else:
                 declaration_failed = False
                 if recognized_version:
@@ -966,8 +1326,9 @@ def run(project, pid, registration_file, output, timeout=60, experimental=False,
                                 raise CompileArtifactsChanged('The native artifacts changed during declaration capture.')
                             driver.verify_responsive(after_state)
                             result['diagnostic_location_pane'] = declaration_pane
+                        main_backups = {**evidence.backups, **extra_backups} if deltas and _easy522_allocator(scope.raw) else None
                         declaration_failed = confirm_declaration_abort(result, hcp.parent, compile_basis, declaration_pane,
-                                                                        declaration_preimage, deltas)
+                                                                        declaration_preimage, deltas, main_backups=main_backups)
                     except (BridgeError, OSError, ValueError) as exc:
                         result['source_location_error'] = str(exc)
                 if not declaration_failed and not deltas and any(item['severity']=='error' for item in diagnostics):
@@ -975,5 +1336,17 @@ def run(project, pid, registration_file, output, timeout=60, experimental=False,
                                   outcome_evidence='new_or_changed_native_st_diagnostic_and_changed_compile_pane')
         except (OSError, BridgeError, ValueError) as exc:
             result.update(status='compile_result_uncertain', error=str(exc))
+        if result.get('status') == 'compile_result_uncertain':
+            changes = result.get('unverified_compile_file_deltas') or {}
+            result['follow_up'] = dict(
+                accepted=False, automatic_retry=False, review_files=sorted(changes),
+                next_action=('review_changed_files_and_renew_registration' if changes else 'review_compile_evidence'),
+                instruction='Retain this result. Review changes and any unsaved buffers before an authorized '
+                            'reopen. Use a fresh registration and a new evidence directory for the next run.')
+        elif result.get('status') in ('compile_failed', 'compile_native_error_observed'):
+            result['follow_up'] = dict(accepted=False, automatic_retry=False,
+                                       next_action='review_diagnostic_source_locations',
+                                       instruction='Verify locations against the current source before editing. '
+                                                   'Compile again after the reviewed corrections.')
         storage.write_json_new(output/'result.json', result)
     return result

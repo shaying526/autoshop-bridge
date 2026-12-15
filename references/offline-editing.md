@@ -1,5 +1,27 @@
 # 关闭工程后的离线编辑
 
+## 中文 FB 和批量接口
+
+V4.12 6.2 的 offline-fb-plan 与 offline-fb-create 可用中文名称，例如 FB_力控轴。新名称默认英文，按用户要求使用中文。子程序可指定数字后缀，例如 002 生成 SBR_002，最终标识符仍需合法。offline-st-plan 的实际名称见 actual_name。初建空白 FB 的元数据行不等同于用户正文。离线写入前请关闭整个目标工程，只关闭程序标签不足以释放 HCP。
+
+LiteST FB 的 variable_operations 支持同批添加 IN、OUT、VAR，add 至少填写 op、name、category、data_type。省略 initial_value 时按类型补值，省略 comment 补空串。显式 null 仍按原规则校验。示例批量规模为 21 入、8 出和 7 个局部变量。初值依类型填写，不能对所有类型统一填 null。数量扩展不适用于删除、编辑器和其他表。
+
+
+## 多文件正文补丁
+
+同一份 `offline-check` 和 `offline-build` 的清单中，ST、LiteST FB 或 FC 各自可指定 `source_patch`。沿用 `source-patch` 的 schema 1 唯一片段、schema 2 原始坐标与旧值或 schema 3 批量注释。下例中的摘要需换成各自导出正文的 SHA-256，行列从 1 起，结束位置不含在替换范围。
+
+```json
+{"schema":1,"targets":[
+  {"file":"Run.ST","source_patch":{"schema":2,"source_sha256":"<Run.ST SHA-256>","operations":[
+    {"start":{"line":3,"column":1},"end":{"line":3,"column":6},"old":"D3000","new":"D3000 (* 计数 *)"}]}},
+  {"file":"Cycle.FB","source_patch":{"schema":2,"source_sha256":"<Cycle.FB SHA-256>","operations":[
+    {"start":{"line":1,"column":1},"end":{"line":1,"column":6},"old":"Ready","new":"Ready (* 状态 *)"}]}}
+]}
+```
+
+同一文件不可同时提供 `source_file` 或梯形图操作。任一补丁预期不符时停止构建，逐项检查 `source_patches`。按原有摘要、备份和恢复流程显式应用。磁盘回读与编译验收分别记录。
+
 ## AutoShop V4.12.0.3 已有 ST、LiteST FB 和 FC
 
 同一套 `offline-export`、`offline-check`、`offline-build` 和 `offline-apply` 命令可处理已验证的 6.2 正文归档和旧布局。先保存并关闭整个工程，再导出当前磁盘，不复用转换前的工作区或计划。`source_file` 提供完整正文，FB／FC 的 `variable_operations` 可在同一目标中随正文修改；删除声明使用独立批次及该声明的当前记录哈希。现有各类型、行表和声明操作的格式资格继续适用。
@@ -36,11 +58,11 @@
 
 预检查看 `gvt_type_changes`，应用时按计划摘要提供唯一备份目录。再重开核对长度并编译。缩小字符串容量前检查是否需要同时更新原初值。
 
-V4.12.0.3 Easy522 的已绑定 D 区数值标量及一维数值数组也支持同一条 `set data_type`。类型限 `INT`、`DINT`、`REAL`，原 D 起址保留。预检的 `device_range` 显示首字和改型前后的末字。扩容前核对新占用区域与其他已登记 GVT 的独立变量，写入后通过 AutoShop 编译刷新分配。
+V4.12.0.3 Easy522 的已绑定 D 区数值标量及一维和二维数值数组也支持同一条 `set data_type`。类型限 `INT`、`DINT`、`REAL`，原 D 起址保留。M 区一维和二维 `BOOL` 数组也可保留起址调整尺寸。预检的 `device_range` 返回首址和变更前后的末址，D 按字，M 按位。扩容前核对新增占用与独立声明，D 字内的已绑定 BOOL 也计入占用。M 区的范围须在同一保持区内。写入后通过 AutoShop 编译刷新分配。
 
 ## 已有 GVT 结构体根改型
 
-在整个工程关闭时用 `offline-export/check/build/apply` 编辑已登记 GVT。变量名和两个已登记结构名都按原生精确拼写。两侧结构定义和原 GVT 纳入基线，应用结果保留原行位置和属性。旧成员初值清空并改用新结构的默认值，地址交由 AutoShop 重新分配。V4.12.0.3 Easy522 的既有 D 字区绑定也可改型，原类型和目标类型均为已登记的扁平 INT 结构时保留 D 起址，预检核对拓宽后的占用。
+在整个工程关闭时用 `offline-export/check/build/apply` 编辑已登记 GVT。变量名和两个已登记结构名都按原生精确拼写。两侧结构定义和原 GVT 纳入基线，应用结果保留原行位置和属性。旧成员初值清空并改用新结构的默认值，地址交由 AutoShop 重新分配。V4.12.0.3 Easy522 已绑定 D 字区的扁平、混合及嵌套结构也可改型并保留 D 起址。预检核对实际占用和保持区边界。修改原类型或目标类型的根定义、子定义时，先提交定义变更再单独改型。
 
 ```json
 {"schema":1,"targets":[{"file":"变量表.gvt","variable_operations":[
@@ -52,12 +74,12 @@ V4.12.0.3 Easy522 的已绑定 D 区数值标量及一维数值数组也支持�
 
 ## 已有结构体成员改型
 
-保存并关闭工程，通过 `offline-export/check/build/apply` 修改已登记 `.stru` 的 `variable_operations`。`set data_type` 按成员的精确名称和旧类型操作，保留原有位置、注释和其他成员。适用于 `BOOL`、`INT`、`DINT`、`REAL` 标量改型及这四类元素的一维数组同元素改长度。
+保存并关闭工程，通过 `offline-export/check/build/apply` 修改已登记 `.stru` 的 `variable_operations`。`set data_type` 按成员的精确名称和旧类型操作，保留原有位置、注释和其他成员。支持 `BOOL`、`INT`、`DINT`、`REAL` 标量改型。已有一维或二维数组可在 `BOOL`、`INT`、`DINT`、`REAL`、`BYTE`、`IP` 和项目已登记的命名结构之间更换元素类型，并可在同一操作中调整尺寸或维数。旧、新类型涉及的命名结构均需与冻结的原生定义精确匹配。
 
 ```json
 {"schema":1,"targets":[{"file":"ST_Station.stru","variable_operations":[
   {"op":"set","name":"Count","field":"data_type","expected":"INT","value":"DINT"},
-  {"op":"set","name":"Samples","field":"data_type","expected":"INT[4]","value":"INT[6]"}
+  {"op":"set","name":"Samples","field":"data_type","expected":"INT[4]","value":"ST_Sample[2,3]"}
 ]}]}
 ```
 
@@ -166,9 +188,11 @@ python -B $bridge offline-fb-create --plan-file $plan.plan_file --expect-plan-sh
 
 `offline-check` 回显候选文件数，`offline-build` 生成的计划列出拟写入文件。按登记类型核对全局 FBI 以及可解析 LiteST FB 的直接内部实例。当其括号赋值初值包含已改端口的顶层键，计划自动同步该键，保留右侧结构成员、初值和实例记录其他字段。撞名或命中未知初值布局时停止。调用方正文按清单写入，其他 ST、梯形图引脚、库、嵌套 FB 实例内更深端口和不透明对象的引用由调用方核对。使用唯一备份、全量原生回读及 AutoShop 重开编译确认。
 
+新增第二个 BOOL 输入时，可在同批为选定的独立 `.LD` 宿主填写 `ladder_operations`。预检以本批拟保存的 FB 接口核对各调用，列出空间不足或其它失败项。适用范围和请求见[接口及多处调用](ladder-writing.md#同批修改接口和多处-ld-调用)。
+
 ## 原位调整 LiteST FB／FC 局部变量容量
 
-保留声明位置，通过 `offline-export/check/build/apply` 的 `variable_operations` 提交 `set data_type`。目标是 6.2 LiteST FB／FC 内已存在的局部 `VAR`。支持显式 `STRING<n>` 及同元素的一维 `INT[n]`、`REAL[n]` 改长度。FB 数组要求空原生初值。STRING 改长或改短会清空 FB 原初值，预检用 `declaration_type_changes` 回显。FC 声明没有独立初值字段。
+保留声明位置，通过 `offline-export/check/build/apply` 的 `variable_operations` 提交 `set data_type`。目标是已观察的 6.2 LiteST FB／FC 现有 `VAR`、`IN`、`OUT` 或 `INOUT` 行。接口调整需另核调用和实例，预检中的 `interface_category` 标明方向，`automatic_reference_updates` 为 false。支持显式 `STRING<n>` 及同元素的一维 `INT[n]`、`REAL[n]` 改长度。FB 数组要求空原生初值。STRING 改长或改短会清空 FB 原初值，预检用 `declaration_type_changes` 回显。FC 声明没有独立初值字段。
 
 ```json
 {"schema":1,"targets":[{"file":"FB_Demo.FB","variable_operations":[{"op":"set","name":"sLocalCaption","field":"data_type","expected":"STRING<12>","value":"STRING<24>"}]},{"file":"FC_Demo.FC","variable_operations":[{"op":"set","name":"aiLocalBuffer","field":"data_type","expected":"INT[4]","value":"INT[7]"}]}]}
@@ -190,7 +214,7 @@ python -B $bridge offline-fb-create --plan-file $plan.plan_file --expect-plan-sh
 ]}
 ```
 
-示例 `fc.st` 为 `OutputValue := InputValue + 1;`，`caller.st` 为 `FC_BridgeAdd(InputValue := 7, OutputValue => D3000);`。从已保存基线确认全部引用，并在重开后核对声明、正文、调用方及 F7。V4.12.0.3 的 6.2 单行正文若保有正常保存的零记录尾段，可替换为另一行并保留尾段原字节。增删行仍走既有匹配行表的资格检查。
+示例 `fc.st` 为 `OutputValue := InputValue + 1;`，`caller.st` 为 `FC_BridgeAdd(InputValue := 7, OutputValue => D3000);`。从已保存基线确认全部引用，并在重开后核对声明、正文、调用方及 F7。AutoShop V4.12.0.3 的 6.2 FC 可在已识别的空行表布局上同批改声明并增删正文行。
 
 ## 原位改名 LD 型 FB 声明
 
@@ -227,7 +251,7 @@ python -B $bridge declarations-read "$projectDir/FC_BridgeAdd.FC"
 
 调用示例为 `FC_BridgeAdd(InVal := 7, OutVal => D3000);`，`D3000` 为验收使用的测试软元件。需要周期执行时，可从 MAIN 调用含该语句的普通 LiteST 子程序。`compile-run` 可核验由空 FCI 表生成的已观察记录，以及已有 FCI 的地址重分配。核验使用本次地址清单和 FC 登记。该流程使用具名类型输出。表达式形式的独立返回值、手工改写 FCI 和未知布局仍需另外验证。
 
-FC 初次正文保存可能有零条原生行表记录。可以回读正文，但已有正文的再次闭态改写仍要求匹配的行表。遇到滞后记录时查询当前状态，并可用编辑器保存正文。
+FC 初次正文保存可能有零条原生行表记录。AutoShop V4.12.0.3 的已识别 6.2 FC 空行表允许再次闭态改写正文。每次从当前保存版本重新导出工作区。
 
 已打开工程时可用 `object-plan --kind litest-fc` 和 `object-create`。该流程依赖 AutoShop 原生对话框，可选 `--source-file`。项目级保存显式加 `--save-project`。返回待登记时正常关闭，再验证 HCP。[编辑器创建示例](capabilities.md#编辑器对象创建)
 
@@ -535,7 +559,7 @@ REAL候选保存调用者原文，不用Python float转换或规范化；语法�
 
 正文/调用实参由AI显式组织，需要时按原source_file机制同批提交；本接口不自动更新业务引用。新声明不复制旧分配地址或旧缓存，原记录、完整正文/行表及非目标文件继续保护。含REAL/STRING成员的扁平结构引用按本页s24独立profile处理；嵌套/显式复杂值初始化、ARRAY新增和STRING数组不由本节直接标量编码推定支持。
 
-## FC正文增删行（s22限定profile）
+## FC 正文增删行
 
 使用原offline系列，不给旧build/apply加参数，不传profile开关。请求可仅改正文，也可与已支持标量新增或独立delete目标组织；add/delete仍不混用。正文是UTF-8无BOM，source_file相对changes.json解析：
 
@@ -543,9 +567,9 @@ REAL候选保存调用者原文，不用Python float转换或规范化；语法�
 {"schema":1,"targets":[{"file":"CalcDemo.FC","source_file":"CalcDemo-candidate.st"}]}
 ```
 
-输入必须为完整已识别FC，正文行数与行表记录数匹配，记录顺序及三个行字段均属于已观察全零profile。写入只替换正文长度和正文数据，完整保留旧行表和其他边界/声明字节；不按新LF数生成、补零或删减行记录。已观察2→4行输出为正文4/行表2，独立匹配4行输入删至1行输出1/4，两候选均与正常IDE整文件exact。
+AutoShop V4.12.0.3 的已识别 6.2 FC 空行表可连续增删正文行。正文长度和编码正文按请求更新，完整保留原生前缀、声明和空行表尾段。`line_table_count=0` 可以与多行正文同时出现。通过当前 `offline-export` 基线和同一批 `offline-check/build/apply` 预检、写入并回读。
 
-输出可能滞后，这不是已刷新行表；不能在同一旧工作目录继续下一次写入。由正常IDE处理后重新读取和export，只有真实重新取得匹配基线才继续此文件路径，不保证一次保存便使行表匹配。原本已滞后、compact/未知布局及非零未知字段拒绝，`offline_unsupported_fc_row_metadata`报告line、row_index、field、value、byte_offset、profile、reason，计数不匹配时另有expected；不要清零、压成单行或手造新行表绕过。
+有行记录的既有布局仍以匹配的全零字段为输入资格，保留原有行表。旧版的正常样本已观察到正文 2→4／行记录保持 2、正文 4→1／行记录保持 4。下一轮按保存后的原生文件重新检查。其他不匹配的布局和未识别的非零字段由 `offline_unsupported_fc_row_metadata` 回报行号、字段、字段值、偏移、原因及预期记录数。
 
 该s22路径已与未知HCPP显式项目基线的声明编辑、FB/结构创建及FBI追加完成组合/恢复0错误编译并交付；与s23直接声明、s24结构新增的验收分别记录，不据此扩展任意FC行元数据profile。
 
@@ -662,7 +686,7 @@ REAL候选保存调用者原文，不用Python float转换或规范化；语法�
 }
 ```
 
-file为登记中准确的相对路径。source_file相对changes.json目录解析，为UTF-8无BOM正文，不相对当前工作目录。禁止绝对成员路径、目录逃逸和链接。不修改变量时省略variable_operations；不修改正文时省略source_file。支持1–100目标；FB/GVT每目标1–32变量操作。正文上限1000行（LF+1，含末尾空行）。同一FB先构建变量候选，再处理正文。
+file为登记中准确的相对路径。source_file相对changes.json目录解析，为UTF-8无BOM正文，不相对当前工作目录。禁止绝对成员路径、目录逃逸和链接。不修改变量时省略variable_operations；不修改正文时省略source_file。支持1–100目标；LiteST FB 每目标 1–128 条 add/set 操作，LD FB 和 GVT 仍为 1–32 条。正文上限1000行（LF+1，含末尾空行）。同一FB先构建变量候选，再处理正文。
 
 FB add字段如上。VAR/IN/OUT的BOOL/INT/DINT初值为OFF/ON或规范十进制字符串，INOUT必须null；s23已交付REAL/STRING直接声明规则见上节。结构VAR/IN/OUT/INOUT要求已登记、非空、扁平且初值为null；成员资格现包括REAL和规范STRING容量，具体s24 profile见本页相应小节。
 

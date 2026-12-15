@@ -12,7 +12,7 @@ _ROW_HEIGHT = 15
 _CLIENT_BORDER = 3
 _CELL_WIDTH = 6
 _MAX_IMAGE_PIXELS = 20_000_000
-_BLACK, _WHITE, _MAROON = b"\0\0\0", b"\xff\xff\xff", b"\x80\0\0"
+_BLACK, _WHITE, _MAROON, _NAVY = b"\0\0\0", b"\xff\xff\xff", b"\x80\0\0", b"\0\0\x80"
 
 # Column masks for the bitmap font observed in AutoShop's own compile pane.
 # Match exact colors and pixels. Other fonts, themes or DPI stay visual-only.
@@ -97,7 +97,7 @@ def _decode_bitmap(png):
     return pixels, stride, height
 
 
-def _row(image, index, ink_columns=_INK_COLUMNS, *, allow_focus_border=False):
+def _row(image, index, ink_columns=_INK_COLUMNS, *, allow_focus_border=False, allow_warning=False):
     pixels, stride, height = image
     top = _CLIENT_BORDER + index * _ROW_HEIGHT
     if top + _GLYPH_HEIGHT > height or ink_columns > (stride - 1) // 3 - 2 * _CLIENT_BORDER:
@@ -115,7 +115,7 @@ def _row(image, index, ink_columns=_INK_COLUMNS, *, allow_focus_border=False):
             # the footer glyphs. Only that exact scanline may be omitted.
             color = _WHITE
             skip = 1
-    if color not in (_WHITE, _MAROON):
+    if color not in (_WHITE, _MAROON) and not (allow_warning and color == _NAVY):
         return None
     ink = _BLACK if color == _WHITE else _WHITE
     columns = [0] * ink_columns

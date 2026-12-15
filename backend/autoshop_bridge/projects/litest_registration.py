@@ -262,6 +262,13 @@ def relocate_execute_rows(hcp_raw, parent_id, original, relocated, *, program_ty
         match = matches[0]
         changed = ""
         if remove:
+            # The regex consumes the row's leading tab and final newline.
+            # On the final row the preceding tail loses its indentation tab.
+            index = list(expected).index(expected_row)
+            if index == len(expected) - 1 and index > 0:
+                previous = expected[index - 1]
+                if previous.tail == "\n\t" and expected_row.tail == "\n":
+                    previous.tail = "\n"
             expected.remove(expected_row)
         else:
             old_tag = "<nStbRow>{}</nStbRow>".format(old_row)
@@ -307,9 +314,11 @@ def add_imported_fb(hcp_raw, folder_raw, name, stamp, file_type):
 def _add_fb(hcp_raw, folder_raw, name, stamp, file_type, *, importing):
     kind = "LD FB" if file_type == "45" else "LiteST FB"
     require_new_identifier(name)
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,126}", name) or PureWindowsPath(name).is_reserved():
-        raise BridgeError("Expected a non-device ASCII {} name.".format(kind))
+    if PureWindowsPath(name).is_reserved():
+        raise BridgeError("Expected a non-device {} name.".format(kind))
     root, rows, decoded, archive_62 = _project_rows(hcp_raw, stamp, kind, allow_sparse_ids=True)
+    if not archive_62 and not name.isascii():
+        raise BridgeError("Older FB registration requires an ASCII name.")
     if importing and not archive_62:
         raise BridgeError("FB transfer requires the observed V4.12.0.3 registration.")
     if file_type == "45" and not archive_62:
@@ -343,7 +352,9 @@ def _add_fb(hcp_raw, folder_raw, name, stamp, file_type, *, importing):
 
 
 def subprogram_name(suffix):
-    require_new_identifier(suffix)
+    # Numeric aliases such as 002 are suffixes, never standalone identifiers.
+    if not (isinstance(suffix, str) and suffix.isascii() and suffix.isdecimal()):
+        require_new_identifier(suffix)
     name = "SBR_" + suffix
     require_new_identifier(name)
     return name

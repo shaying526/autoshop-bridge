@@ -7,7 +7,7 @@ from autoshop_bridge.errors import BridgeError
 from autoshop_bridge.formats.st import MAX_NATIVE_SIZE
 
 
-def xml_root(raw, expected):
+def xml_root(raw, expected, *, node_limit=50000):
     if not isinstance(raw, bytes) or not raw or len(raw) > MAX_NATIVE_SIZE:
         raise BridgeError("Unsupported system XML size.")
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -32,7 +32,7 @@ def xml_root(raw, expected):
     while stack:
         node, depth = stack.pop()
         count += 1
-        if depth > 32 or count > 50000:
+        if depth > 32 or count > node_limit:
             raise BridgeError("System XML node/depth limit exceeded.")
         stack.extend((child, depth + 1) for child in node)
     return root
